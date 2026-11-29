@@ -49,26 +49,26 @@ Every evaluated platform below uses the **controlled split-pipeline protocol** t
 
 ### 2.1 Total Wall-Clock Time & Throughput (10 Measured Trials Median)
 
-| Platform | Scenario | (1) IO (HTTP/1.1) | (2) dio_http2 | **(3) TurboFetch** | Throughput (RPS) | Speedup vs. IO / dio_http2 | Detailed Report |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Android (OkHttp3)**<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 492.2 ms | 2,220.3 ms | **494.1 ms** | 182.3 req/s | **1.00x / 4.5x faster** | [Android Report](benchmarks/android.md) |
-| | **Scenario B** (100 req, 5w) | 490.2 ms | 1,277.2 ms | **359.7 ms** | 278.1 req/s | **1.4x / 3.6x faster** | [Android Report](benchmarks/android.md) |
-| | **Scenario C** (100 req, 10w) | 655.6 ms | 2,320.9 ms | **394.0 ms** | 254.4 req/s | **1.7x / 5.9x faster** | [Android Report](benchmarks/android.md) |
-| **Android (Cronet)**<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 488.3 ms | 2,256.8 ms | **472.5 ms** | 190.5 req/s | **1.03x / 4.8x faster** | [Android Report](benchmarks/android.md) |
-| | **Scenario B** (100 req, 5w) | 523.4 ms | 1,287.6 ms | **297.2 ms** | 336.5 req/s | **1.8x / 4.3x faster** | [Android Report](benchmarks/android.md) |
-| | **Scenario C** (100 req, 10w) | 633.8 ms | 2,411.1 ms | **353.8 ms** | 282.7 req/s | **1.8x / 6.8x faster** | [Android Report](benchmarks/android.md) |
-| **Windows**<br>*(Win 11 x64 Desktop)* | **Scenario A** (90 req, 3w) | 77.9 ms | 108.6 ms | **38.9 ms** | 2,313.5 req/s | **2.0x / 2.8x faster** | [Windows Report](benchmarks/windows.md) |
-| | **Scenario B** (100 req, 5w) | 111.7 ms | 234.1 ms | **40.8 ms** | 2,451.5 req/s | **2.7x / 5.7x faster** | [Windows Report](benchmarks/windows.md) |
-| | **Scenario C** (100 req, 10w) | 169.9 ms | 390.9 ms | **51.2 ms** | 1,954.6 req/s | **3.3x / 7.6x faster** | [Windows Report](benchmarks/windows.md) |
-| **Linux**<br>*(Mint 22.3 x64 Desktop)* | **Scenario A** (90 req, 3w) | 841.8 ms | 2,032.0 ms | **330.5 ms** | 272.4 req/s | **2.5x / 6.1x faster** | [Linux Report](benchmarks/linux.md) |
-| | **Scenario B** (100 req, 5w) | 442.3 ms | 2,489.3 ms | **137.7 ms** | 726.6 req/s | **3.2x / 18.1x faster** | [Linux Report](benchmarks/linux.md) |
-| | **Scenario C** (100 req, 10w) | 318.0 ms | 4,698.2 ms | **82.7 ms** | 1,209.8 req/s | **3.8x / 56.8x faster** | [Linux Report](benchmarks/linux.md) |
-| **iOS**<br>*(iPhone 17, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 444.8 ms | 724.0 ms | **462.0 ms** | 194.8 req/s | **0.96x / 1.6x faster** | [iOS Report](benchmarks/ios.md) |
-| | **Scenario B** (100 req, 5w) | 370.5 ms | 1,329.5 ms | **411.8 ms** | 242.8 req/s | **0.90x / 3.2x faster** | [iOS Report](benchmarks/ios.md) |
-| | **Scenario C** (100 req, 10w) | 429.9 ms | 2,629.9 ms | **454.2 ms** | 220.2 req/s | **0.95x / 5.8x faster** | [iOS Report](benchmarks/ios.md) |
-| **iOS**<br>*(iPhone 6s, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 531.0 ms | 662.9 ms | **524.4 ms** | 171.7 req/s | **1.01x / 1.3x faster** | [iOS Report](benchmarks/ios.md) |
-| | **Scenario B** (100 req, 5w) | 705.4 ms | 1,244.3 ms | **621.8 ms** | 160.8 req/s | **1.13x / 2.0x faster** | [iOS Report](benchmarks/ios.md) |
-| | **Scenario C** (100 req, 10w) | 1,089.3 ms | 2,333.1 ms | **825.7 ms** | 121.3 req/s | **1.32x / 2.8x faster** | [iOS Report](benchmarks/ios.md) |
+| Platform | Scenario | (1) IO (HTTP/1.1) | (2) dio_http2 | **(3) TurboFetch** | Throughput (RPS) | Speedup vs. IO / dio_http2 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| [**Android (OkHttp3)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 492.2 ms | 2,220.3 ms | **494.1 ms** | 182.3 req/s | **1.00x / 4.5x faster** |
+| | **Scenario B** (100 req, 5w) | 490.2 ms | 1,277.2 ms | **359.7 ms** | 278.1 req/s | **1.4x / 3.6x faster** |
+| | **Scenario C** (100 req, 10w) | 655.6 ms | 2,320.9 ms | **394.0 ms** | 254.4 req/s | **1.7x / 5.9x faster** |
+| [**Android (Cronet)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 488.3 ms | 2,256.8 ms | **472.5 ms** | 190.5 req/s | **1.03x / 4.8x faster** |
+| | **Scenario B** (100 req, 5w) | 523.4 ms | 1,287.6 ms | **297.2 ms** | 336.5 req/s | **1.8x / 4.3x faster** |
+| | **Scenario C** (100 req, 10w) | 633.8 ms | 2,411.1 ms | **353.8 ms** | 282.7 req/s | **1.8x / 6.8x faster** |
+| [**Windows**](benchmarks/windows.md)<br>*(Win 11 x64 Desktop)* | **Scenario A** (90 req, 3w) | 77.9 ms | 108.6 ms | **38.9 ms** | 2,313.5 req/s | **2.0x / 2.8x faster** |
+| | **Scenario B** (100 req, 5w) | 111.7 ms | 234.1 ms | **40.8 ms** | 2,451.5 req/s | **2.7x / 5.7x faster** |
+| | **Scenario C** (100 req, 10w) | 169.9 ms | 390.9 ms | **51.2 ms** | 1,954.6 req/s | **3.3x / 7.6x faster** |
+| [**Linux**](benchmarks/linux.md)<br>*(Mint 22.3 x64 Desktop)* | **Scenario A** (90 req, 3w) | 841.8 ms | 2,032.0 ms | **330.5 ms** | 272.4 req/s | **2.5x / 6.1x faster** |
+| | **Scenario B** (100 req, 5w) | 442.3 ms | 2,489.3 ms | **137.7 ms** | 726.6 req/s | **3.2x / 18.1x faster** |
+| | **Scenario C** (100 req, 10w) | 318.0 ms | 4,698.2 ms | **82.7 ms** | 1,209.8 req/s | **3.8x / 56.8x faster** |
+| [**iOS**](benchmarks/ios.md)<br>*(iPhone 17, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 444.8 ms | 724.0 ms | **462.0 ms** | 194.8 req/s | **0.96x / 1.6x faster** |
+| | **Scenario B** (100 req, 5w) | 370.5 ms | 1,329.5 ms | **411.8 ms** | 242.8 req/s | **0.90x / 3.2x faster** |
+| | **Scenario C** (100 req, 10w) | 429.9 ms | 2,629.9 ms | **454.2 ms** | 220.2 req/s | **0.95x / 5.8x faster** |
+| [**iOS**](benchmarks/ios.md)<br>*(iPhone 6s, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 531.0 ms | 662.9 ms | **524.4 ms** | 171.7 req/s | **1.01x / 1.3x faster** |
+| | **Scenario B** (100 req, 5w) | 705.4 ms | 1,244.3 ms | **621.8 ms** | 160.8 req/s | **1.13x / 2.0x faster** |
+| | **Scenario C** (100 req, 10w) | 1,089.3 ms | 2,333.1 ms | **825.7 ms** | 121.3 req/s | **1.32x / 2.8x faster** |
 
 ### 2.2 Phase Latency Breakdown (Per-Request Median: Network Time vs. Parse Time)
 
@@ -142,13 +142,13 @@ By contrast, `TurboFetch` offloads TLS decryption, HTTP/2 `DATA` frame reassembl
 ### 3.2 Concurrency Scaling Across Platforms
 
 - **Android (Pixel 10a, Wi-Fi LAN)**:
-  - **`OkHttp3`**: Scales from **494.1 ms** (3w) -> **359.7 ms** (5w) -> **394.0 ms** (10w), beating `IO` by **1.4x–1.7x** and `dio_http2` by **3.6x–5.9x** in Scenarios B & C.
-  - **`Cronet`**: Extends the lead across every scenario (**472.5 ms** -> **297.2 ms** -> **353.8 ms**, peaking at **336.5 req/s**), outperforming `OkHttp3` by **4.4%–17.4%** and `dio_http2` by **4.3x–6.8x** with tight variance (CV 6.5%–8.9%).
-- **Windows (Win 11 x64 Desktop)**: Even as payload sizes quadrupled (up to 200KiB), median total wall time stayed nearly flat (**38.9 ms** -> **40.8 ms** -> **51.2 ms**), widening the lead over `IO` from **2.0x to 3.3x** and over `dio_http2` from **2.8x to 7.6x**.
-- **Linux (Mint 22.3 x64 Desktop)**: `libcurl` `curl_multi` multiplexing drove inverted concurrency scaling (**330.5 ms** -> **137.7 ms** -> **82.7 ms**, **1,209.8 req/s**), reaching **3.8x faster than `IO`** and **56.8x faster than `dio_http2`**.
+  - **`OkHttp3`**: Improves under 5–10-worker bursts (peaking at **278.1 req/s**), beating `IO` by **1.4x–1.7x** and `dio_http2` by **3.6x–5.9x** in Scenarios B & C.
+  - **`Cronet`**: Extends the lead across every scenario (peaking at **336.5 req/s**), outperforming `OkHttp3` by **4.4%–17.4%** and `dio_http2` by **4.3x–6.8x** with tight variance (CV 6.5%–8.9%).
+- **Windows (Win 11 x64 Desktop)**: Median wall time stayed nearly flat (**38.9–51.2 ms**, peaking at **2,451.5 req/s**) even as payloads quadrupled to 200KiB, widening the lead over `IO` from **2.0x to 3.3x** and over `dio_http2` from **2.8x to 7.6x**.
+- **Linux (Mint 22.3 x64 Desktop)**: `libcurl` `curl_multi` multiplexing drove inverted concurrency scaling (wall time dropping from **330.5 ms** at 3w to **82.7 ms** at 10w, **1,209.8 req/s**), reaching **3.8x faster than `IO`** and **56.8x faster than `dio_http2`**.
 - **iOS (Wi-Fi LAN)**:
-  - **iPhone 17 (Flagship)**: `URLSession` sustained steady wall-clock times (**462.0 ms** -> **411.8 ms** -> **454.2 ms**, peaking at **242.8 req/s**), outperforming `dio_http2` by **1.6x–5.8x** while tracking `IO` closely (**0.90x–0.96x**) over low-latency LAN with native HTTP/2 multiplexing.
-  - **iPhone 6s (Legacy / Entry-Tier)**: `TurboFetch` won every scenario (**524.4 ms** -> **621.8 ms** -> **825.7 ms**), widening its lead over `IO` to **1.13x** in Scenario B and **1.32x** in Scenario C (and **2.0x–2.8x faster than `dio_http2`**) as native `URLSession` multiplexing relieved CPU contention on the dual-core A9.
+  - **iPhone 17 (Flagship)**: `URLSession` sustained steady wall-clock times across all concurrency levels (peaking at **242.8 req/s**), outperforming `dio_http2` by **1.6x–5.8x** while tracking `IO` closely (**0.90x–0.96x**) over low-latency LAN with native HTTP/2 multiplexing.
+  - **iPhone 6s (Legacy / Entry-Tier)**: `TurboFetch` won every scenario, widening its lead over `IO` to **1.13x** in Scenario B and **1.32x** in Scenario C (and **2.0x–2.8x faster than `dio_http2`**) as native `URLSession` multiplexing relieved CPU contention on the dual-core A9.
 
 ### 3.3 Hardware Characteristics & Tuning on High-Performance Mobile Chips
 

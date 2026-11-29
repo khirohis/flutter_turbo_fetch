@@ -6,7 +6,7 @@ This document provides architectural highlights, JSON usage examples, and concep
 
 ## 1. Architectural Highlights
 
-### 1. Full Support for All 4 Dio ResponseTypes + Typed Model Mapping
+### 1.1 Full Support for All 4 Dio ResponseTypes + Typed Model Mapping
 
 - **`ResponseType.stream` (`ResponseBody`)**:
   `TurboHttpAdapter` receives and concatenates response bytes in the OS background, wrapping the result in a single-chunk `ResponseBody.fromBytes` (backed by `Stream.value(bytes)`). `TurboTransformer` returns this `ResponseBody` directly in $O(1)$ without falling back to a separate adapter or draining the stream, maintaining 100% type compatibility with Dio.
@@ -17,18 +17,18 @@ This document provides architectural highlights, JSON usage examples, and concep
 - **`ResponseType.json` (`dynamic`)**:
   Fuses UTF-8 decoding and JSON decoding (`utf8.decoder.fuse(json.decoder)`), converting raw bytes directly into the target object graph without intermediate multi-megabyte `String` allocations.
 - **Post-Processing & Object Mapping via `TurboOptions(mapper: ...)`**:
-  In `flutter_turbo_fetch`, `ResponseType` dictates the primary decoding baseline (yielding `ResponseBody`, `Uint8List`, `String`, or parsed JSON). The `mapper` callback serves as a post-processing hook that executes directly on this decoded result. It can be utilized for domain model instantiation (e.g., `.fromJson`), binary deserialization (Protobuf/MessagePack), or background processing such as cache persistence. For payloads >= 24KiB in `bytes`, `plain`, and `json`, both the primary decoding and the `mapper` hook execute entirely inside the Worker Isolate, returning the final processed result to the Main Isolate via `Isolate.exit` in $O(1)$ zero-copy.
+  Applies an optional post-processing callback to the decoded result (such as domain model instantiation via `.fromJson`, binary deserialization like Protobuf/MessagePack, or background persistence). For payloads >= 24KiB in `bytes`, `plain`, and `json`, both primary decoding and `mapper` run inside the Worker Isolate and return the final object in $O(1)$ zero-copy via `Isolate.exit`.
 
-### 2. Threshold-Based Offloading (Default 24KiB)
+### 1.2 Threshold-Based Offloading (Default 24KiB)
 
 Spawning an Isolate via `Isolate.run` incurs a baseline overhead of approximately 0.5 ms to 1.5 ms. For small payloads (< 24KiB), direct decoding on the Main Isolate is faster (< 0.5 ms) and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to keep the Main UI thread free of frame drops.
 
-### 3. Bidirectional $O(1)$ Zero-Copy (`TransferableTypedData` + `Isolate.run`)
+### 1.3 Bidirectional $O(1)$ Zero-Copy (`TransferableTypedData` + `Isolate.run`)
 
 - **Inbound (Main -> Worker)**: Uses `TransferableTypedData.fromList([bytes])` to transfer memory ownership to the Worker Isolate in $O(1)$ without heap copies.
 - **Outbound (Worker -> Main)**: `Isolate.run` internally invokes `Isolate.exit`, transferring ownership of the parsed Dart object tree back to the Main Isolate in $O(1)$ upon isolate termination. This avoids the transitive deep copies (which typically consume 25% to 40% of parsing time) inherent to persistent worker pools using `SendPort.send`.
 
-### 4. Semaphore-Governed Concurrency (CPU Core Awareness)
+### 1.4 Semaphore-Governed Concurrency (CPU Core Awareness)
 
 Spawning unconstrained Isolates during bursts of 10 to 20 concurrent network requests saturates OS threads and triggers CPU thrashing. `TurboTransformer` restricts concurrent Isolate execution using a lightweight async `_Semaphore`. The default limit is calculated via `dart:io` as `math.max(TurboTransformer.defaultMinConcurrentIsolates, Platform.numberOfProcessors - 2)` with a baseline of 2 (`defaultMinConcurrentIsolates = 2`), sustaining parser throughput on dual-core hardware (e.g., iPhone 6s) while strictly preserving 2 CPU cores for Flutter's UI and raster threads on devices with 4 or more cores.
 
@@ -84,7 +84,7 @@ final UserModel user = response.data!;
 
 ### 3.1 Options Propagation (`TurboOptions` -> `RequestOptions.extra`)
 
-`TurboOptions` attaches `mapper` and `maxResponseBytes` to reserved keys in Dio's `Options.extra`. Typed factory constructors (`.json`, `.bytes`, `.plain`) bind `responseType` and narrow the `mapper` parameter type at compile time:
+`TurboOptions` stores `mapper` and `maxResponseBytes` in `Options.extra`, with typed factories (`.json`, `.bytes`, `.plain`) narrowing the callback type at compile time:
 
 ```dart
 class TurboOptions<T> extends Options {
@@ -110,7 +110,7 @@ class TurboOptions<T> extends Options {
 
 ### 3.2 `ResponseType` Dispatch & 24KiB Hybrid Offloading
 
-`TurboTransformer` extracts the single-chunk native buffer with `BytesBuilder(copy: false)` and dispatches by `ResponseType` and payload size:
+Single-chunk extraction via `BytesBuilder(copy: false)` and threshold-based dispatch by `ResponseType`:
 
 ```dart
 final _jsonUtf8Decoder = utf8.decoder.fuse(json.decoder); // No intermediate String
@@ -143,7 +143,7 @@ class TurboTransformer extends BackgroundTransformer {
 
 ### 3.3 Bidirectional $O(1)$ Zero-Copy Offload
 
-Raw bytes enter the Worker Isolate via `TransferableTypedData`, and the decoded/mapped result exits via `Isolate.run` (`Isolate.exit`), avoiding heap deep copies in both directions:
+Conceptual sketch of the bidirectional zero-copy handoff described in §1.3:
 
 ```dart
 Future<R> _offload<R>(Uint8List bytes, R Function(Uint8List) action) {
@@ -159,7 +159,7 @@ Future<R> _offload<R>(Uint8List bytes, R Function(Uint8List) action) {
 
 ### 3.4 Semaphore Concurrency Governance
 
-A lightweight async semaphore bounds concurrent `Isolate.run` executions (defaulting to `max(2, Platform.numberOfProcessors - 2)`) to prevent thread saturation during request bursts:
+Async semaphore bounding concurrent `Isolate.run` calls (defaulting to `max(2, Platform.numberOfProcessors - 2)`):
 
 ```dart
 class _Semaphore {

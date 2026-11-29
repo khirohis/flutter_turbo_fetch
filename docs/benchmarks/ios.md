@@ -26,20 +26,9 @@ For cross-platform comparisons and common evaluation methodology, see [`docs/ben
 | **Execution Mode** | Physical Device Release AOT (`fvm flutter build ios --release -t lib/main.dart`) | Physical Device Release AOT (`fvm flutter run --release -t lib/main.dart`) |
 | **Evidence & Integrity** | 90 measured trials, 8,700 measured requests, 0 failures (excluding 9 warmups / 870 requests) | 90 measured trials, 8,700 measured requests, 0 failures (excluding 9 warmups / 870 requests) |
 
-### 1.2 Split-Pipeline Rigorous Measurement Protocol
+### 1.2 Protocol Notes
 
-Following [`specs/architectures/benchmark.md`](../../specs/architectures/benchmark.md), both devices were evaluated independently under the **controlled split-pipeline protocol**:
-
-1. **Warmup & Sample Size (N=10 Trials per Device)**:
-   - For each scenario (A, B, C), each adapter executes **1 warmup trial** (90–100 requests) to stabilize TCP/TLS connections and socket pools, followed by **10 measured trials** (90 measured trials / 8,700 measured requests per device; 180 measured trials / 17,400 measured requests combined). Warmup data is logged separately and strictly excluded from statistical reporting.
-2. **Round-Robin Rotation**:
-   - Execution order rotates cyclically across trials (`IO -> dio_http2 -> Turbo`, `dio_http2 -> Turbo -> IO`, `Turbo -> IO -> dio_http2`) to eliminate bias from device thermal throttling and OS resource scheduling.
-3. **Common Reception Boundary (`ResponseType.bytes`)**:
-   - Every adapter receives the complete response payload as bytes (`ResponseType.bytes`). `Network Time` ends strictly upon **complete full-body reception**.
-   - Those bytes are then passed to the preset's configured transformer (`BackgroundTransformer` for `IO` / `dio_http2`, `TurboTransformer` for `TurboFetch`) to isolate `Parse Time`.
-4. **Server Pre-generation & 1-to-1 Audit**:
-   - All response payloads are pre-generated on the mock server.
-   - Every request's HTTP status (`200`), exact byte length, HTTP protocol version (`1.1` vs `2.0`), and ALPN (`h2`) are audited 1-to-1 against independent server logs (`server.csv`).
+Both devices follow the common **Split-Pipeline Rigorous Protocol** (`ResponseType.bytes`, 1 warmup + 10 measured round-robin trials per scenario, 1:1 server audit; see [`docs/benchmark-results.md`](../benchmark-results.md) §1.3), totaling **180 measured trials / 17,400 measured requests** across the two physical iPhones.
 
 ---
 
