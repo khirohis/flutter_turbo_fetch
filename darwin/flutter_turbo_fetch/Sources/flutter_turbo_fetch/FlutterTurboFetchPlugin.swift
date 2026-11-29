@@ -50,9 +50,8 @@ public class FlutterTurboFetchPlugin: NSObject, FlutterPlugin, TurboFetchHostApi
     request: TurboHttpRequest,
     completion: @escaping (Result<TurboHttpResponse, Error>) -> Void
   ) {
-    executor.execute(request: request) { [weak self] response in
-      guard let self = self else { return }
-      self.postToMain {
+    executor.execute(request: request) { response in
+      FlutterTurboFetchPlugin.postToMain {
         completion(.success(response))
       }
     }
@@ -62,7 +61,7 @@ public class FlutterTurboFetchPlugin: NSObject, FlutterPlugin, TurboFetchHostApi
     executor.cancel(requestId: requestId)
   }
 
-  internal func postToMain(_ action: @escaping () -> Void) {
+  internal static func postToMain(_ action: @escaping () -> Void) {
     if Thread.isMainThread {
       action()
     } else {

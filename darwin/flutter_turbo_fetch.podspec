@@ -13,7 +13,8 @@ High-performance HTTP/2 batch fetch and zero-copy transform plugin for Dio.
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'khirohis' => 'khirohis@users.noreply.github.com' }
   s.source           = { :path => '.' }
-  s.source_files = 'flutter_turbo_fetch/Sources/flutter_turbo_fetch/**/*'
+  s.source_files = 'flutter_turbo_fetch/Sources/flutter_turbo_fetch/**/*.swift'
+  s.resource_bundles = {'flutter_turbo_fetch_privacy' => ['flutter_turbo_fetch/Sources/flutter_turbo_fetch/PrivacyInfo.xcprivacy']}
   s.ios.dependency 'Flutter'
   s.osx.dependency 'FlutterMacOS'
   s.ios.deployment_target = '13.0'
