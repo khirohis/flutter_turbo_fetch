@@ -96,6 +96,89 @@ final class FlutterTurboFetchPluginTest: XCTestCase {
     XCTAssertTrue(executed, "postToMain should execute synchronously when already on main thread")
   }
 
+  func testExecuteRequest_invokesCompletionOnMainThreadWhenExecutorCompletesOnBackgroundThread() {
+    final class BackgroundCompletingExecutor: TurboHttpExecutor {
+      override func execute(
+        request: TurboHttpRequest,
+        onResult: @escaping (TurboHttpResponse) -> Void
+      ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+          onResult(
+            TurboHttpResponse(
+              statusCode: 200,
+              statusMessage: "OK",
+              headers: [:],
+              body: FlutterStandardTypedData(bytes: Data("bg".utf8))
+            )
+          )
+        }
+      }
+    }
+
+    let plugin = FlutterTurboFetchPlugin(executor: BackgroundCompletingExecutor())
+    let exp = expectation(description: "Background completion dispatched to main thread")
+    var completedOnMainThread = false
+    var capturedStatus: Int64?
+
+    plugin.executeRequest(request: createRequest(requestId: "req-bg-main")) { result in
+      completedOnMainThread = Thread.isMainThread
+      if case .success(let response) = result {
+        capturedStatus = response.statusCode
+      }
+      exp.fulfill()
+    }
+
+    wait(for: [exp], timeout: 5.0)
+    XCTAssertTrue(completedOnMainThread, "Pigeon completion must be dispatched on the main thread")
+    XCTAssertEqual(200, capturedStatus)
+  }
+
+  func testExecuteRequest_stillDeliversCallbackOnMainThreadAfterPluginDeallocation() {
+    final class DeferredExecutor: TurboHttpExecutor {
+      var capturedOnResult: ((TurboHttpResponse) -> Void)?
+
+      override func execute(
+        request: TurboHttpRequest,
+        onResult: @escaping (TurboHttpResponse) -> Void
+      ) {
+        capturedOnResult = onResult
+      }
+    }
+
+    let deferredExecutor = DeferredExecutor()
+    weak var weakPlugin: FlutterTurboFetchPlugin?
+    let exp = expectation(description: "Completion delivered even after plugin deallocation")
+    var callbackCount = 0
+    var completedOnMainThread = false
+    var receivedCode: String?
+
+    autoreleasepool {
+      let plugin = FlutterTurboFetchPlugin(executor: deferredExecutor)
+      weakPlugin = plugin
+      plugin.executeRequest(request: createRequest(requestId: "req-dealloc")) { result in
+        callbackCount += 1
+        completedOnMainThread = Thread.isMainThread
+        if case .success(let response) = result {
+          receivedCode = response.errorCode
+        }
+        exp.fulfill()
+      }
+    }
+
+    XCTAssertNil(weakPlugin, "Plugin instance should be deallocated before executor finishes")
+
+    DispatchQueue.global().async {
+      deferredExecutor.capturedOnResult?(
+        TurboHttpResponse(errorCode: "cancel", errorMessage: "Detached")
+      )
+    }
+
+    wait(for: [exp], timeout: 5.0)
+    XCTAssertEqual(1, callbackCount, "Completion must still be invoked once after plugin deallocation")
+    XCTAssertTrue(completedOnMainThread, "Completion must be dispatched on the main thread")
+    XCTAssertEqual("cancel", receivedCode)
+  }
+
   func testDetach_clearsPigeonHandlersAndDelegatesShutdownToExecutor() {
     final class LifecycleTrackingExecutor: TurboHttpExecutor {
       var shutdownCalled = false

@@ -85,7 +85,7 @@ final class TurboSessionManagerTest: XCTestCase {
     taskB.cancel()
   }
 
-  func testDelegate_willPerformHTTPRedirection_respectsFollowRedirectsPolicy() {
+  func testDelegate_willPerformHTTPRedirection_respectsFollowRedirectsPolicyAndAllowedSchemes() {
     let delegate = TurboSessionTaskDelegate()
     let session = URLSession(configuration: .ephemeral)
     defer {
@@ -103,7 +103,10 @@ final class TurboSessionManagerTest: XCTestCase {
     )!
     let redirectRequest = URLRequest(url: redirectUrl)
 
-    func evaluateRedirect(for task: URLSessionTask) -> URLRequest? {
+    func evaluateRedirect(
+      for task: URLSessionTask,
+      newRequest: URLRequest = redirectRequest
+    ) -> URLRequest? {
       let exp = expectation(description: "Redirect completion invoked")
       var result: URLRequest?
       var callCount = 0
@@ -111,7 +114,7 @@ final class TurboSessionManagerTest: XCTestCase {
         session,
         task: task,
         willPerformHTTPRedirection: httpResponse,
-        newRequest: redirectRequest
+        newRequest: newRequest
       ) { nextRequest in
         callCount += 1
         result = nextRequest
@@ -146,12 +149,84 @@ final class TurboSessionManagerTest: XCTestCase {
     )
     XCTAssertEqual(redirectUrl, evaluateRedirect(for: followRedirectTask)?.url)
 
+    // Non-HTTP(S) redirect targets must be rejected even when followRedirects == true
+    let fileRedirectRequest = URLRequest(url: URL(string: "file:///etc/passwd")!)
+    XCTAssertNil(evaluateRedirect(for: followRedirectTask, newRequest: fileRedirectRequest))
+
+    let ftpRedirectRequest = URLRequest(url: URL(string: "ftp://example.com/file")!)
+    XCTAssertNil(evaluateRedirect(for: followRedirectTask, newRequest: ftpRedirectRequest))
+
     let unregisteredTask = session.dataTask(with: originalUrl)
     XCTAssertEqual(redirectUrl, evaluateRedirect(for: unregisteredTask)?.url)
 
     noRedirectTask.cancel()
     followRedirectTask.cancel()
     unregisteredTask.cancel()
+  }
+
+  func testDelegate_willPerformHTTPRedirection_cancelsConnectAndSendTimersAndArmsReceiveTimer() {
+    let scheduler = FakeTurboTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let originalUrl = URL(string: "https://example.com/upload")!
+    let redirectUrl = URL(string: "https://example.com/next")!
+    let httpResponse = HTTPURLResponse(
+      url: originalUrl,
+      statusCode: 307,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Location": redirectUrl.absoluteString]
+    )!
+
+    let task = session.dataTask(with: originalUrl)
+    let context = delegate.registerTask(
+      task: task,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: true,
+      connectTimeoutMs: 5_000,
+      sendTimeoutMs: 5_000,
+      receiveTimeoutMs: 5_000
+    )
+    context.startTimers(for: task)
+
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: false,
+        hasConnectTimer: true,
+        hasSendTimer: true,
+        hasReceiveTimer: false
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+
+    let exp = expectation(description: "Redirect callback")
+    delegate.urlSession(
+      session,
+      task: task,
+      willPerformHTTPRedirection: httpResponse,
+      newRequest: URLRequest(url: redirectUrl)
+    ) { nextRequest in
+      XCTAssertEqual(redirectUrl, nextRequest?.url)
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 1.0)
+
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: true,
+        hasConnectTimer: false,
+        hasSendTimer: false,
+        hasReceiveTimer: true
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+
+    task.cancel()
   }
 
   func testDelegate_didReceiveChallenge_respectsAllowBadCertificatesPolicy() throws {
@@ -274,7 +349,8 @@ final class TurboSessionManagerTest: XCTestCase {
   }
 
   func testDelegate_didSendBodyData_transitionsTimersAndCompletionState() {
-    let delegate = TurboSessionTaskDelegate()
+    let scheduler = FakeTurboTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
     let session = URLSession(configuration: .ephemeral)
     defer {
       delegate.removeAll()
@@ -283,7 +359,7 @@ final class TurboSessionManagerTest: XCTestCase {
 
     let url = URL(string: "https://example.com/upload")!
     let postTask = session.dataTask(with: url)
-    delegate.registerTask(
+    let postContext = delegate.registerTask(
       task: postTask,
       followRedirects: true,
       allowBadCertificates: false,
@@ -292,10 +368,11 @@ final class TurboSessionManagerTest: XCTestCase {
       sendTimeoutMs: 60_000,
       receiveTimeoutMs: 60_000
     )
+    postContext.startTimers(for: postTask)
 
     // Initial state with request body: connect & send timers active, receive timer deferred
     XCTAssertEqual(
-      TurboSessionTaskDelegate.TaskTimerSnapshot(
+      TurboTaskTimerSnapshot(
         isBodySendCompleted: false,
         hasConnectTimer: true,
         hasSendTimer: true,
@@ -313,7 +390,7 @@ final class TurboSessionManagerTest: XCTestCase {
       totalBytesExpectedToSend: 100
     )
     XCTAssertEqual(
-      TurboSessionTaskDelegate.TaskTimerSnapshot(
+      TurboTaskTimerSnapshot(
         isBodySendCompleted: false,
         hasConnectTimer: false,
         hasSendTimer: true,
@@ -331,7 +408,7 @@ final class TurboSessionManagerTest: XCTestCase {
       totalBytesExpectedToSend: 100
     )
     XCTAssertEqual(
-      TurboSessionTaskDelegate.TaskTimerSnapshot(
+      TurboTaskTimerSnapshot(
         isBodySendCompleted: true,
         hasConnectTimer: false,
         hasSendTimer: false,
@@ -349,7 +426,7 @@ final class TurboSessionManagerTest: XCTestCase {
       totalBytesExpectedToSend: 100
     )
     XCTAssertEqual(
-      TurboSessionTaskDelegate.TaskTimerSnapshot(
+      TurboTaskTimerSnapshot(
         isBodySendCompleted: true,
         hasConnectTimer: false,
         hasSendTimer: false,
@@ -360,7 +437,7 @@ final class TurboSessionManagerTest: XCTestCase {
 
     // Request without body starts with body send completed and receive timer armed immediately
     let getTask = session.dataTask(with: url)
-    delegate.registerTask(
+    let getContext = delegate.registerTask(
       task: getTask,
       followRedirects: true,
       allowBadCertificates: false,
@@ -369,8 +446,9 @@ final class TurboSessionManagerTest: XCTestCase {
       sendTimeoutMs: 60_000,
       receiveTimeoutMs: 60_000
     )
+    getContext.startTimers(for: getTask)
     XCTAssertEqual(
-      TurboSessionTaskDelegate.TaskTimerSnapshot(
+      TurboTaskTimerSnapshot(
         isBodySendCompleted: true,
         hasConnectTimer: true,
         hasSendTimer: false,
@@ -384,6 +462,237 @@ final class TurboSessionManagerTest: XCTestCase {
 
     postTask.cancel()
     getTask.cancel()
+  }
+
+  func testDelegate_phaseTimers_fireConnectSendAndReceiveTimeoutsDeterministically() {
+    let url = URL(string: "https://example.com/timers")!
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+
+    // 1. Connect timeout fires when no bytes sent/received and response is nil
+    do {
+      let scheduler = FakeTurboTimerScheduler()
+      let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+      let task = session.dataTask(with: url)
+      let ctx = delegate.registerTask(
+        task: task,
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: false,
+        connectTimeoutMs: 1_500,
+        sendTimeoutMs: nil,
+        receiveTimeoutMs: 5_000
+      )
+      ctx.startTimers(for: task)
+
+      XCTAssertEqual([1_500, 5_000], scheduler.scheduledDelaysMs)
+      scheduler.fireNext(delayMs: 1_500)
+
+      let snapshot = delegate.removeTask(for: task)
+      XCTAssertEqual("connectionTimeout", snapshot?.timedOutErrorCode)
+      XCTAssertEqual(1_500, snapshot?.timedOutTimeoutMs)
+      XCTAssertEqual(0, scheduler.activeCount, "All sibling timers must be cancelled on timeout")
+    }
+
+    // 2. Send timeout fires when connect timeout is absent and body send is incomplete
+    do {
+      let scheduler = FakeTurboTimerScheduler()
+      let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+      let task = session.dataTask(with: url)
+      let ctx = delegate.registerTask(
+        task: task,
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: true,
+        connectTimeoutMs: nil,
+        sendTimeoutMs: 2_000,
+        receiveTimeoutMs: 5_000
+      )
+      ctx.startTimers(for: task)
+
+      XCTAssertEqual([2_000], scheduler.scheduledDelaysMs)
+      scheduler.fireNext(delayMs: 2_000)
+
+      let snapshot = delegate.removeTask(for: task)
+      XCTAssertEqual("sendTimeout", snapshot?.timedOutErrorCode)
+      XCTAssertEqual(2_000, snapshot?.timedOutTimeoutMs)
+    }
+
+    // 3. Receive timeout fires after body send completes
+    do {
+      let scheduler = FakeTurboTimerScheduler()
+      let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+      let task = session.dataTask(with: url)
+      let ctx = delegate.registerTask(
+        task: task,
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: true,
+        connectTimeoutMs: 3_000,
+        sendTimeoutMs: 2_000,
+        receiveTimeoutMs: 4_000
+      )
+      ctx.startTimers(for: task)
+
+      delegate.urlSession(
+        session,
+        task: task,
+        didSendBodyData: 100,
+        totalBytesSent: 100,
+        totalBytesExpectedToSend: 100
+      )
+      scheduler.fireNext(delayMs: 4_000)
+
+      let snapshot = delegate.removeTask(for: task)
+      XCTAssertEqual("receiveTimeout", snapshot?.timedOutErrorCode)
+      XCTAssertEqual(4_000, snapshot?.timedOutTimeoutMs)
+    }
+  }
+
+  func testDelegate_phaseTimers_doNotPrematurelyFireSendOrReceiveWhileConnecting() {
+    let url = URL(string: "https://example.com/slow-connect")!
+    let session = URLSession(configuration: .ephemeral)
+    defer { session.invalidateAndCancel() }
+
+    // Case A: receiveTimeoutMs < connectTimeoutMs while still connecting (0 bytes sent/received)
+    do {
+      let scheduler = FakeTurboTimerScheduler()
+      let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+      let task = session.dataTask(with: url)
+      let ctx = delegate.registerTask(
+        task: task,
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: false,
+        connectTimeoutMs: 5_000,
+        sendTimeoutMs: nil,
+        receiveTimeoutMs: 1_000
+      )
+      ctx.startTimers(for: task)
+
+      // Firing receive timer first while not connected must NOT misclassify as receiveTimeout
+      scheduler.fireNext(delayMs: 1_000)
+      XCTAssertNil(ctx.snapshot().timedOutErrorCode)
+
+      // Subsequently firing connect timer classifies properly as connectionTimeout
+      scheduler.fireNext(delayMs: 5_000)
+      let snapshot = delegate.removeTask(for: task)
+      XCTAssertEqual("connectionTimeout", snapshot?.timedOutErrorCode)
+      XCTAssertEqual(5_000, snapshot?.timedOutTimeoutMs)
+    }
+
+    // Case B: sendTimeoutMs < connectTimeoutMs while still connecting, then connection succeeds
+    do {
+      let scheduler = FakeTurboTimerScheduler()
+      let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+      let task = session.dataTask(with: url)
+      let ctx = delegate.registerTask(
+        task: task,
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: true,
+        connectTimeoutMs: 5_000,
+        sendTimeoutMs: 1_000,
+        receiveTimeoutMs: 4_000
+      )
+      ctx.startTimers(for: task)
+
+      // Firing send timer before any connection/bytes must NOT trigger sendTimeout
+      scheduler.fireNext(delayMs: 1_000)
+      XCTAssertNil(ctx.snapshot().timedOutErrorCode)
+
+      // Partial upload marks connection established and re-arms the deferred send timer
+      delegate.urlSession(
+        session,
+        task: task,
+        didSendBodyData: 10,
+        totalBytesSent: 10,
+        totalBytesExpectedToSend: 100
+      )
+      XCTAssertEqual(
+        TurboTaskTimerSnapshot(
+          isBodySendCompleted: false,
+          hasConnectTimer: false,
+          hasSendTimer: true,
+          hasReceiveTimer: false
+        ),
+        delegate.taskTimerSnapshot(for: task)
+      )
+
+      // Now firing the re-armed send timer triggers sendTimeout properly
+      scheduler.fireNext(delayMs: 1_000)
+      let snapshot = delegate.removeTask(for: task)
+      XCTAssertEqual("sendTimeout", snapshot?.timedOutErrorCode)
+      XCTAssertEqual(1_000, snapshot?.timedOutTimeoutMs)
+    }
+  }
+
+  func testDelegate_phaseTimers_ignoreNonPositiveTimeoutValues() {
+    let scheduler = FakeTurboTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let task = session.dataTask(with: URL(string: "https://example.com/zero")!)
+    let ctx = delegate.registerTask(
+      task: task,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: true,
+      connectTimeoutMs: 0,
+      sendTimeoutMs: -500,
+      receiveTimeoutMs: 0
+    )
+    ctx.startTimers(for: task)
+
+    XCTAssertTrue(scheduler.scheduledDelaysMs.isEmpty)
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: false,
+        hasConnectTimer: false,
+        hasSendTimer: false,
+        hasReceiveTimer: false
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+    task.cancel()
+  }
+
+  func testRemoveTask_returnsImmutableSnapshotAndCancelsAllTimers() {
+    let scheduler = FakeTurboTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let task = session.dataTask(with: URL(string: "https://example.com/snapshot")!)
+    let ctx = delegate.registerTask(
+      task: task,
+      followRedirects: false,
+      allowBadCertificates: true,
+      hasRequestBody: false,
+      connectTimeoutMs: 2_000,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: 5_000
+    )
+    ctx.startTimers(for: task)
+    XCTAssertEqual(2, scheduler.activeCount)
+
+    let snapshot = delegate.removeTask(for: task)
+    XCTAssertEqual(0, scheduler.activeCount, "Removing task must cancel all scheduled timers")
+    XCTAssertEqual(false, snapshot?.followRedirects)
+    XCTAssertEqual(true, snapshot?.allowBadCertificates)
+    XCTAssertNil(snapshot?.timedOutErrorCode)
+
+    // Subsequent startTimers or stale callbacks after finish must be no-ops
+    ctx.startTimers(for: task)
+    XCTAssertEqual(0, scheduler.activeCount)
+    task.cancel()
   }
 
   private func createTestServerTrust(host: String = "test.example.local") throws -> SecTrust {
@@ -445,5 +754,76 @@ private final class StubAuthenticationChallengeSender: NSObject, URLAuthenticati
   func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
   func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
   func cancel(_ challenge: URLAuthenticationChallenge) {}
+}
+
+/// Deterministic in-memory `TurboTimerScheduler` for non-flaky, zero-sleep timeout tests.
+internal final class FakeTurboTimerScheduler: TurboTimerScheduler {
+  internal final class ScheduledHandle: TurboTimerHandle {
+    let delayMs: Int64
+    private let work: () -> Void
+    private let lock = NSLock()
+    private(set) var isCancelled = false
+    private(set) var hasFired = false
+
+    init(delayMs: Int64, work: @escaping () -> Void) {
+      self.delayMs = delayMs
+      self.work = work
+    }
+
+    var isActive: Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      return !isCancelled && !hasFired
+    }
+
+    func cancel() {
+      lock.lock()
+      isCancelled = true
+      lock.unlock()
+    }
+
+    func fire() -> Bool {
+      lock.lock()
+      if isCancelled || hasFired {
+        lock.unlock()
+        return false
+      }
+      hasFired = true
+      lock.unlock()
+      work()
+      return true
+    }
+  }
+
+  private let lock = NSLock()
+  private var handles: [ScheduledHandle] = []
+
+  var scheduledDelaysMs: [Int64] {
+    lock.lock()
+    defer { lock.unlock() }
+    return handles.map { $0.delayMs }
+  }
+
+  var activeCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return handles.filter { $0.isActive }.count
+  }
+
+  func schedule(afterMs delayMs: Int64, execute work: @escaping () -> Void) -> TurboTimerHandle {
+    let handle = ScheduledHandle(delayMs: delayMs, work: work)
+    lock.lock()
+    handles.append(handle)
+    lock.unlock()
+    return handle
+  }
+
+  @discardableResult
+  func fireNext(delayMs: Int64) -> Bool {
+    lock.lock()
+    let target = handles.first { $0.isActive && $0.delayMs == delayMs }
+    lock.unlock()
+    return target?.fire() ?? false
+  }
 }
 

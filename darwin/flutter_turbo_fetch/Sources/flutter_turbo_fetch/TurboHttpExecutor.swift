@@ -8,8 +8,42 @@
 import Foundation
 
 /// URLSession request execution and in-flight task management layer responsible for
-/// defensive request building, one-shot response body buffering, and error classification.
+/// request orchestration, race-safe active task tracking, and guaranteed one-shot completion.
 internal class TurboHttpExecutor {
+  private final class ActiveTaskEntry {
+    private let lock = NSLock()
+    private var _task: URLSessionDataTask?
+    private var completed = false
+    private let onResult: (TurboHttpResponse) -> Void
+
+    init(onResult: @escaping (TurboHttpResponse) -> Void) {
+      self.onResult = onResult
+    }
+
+    var task: URLSessionDataTask? {
+      lock.lock()
+      defer { lock.unlock() }
+      return _task
+    }
+
+    func setTask(_ task: URLSessionDataTask) {
+      lock.lock()
+      _task = task
+      lock.unlock()
+    }
+
+    func finishOnce(_ response: TurboHttpResponse) {
+      lock.lock()
+      if completed {
+        lock.unlock()
+        return
+      }
+      completed = true
+      lock.unlock()
+      onResult(response)
+    }
+  }
+
   private let sessionManager: TurboSessionManager
   private let lock = NSLock()
   private var activeTasks: [String: URLSessionDataTask] = [:]
@@ -67,44 +101,53 @@ internal class TurboHttpExecutor {
     onResult: @escaping (TurboHttpResponse) -> Void
   ) {
     let urlRequest: URLRequest
+    let normalizedMethod: String
     let hasRequestBody: Bool
     do {
-      (urlRequest, hasRequestBody) = try buildUrlRequest(from: request)
-    } catch let RequestBuildError.invalidParameter(message) {
-      let errorResponse = TurboHttpResponse(
-        errorCode: "connectionError",
-        errorMessage: message
+      (urlRequest, normalizedMethod, hasRequestBody) = try TurboUrlSessionHelpers.buildUrlRequest(
+        from: request
       )
-      onResult(errorResponse)
+    } catch let TurboRequestBuildError.invalidParameter(message) {
+      onResult(
+        TurboHttpResponse(
+          errorCode: "connectionError",
+          errorMessage: message
+        )
+      )
       return
     } catch {
-      let errorResponse = TurboHttpResponse(
-        errorCode: "connectionError",
-        errorMessage: error.localizedDescription
+      onResult(
+        TurboHttpResponse(
+          errorCode: "connectionError",
+          errorMessage: error.localizedDescription
+        )
       )
-      onResult(errorResponse)
       return
     }
 
     let session = sessionManager.acquireSession()
+    let entry = ActiveTaskEntry(onResult: onResult)
 
     // Use completionHandler API (never URLSessionDataDelegate) so CFNetwork concatenates chunks in C/C++ layer.
-    var createdTask: URLSessionDataTask?
-    let task = session.dataTask(with: urlRequest) { [weak self] data, response, error in
-      guard let self = self else { return }
-      let (resolvedTask, taskContext) = self.cleanupTask(
-        for: request.requestId,
-        fallbackTask: createdTask
-      )
+    let task = session.dataTask(with: urlRequest) { [weak self, weak sessionManager] data, response, error in
+      let resolvedTask = entry.task
+      let taskSnapshot: TurboTaskContextSnapshot?
+      if let self = self {
+        taskSnapshot = self.cleanupTask(for: request.requestId, task: resolvedTask)
+      } else if let sessionManager = sessionManager, let resolvedTask = resolvedTask {
+        taskSnapshot = sessionManager.removeTask(for: resolvedTask)
+      } else {
+        taskSnapshot = nil
+      }
 
       if let error = error {
-        let (errorCode, errorMessage) = self.classifyError(
+        let (errorCode, errorMessage) = TurboUrlSessionHelpers.classifyError(
           error,
           task: resolvedTask,
-          context: taskContext,
+          context: taskSnapshot,
           request: request
         )
-        onResult(
+        entry.finishOnce(
           TurboHttpResponse(
             errorCode: errorCode,
             errorMessage: errorMessage
@@ -114,7 +157,7 @@ internal class TurboHttpExecutor {
       }
 
       guard let httpResponse = response as? HTTPURLResponse else {
-        onResult(
+        entry.finishOnce(
           TurboHttpResponse(
             errorCode: "connectionError",
             errorMessage: "Non-HTTP response received"
@@ -123,20 +166,21 @@ internal class TurboHttpExecutor {
         return
       }
 
-      onResult(
-        self.buildResponse(
+      entry.finishOnce(
+        TurboUrlSessionHelpers.buildResponse(
           httpResponse: httpResponse,
           data: data,
+          requestMethod: normalizedMethod,
           maxResponseBytes: request.maxResponseBytes
         )
       )
     }
 
-    // Register active task and delegate context synchronously before starting the task
-    lock.lock()
-    createdTask = task
-    activeTasks[request.requestId] = task
-    sessionManager.registerTask(
+    entry.setTask(task)
+
+    // Register delegate context first, then active task map (avoiding nested locks),
+    // then arm phase timers (becomes a no-op if cancel/shutdown already ran), then resume.
+    let taskContext = sessionManager.registerTask(
       task: task,
       followRedirects: request.followRedirects,
       allowBadCertificates: request.allowBadCertificates,
@@ -145,198 +189,28 @@ internal class TurboHttpExecutor {
       sendTimeoutMs: request.sendTimeoutMs,
       receiveTimeoutMs: request.receiveTimeoutMs
     )
+
+    lock.lock()
+    activeTasks[request.requestId] = task
     lock.unlock()
 
+    taskContext.startTimers(for: task)
     task.resume()
-  }
-
-  private func buildUrlRequest(from request: TurboHttpRequest) throws -> (URLRequest, Bool) {
-    guard let components = URLComponents(string: request.url),
-          let scheme = components.scheme?.lowercased(),
-          scheme == "http" || scheme == "https",
-          let host = components.host,
-          !host.isEmpty,
-          let url = components.url
-    else {
-      throw RequestBuildError.invalidParameter("Invalid request URL: \(request.url)")
-    }
-
-    var urlRequest = URLRequest(url: url)
-    let method = request.method.uppercased()
-    urlRequest.httpMethod = method
-
-    let timeoutCandidates = [
-      request.receiveTimeoutMs,
-      request.connectTimeoutMs,
-      request.sendTimeoutMs,
-    ].compactMap { $0 }.filter { $0 > 0 }
-    if let maxTimeoutMs = timeoutCandidates.max() {
-      urlRequest.timeoutInterval = TimeInterval(maxTimeoutMs) / 1000.0
-    }
-
-    for (rawKey, rawValue) in request.headers {
-      guard let key = rawKey, let value = rawValue else { continue }
-      if Self.containsForbiddenHeaderCharacters(key, isName: true)
-        || Self.containsForbiddenHeaderCharacters(value, isName: false)
-      {
-        throw RequestBuildError.invalidParameter("Invalid characters in request header.")
-      }
-      urlRequest.addValue(value, forHTTPHeaderField: key)
-    }
-
-    let hasRequestBody: Bool
-    if method != "GET" && method != "HEAD", let bodyTypedData = request.body {
-      urlRequest.httpBody = bodyTypedData.data
-      hasRequestBody = !bodyTypedData.data.isEmpty
-    } else {
-      hasRequestBody = false
-    }
-
-    return (urlRequest, hasRequestBody)
-  }
-
-  private func buildResponse(
-    httpResponse: HTTPURLResponse,
-    data: Data?,
-    maxResponseBytes: Int64?
-  ) -> TurboHttpResponse {
-    if let maxBytes = maxResponseBytes {
-      let safeMaxBytes = max(0, maxBytes)
-      let expectedLength = httpResponse.expectedContentLength
-      if expectedLength > 0 && expectedLength > safeMaxBytes {
-        return TurboHttpResponse(
-          errorCode: "maxResponseBytesExceeded",
-          errorMessage:
-            "Response body exceeded maxResponseBytes limit (\(safeMaxBytes) bytes, contentLength: \(expectedLength))"
-        )
-      }
-
-      let actualBytes = Int64(data?.count ?? 0)
-      if actualBytes > safeMaxBytes {
-        return TurboHttpResponse(
-          errorCode: "maxResponseBytesExceeded",
-          errorMessage:
-            "Response body exceeded maxResponseBytes limit (\(safeMaxBytes) bytes, actual: \(actualBytes) bytes)"
-        )
-      }
-    }
-
-    var headersMap: [String?: Any?] = [:]
-    for (rawKey, rawValue) in httpResponse.allHeaderFields {
-      let key = String(describing: rawKey).lowercased()
-      let value = String(describing: rawValue)
-      if var existingList = headersMap[key] as? [String] {
-        existingList.append(value)
-        headersMap[key] = existingList
-      } else {
-        headersMap[key] = [value]
-      }
-    }
-
-    let bodyData = FlutterStandardTypedData(bytes: data ?? Data())
-    let statusCode = Int64(httpResponse.statusCode)
-    let statusMessage = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
-
-    return TurboHttpResponse(
-      statusCode: statusCode,
-      statusMessage: statusMessage,
-      headers: headersMap,
-      body: bodyData
-    )
   }
 
   private func cleanupTask(
     for requestId: String,
-    fallbackTask: URLSessionDataTask?
-  ) -> (URLSessionDataTask?, TaskContext?) {
+    task: URLSessionDataTask?
+  ) -> TurboTaskContextSnapshot? {
     lock.lock()
-    let removedTask = activeTasks.removeValue(forKey: requestId)
-    let resolvedTask = removedTask ?? fallbackTask
+    if let task = task, activeTasks[requestId] === task {
+      activeTasks.removeValue(forKey: requestId)
+    }
     lock.unlock()
 
-    guard let task = resolvedTask else {
-      return (nil, nil)
+    guard let task = task else {
+      return nil
     }
-    let context = sessionManager.removeTask(for: task)
-    return (task, context)
-  }
-
-  // ---------------------------------------------------------------------------
-  // Error Classification & Validation Helpers
-  // ---------------------------------------------------------------------------
-
-  func classifyError(
-    _ error: Error,
-    task: URLSessionTask?,
-    context: TaskContext?,
-    request: TurboHttpRequest
-  ) -> (String, String) {
-    if let timedOutCode = context?.timedOutErrorCode {
-      return (timedOutCode, "Request timed out (\(timedOutCode))")
-    }
-
-    let nsError = error as NSError
-    if nsError.domain == NSURLErrorDomain {
-      switch nsError.code {
-      case NSURLErrorCancelled:
-        return ("cancel", nsError.localizedDescription)
-      case NSURLErrorTimedOut:
-        let sentBytes = task?.countOfBytesSent ?? 0
-        let receivedBytes = task?.countOfBytesReceived ?? 0
-        if sentBytes == 0 && receivedBytes == 0 && request.connectTimeoutMs != nil {
-          return ("connectionTimeout", nsError.localizedDescription)
-        }
-        if let ctx = context,
-           ctx.hasRequestBody && !ctx.isBodySendCompleted && request.sendTimeoutMs != nil
-        {
-          return ("sendTimeout", nsError.localizedDescription)
-        }
-        return ("receiveTimeout", nsError.localizedDescription)
-      case NSURLErrorServerCertificateHasBadDate,
-           NSURLErrorServerCertificateUntrusted,
-           NSURLErrorServerCertificateHasUnknownRoot,
-           NSURLErrorServerCertificateNotYetValid,
-           NSURLErrorClientCertificateRejected,
-           NSURLErrorClientCertificateRequired,
-           NSURLErrorSecureConnectionFailed:
-        return ("badCertificate", nsError.localizedDescription)
-      case NSURLErrorNotConnectedToInternet,
-           NSURLErrorCannotFindHost,
-           NSURLErrorCannotConnectToHost,
-           NSURLErrorNetworkConnectionLost,
-           NSURLErrorDNSLookupFailed,
-           NSURLErrorHTTPTooManyRedirects,
-           NSURLErrorResourceUnavailable,
-           NSURLErrorRedirectToNonExistentLocation,
-           NSURLErrorInternationalRoamingOff,
-           NSURLErrorCallIsActive,
-           NSURLErrorDataNotAllowed:
-        return ("connectionError", nsError.localizedDescription)
-      default:
-        return ("unknown", nsError.localizedDescription)
-      }
-    }
-    return ("unknown", error.localizedDescription)
-  }
-
-  private static func containsForbiddenHeaderCharacters(_ text: String, isName: Bool) -> Bool {
-    if isName && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return true
-    }
-    for scalar in text.unicodeScalars {
-      let v = scalar.value
-      if v == 0x0D || v == 0x0A || v == 0x00 {
-        return true
-      }
-      if isName && (v <= 0x20 || v == 0x3A || v >= 0x7F) {
-        return true
-      }
-    }
-    return false
-  }
-
-  private enum RequestBuildError: Error {
-    case invalidParameter(String)
+    return sessionManager.removeTask(for: task)
   }
 }
-
