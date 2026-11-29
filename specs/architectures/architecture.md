@@ -1,36 +1,40 @@
 # 全体アーキテクチャ仕様
 
-> 設計背景・ボトルネック分析・既存パッケージの比較根拠については [`docs/design-rationale.md`](../../docs/design-rationale.md) を参照。
+> 設計背景・ボトルネック分析・既存パッケージ比較は [`docs/design-rationale.md`](../../docs/design-rationale.md) を参照。
 
----
+## 1. 対象プラットフォーム & 技術スタック
 
-## 1. 一気通貫パイプライン構造
+| プラットフォーム | 最小動作要件 | ネイティブ技術スタック |
+| :--- | :--- | :--- |
+| **Android** | `minSdk = 24`（Android 7.0+） | Kotlin, `OkHttp3`（既定） / `Cronet`（ビルド時切替） |
+| **iOS / macOS** | iOS `13.0+` / macOS `10.15+`（`sharedDarwinSource: true`、CocoaPods / SPM） | Swift, `URLSession` |
+| **Windows** | Windows 10 1809（Build 17763）以降（64-bit: x64 / ARM64） | C++17, `WinHTTP` |
+| **Linux** | Ubuntu 20.04+ / Debian 11+ / glibc 2.31+（64-bit: x64 / ARM64） | C++17, `libcurl` |
+| **Web** | 非サポート（`UnsupportedError`） | — |
+
+- **Dart / Flutter**: Flutter `>=3.24.0`, Dart `^3.5.0`, `dio: ^5.4.0`（正本: [`pubspec.yaml`](../../pubspec.yaml)）
+- **通信ブリッジ**: `pigeon`（正本: [`pigeons/messages.dart`](../../pigeons/messages.dart)）
+
+## 2. 一気通貫パイプラインと責務境界
 
 ```text
-[ネイティブ層: Android (OkHttp3 / Cronet) / iOS & macOS (URLSession) / Windows (WinHTTP) / Linux (libcurl)]
-  ├─ OS バックグラウンドスレッドで HTTP/2 多重化通信・TLS 復号・チャンク結合を完結
-  ├─ maxResponseBytes 指定時は上限超過時に切り詰めずエラー返却（ストリーム読み出し時は即時中断）
-  └─ 完成した単一の生バイト配列 (Uint8List) を 1 リクエストにつき 1 回のみ Dart へ返却
+[ネイティブ層: FlutterTurboFetchPlugin / TurboHttpExecutor / TurboClientManager or TurboSessionManager]
+  ├─ OS バックグラウンドで HTTP/2 多重化・TLS 復号・チャンク結合を完結
+  ├─ maxResponseBytes 超過時は切り詰めずエラー返却（ストリーム読み出し時は即時中断）
+  └─ 完成した単一の生バイト配列 (Uint8List) を 1 リクエスト 1 往復で Dart へ返却
+        │ (Pigeon)
+        ▼
+[Dart Adapter 層: TurboHttpAdapter] → 単一チャンクストリームの ResponseBody へラップ
         │
-        ▼ (Pigeon / StandardMessageCodec による 1 往復転送)
-[Dart Main Isolate (TurboHttpAdapter + TurboTransformer + TurboOptions)]
-  ├─ ResponseBody.fromBytes(bytes) により単一チャンクの Stream<Uint8List> としてラップ
-  ├─ 閾値未満または stream / mapper なし bytes: Main Isolate で O(1) 解決
-  └─ 閾値以上: TransferableTypedData (O(1) ゼロコピー) で Worker Isolate へ転送
-        │
-        ▼ (セマフォで同時起動数を制御)
-[Dart Worker Isolate (Isolate.run)]
-  ├─ 一次デコード (plain: utf8.decode / json: utf8.decoder.fuse(json.decoder))
-  ├─ 後処理フック (TurboOptions.mapper): 同一 Isolate 内でドメインモデル等への変換まで完結
-  └─ Isolate.exit (O(1) ゼロコピー) で最終成果物のみを Main Isolate へ返却
+        ▼
+[Dart Transform 層: TurboTransformer + TurboOptions]
+  ├─ 閾値未満 or stream / mapper なし bytes: Main Isolate で O(1) 解決
+  └─ 閾値以上: セマフォ制御下の単発 Worker Isolate へゼロコピー転送
+       → 一次デコード（plain / 中間文字列なし JSON）+ mapper 後処理 → ゼロコピー返却
 ```
 
----
+## 3. 設計上の絶対原則（アンチパターン防止）
 
-## 2. 各層の責務境界
-
-| レイヤー | 担当コンポーネント | 主な責務（入出力） |
-| :--- | :--- | :--- |
-| **ネイティブ通信層**<br>(Android / Darwin / Windows / Linux) | `FlutterTurboFetchPlugin`<br>`TurboHttpExecutor`<br>`TurboClientManager` / `TurboSessionManager` | リクエスト情報を受け取り、OS バックグラウンドで一括受信した結合済みバイト配列・ステータス・ヘッダを返す |
-| **Dart Adapter 層** | `TurboHttpAdapter`<br>(`HttpClientAdapter`) | `RequestOptions` とボディストリームをネイティブへ渡し、返却された `Uint8List` を単一チャンクの `ResponseBody` としてラップする |
-| **Dart Transform 層** | `TurboTransformer` + `TurboOptions`<br>(`BackgroundTransformer`) | 単一チャンク `ResponseBody` から `ResponseType` に応じた一次デコードおよび `mapper` 後処理を実行する |
+1. **ネイティブ層でのデータパース禁止**: ネイティブは生バイト配列（`Uint8List`）の一括結合・返却に徹し、JSON パース等の加工を行わない。
+2. **チャンク毎の Dart 転送禁止**: 途中チャンクを細切れに送らず、OS 側で受信完了まで結合して 1 リクエストにつき 1 回のみ返却する。
+3. **常駐ワーカープールの禁止**: コピー転送を伴う常駐ワーカープールを避け、単発 Worker Isolate によるゼロコピー往復転送を採用する。

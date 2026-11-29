@@ -1,32 +1,20 @@
 # flutter_turbo_fetch 内部仕様・開発管理 (`specs/`)
 
-このディレクトリは、`flutter_turbo_fetch` プロジェクトの **AI エージェントおよびメンテナー向けの内部仕様、開発ガイドライン、および開発履歴（日本語正本）** を配置する作業領域です。
+AI エージェント・メンテナー向けの内部仕様および運用規約（日本語正本）。
+横断ルールは [`AGENTS.md`](../AGENTS.md)、利用者向け公開リファレンス（英語）は [`docs/`](../docs/README.md) を参照。
 
-プロジェクト全体の横断ルールについては、ルートの [`AGENTS.md`](../AGENTS.md) を参照してください。  
-利用者向けの公開技術資料・リファレンス（英語）については、[`../docs/`](../docs/README.md) を参照してください。
-
----
-
-## 構成一覧
-
-### 1. 開発ロードマップ・履歴
-
-- [`roadmap.md`](roadmap.md): Phase 0〜Phase 6 の開発ステップと達成履歴
-
-### 2. 開発ガイドライン・運用規約 (`guidelines/`)
-
-- [`guidelines/directory-structure.md`](guidelines/directory-structure.md): ディレクトリ構成・配置ガイドライン（ルート責務分離、エントリポイント一本化、命名規則）
-- [`guidelines/language-policy.md`](guidelines/language-policy.md): 言語運用ポリシー（制御系＝日本語、成果物系＝英語）
-- [`guidelines/branch-strategy.md`](guidelines/branch-strategy.md): ブランチ戦略・リリース運用ガイドライン（GitHub Flow 拡張型、`pub.dev` 公開手順）
-- [`guidelines/testing-policy.md`](guidelines/testing-policy.md): テスト方針・品質ガイドライン（階層責務、検証マトリクス、モック方針、実装規約）
-
-### 3. アーキテクチャ仕様 (`architectures/`) — What / Why
-
-- [`architectures/architecture.md`](architectures/architecture.md): 一気通貫パイプライン構造と各層の責務境界
-- [`architectures/native-layer.md`](architectures/native-layer.md): 通信ブリッジ仕様（Pigeon）、共通エラーコード、全 OS 共通のネイティブ層不変条件
-- [`architectures/android-native-layer.md`](architectures/android-native-layer.md): Android ネイティブ層仕様（OkHttp3 / Cronet ビルド時切替・固有設計・例外マッピング）
-- [`architectures/darwin-native-layer.md`](architectures/darwin-native-layer.md): iOS / macOS（Darwin）ネイティブ層仕様（URLSession 固有設計・例外マッピング）
-- [`architectures/windows-native-layer.md`](architectures/windows-native-layer.md): Windows ネイティブ層仕様（WinHTTP 固有設計・例外マッピング）
-- [`architectures/linux-native-layer.md`](architectures/linux-native-layer.md): Linux ネイティブ層仕様（libcurl 固有設計・例外マッピング）
-- [`architectures/dart-layer.md`](architectures/dart-layer.md): `TurboHttpAdapter`・`TurboTransformer`・`TurboOptions` の仕様
-- [`architectures/benchmark.md`](architectures/benchmark.md): パフォーマンス比較ベンチマーク基盤の仕様
+- **ロードマップ**: [`roadmap.md`](roadmap.md) — Phase 0〜6 の開発履歴
+- **運用ガイドライン (`guidelines/`)**:
+  - [`directory-structure.md`](guidelines/directory-structure.md) — ディレクトリ構成・配置・禁止事項
+  - [`language-policy.md`](guidelines/language-policy.md) — 日英言語分離・表記規約
+  - [`branch-strategy.md`](guidelines/branch-strategy.md) — ブランチ戦略・品質ゲート・リリース手順
+  - [`testing-policy.md`](guidelines/testing-policy.md) — テスト原則・プラットフォーム別検証要件
+- **アーキテクチャ仕様 (`architectures/`) — What / Why**:
+  - [`architecture.md`](architectures/architecture.md) — 対象環境・全体パイプライン・設計禁止事項
+  - [`native-layer.md`](architectures/native-layer.md) — Pigeon ブリッジ・共通不変条件・共通エラーコード
+  - [`android-native-layer.md`](architectures/android-native-layer.md) — Android（OkHttp3 / Cronet）固有仕様
+  - [`darwin-native-layer.md`](architectures/darwin-native-layer.md) — iOS / macOS（URLSession）固有仕様
+  - [`windows-native-layer.md`](architectures/windows-native-layer.md) — Windows（WinHTTP）固有仕様
+  - [`linux-native-layer.md`](architectures/linux-native-layer.md) — Linux（libcurl）固有仕様
+  - [`dart-layer.md`](architectures/dart-layer.md) — `TurboHttpAdapter` / `TurboTransformer` / `TurboOptions`
+  - [`benchmark.md`](architectures/benchmark.md) — 性能検証プロトコル・メトリクス契約

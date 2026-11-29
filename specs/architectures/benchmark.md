@@ -1,97 +1,39 @@
 # ベンチマーク・性能検証仕様（`benchmark.md`）
 
-> 実測結果および技術評価レポートについては [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/)（[`android.md`](../../docs/benchmarks/android.md), [`windows.md`](../../docs/benchmarks/windows.md), [`linux.md`](../../docs/benchmarks/linux.md), [`ios.md`](../../docs/benchmarks/ios.md)）を参照。
+> 実測結果および各 OS の再現手順は [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/)（Android ランブックは `.agents/skills/android-benchmark/SKILL.md`）を参照。
 
----
+## 1. 比較プリセットとシナリオ（10 周スイープ）
 
-## 1. 比較対象プリセットと計測シナリオ
+| プリセット | アダプタ / トランスフォーマー | 特徴 |
+| :--- | :--- | :--- |
+| **① IO (HTTP/1.1)** | `IOHttpClientAdapter` / `BackgroundTransformer` | Dio 標準（50KiB 超で都度 `compute`） |
+| **② dio_http2** | `Http2Adapter` / `BackgroundTransformer` | 純 Dart HTTP/2（64KiB 初期ウィンドウ） |
+| **③ TurboFetch** | **`TurboHttpAdapter`** / **`TurboTransformer`** | **ネイティブ一括受信 ＋ 24KiB 閾値ゼロコピー変換** |
 
-### 1.1 比較対象プリセット（3構成）
+※ `native_dio_adapter` は Windows フォールバックおよび Android 自己署名証明書非対応のため比較対象外。
 
-同一のベンチマークシナリオ・同一の HTTP/2 モックサーバーに対して、以下の 3 構成を公平に比較する（個別実行および 3 構成一括連続実行をサポート）。
-
-| プリセット名 | アダプタ（`HttpClientAdapter`） | トランスフォーマー（`Transformer`） | 方式・特徴 |
-| :--- | :--- | :--- | :--- |
-| **① IO (HTTP/1.1)** | `IOHttpClientAdapter` | `BackgroundTransformer` | Dio 標準構成（`dart:io`、50KiB 超で都度 `compute`） |
-| **② dio_http2** | `Http2Adapter` | `BackgroundTransformer` | 純粋 Dart 実装の HTTP/2（`package:http2`、64KiB 初期ウィンドウ） |
-| **③ TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **OS ネイティブ一括受信 ＋ 24KiB 閾値ゼロコピー変換** |
-
-> ※ `native_dio_adapter` は Windows で `IOHttpClientAdapter` へフォールバックされるほか、Android での自己署名証明書許可（`allowBadCertificates`）に非対応であるため比較対象外とする。なお、本プラグインの Android `Cronet` エンジンでも同様に `allowBadCertificates = true` は非サポートであり、Cronet 計測時は後述の Android Network Security Config を用いる。
-
-### 1.2 計測シナリオ（実用スイープ × 10周）
-
-全サイズを順次リクエストするシーケンスを **10周（10セット）** 実行し、プールされたワーカーで最大並列数を制御しながら最後の JSON パース完了までを計測する。
-
-| シナリオ | サイズ構成（1周あたり） | 最大並列度 | 総リクエスト数（10周） | 主な検証観点 |
+| シナリオ | サイズ構成（1 周） | 最大並列度 | 総リクエスト数（10 周） | 検証観点 |
 | :--- | :--- | :---: | :---: | :--- |
-| **計測A** | **5KiB 〜 45KiB**（5KiB 刻み・9段階） | **3並列** | **90 req** | **24KiB 境界・軽量通信の応答性**（Main / Isolate 切替挙動） |
-| **計測B** | **10KiB 〜 100KiB**（10KiB 刻み・10段階） | **5並列** | **100 req** | **実運用標準負荷の総合性能**（標準 API サイズでの実効速度） |
-| **計測C** | **20KiB 〜 200KiB**（20KiB 刻み・10段階） | **10並列** | **100 req** | **高多重・セマフォ上限時の耐性**（HTTP/2 多重化とピークメモリ安定性） |
+| **A** | 5KiB〜45KiB（5KiB 刻み・9 段階） | 3 | 90 req | 24KiB 境界・軽量応答性 |
+| **B** | 10KiB〜100KiB（10KiB 刻み・10 段階） | 5 | 100 req | 実運用標準負荷 |
+| **C** | 20KiB〜200KiB（20KiB 刻み・10 段階） | 10 | 100 req | 高多重・HTTP/2・ピークメモリ耐性 |
 
-### 1.3 計測プロトコル体系
+## 2. 計測プロトコルとメトリクス契約
 
-1. **分割パイプライン厳密プロトコル（標準プロトコル）**:
-   - **適用方針**: 全プラットフォームの公式計測に適用する共通標準仕様（Android `OkHttp3`/`Cronet`・iOS・Windows・Linux で採用済み、macOS は未実施）。集計は `tool/benchmark/` の共通 CLI ツールを使用する（`plot_benchmark.py` によるグラフ生成は任意）。
-   - **計測方式**: 全方式で `ResponseType.bytes` により全バイト受信完了までを **Net Time**、受信済み生バイト列に対するデコード・オフロード待ち時間を **Parse Time** として厳密に分離計測する。
-   - **統計・監査**: **ウォームアップ 1 試行 ＋ 本測定 10 試行（N=10）** をラウンドロビン順で実行して熱スロットリングやキャッシュ偏りを排除し、サーバー側の独立イベントログと 1 リクエスト単位で照合・監査する。
-   - **構造化ログ・メタデータ共通仕様**:
-     - デバイス出力ログのプレフィックスはプラットフォーム非依存の `TURBO_BENCHMARK ` とする（既存 iOS ログとの後方互換のため、`tool/benchmark/export_benchmark.py` は `IOS_BENCHMARK ` も受理する）。
-     - 端末内一時証跡ファイル名は `turbo-benchmark.jsonl` / `turbo-benchmark-diagnostic.txt` とする。
-     - `session_start` レコードには `platform`（例: `android`, `ios`, `macos`, `windows`, `linux`）および `engine`（例: `okhttp`, `cronet`, `urlsession`, `winhttp`, `libcurl`、`--dart-define=BENCHMARK_ENGINE=...` で明示指定可能）を含める。
-   - **Android 2 エンジン（`OkHttp3` / `Cronet`）の個別計測と証跡配置**:
-     - Android はビルド時切替（`flutter_turbo_fetch.androidEngine`）により `okhttp` と `cronet` を個別にビルド・計測する。リポジトリの既定状態は `okhttp`（`example/android/gradle.properties` 未指定）を維持し、`cronet` 計測時のみ一時的に `flutter_turbo_fetch.androidEngine=cronet` を指定する。
-     - **ローカル TLS 検証条件**: `okhttp` 計測では `BENCHMARK_LOCAL_TLS=true`（`allowBadCertificates: true`）を使用する。`cronet` 計測では `allowBadCertificates = true` 非サポートのため `BENCHMARK_LOCAL_TLS=false` とし、Android Network Security Config によりローカルベンチマーク用自己署名証明書を信頼させて計測する。
-     - **証跡・レポート配置**: 生データは `tool/benchmark/data/android/<YYYY-MM-DD>-<engine>-*.csv` に保存し、公開レポートは `docs/benchmarks/android.md` 1 本に `OkHttp3` / `Cronet` 双方の実測結果と直接比較を統合する。
-2. **通常パイプラインプロトコル（補助）**:
-   - **適用環境**: `example/` の GUI 通常スイートおよび `integration_test` による実利用時の総合所要時間の補助収集。
-   - **特徴・制約**: `ResponseType.json` のまま `fetch()` 開始〜ヘッダ受領を Net Time、ボディ受信＋デコードを Parse Time として計測するため、ストリーミング型（IO / dio_http2）では Parse Time にダウンロード時間が混入する。
+- **分割パイプライン厳密プロトコル（公式標準）**: 全方式で `ResponseType.bytes` により **Net Time**（`fetch()` 開始〜全本文バイト受領）と **Parse Time**（`transformResponse` 開始〜デコード・マッピング完了、セマフォ待ち含む）を厳密分離する。**ウォームアップ 1 試行 ＋ 本測定 10 試行（N=10）** をラウンドロビン順で実行し、モックサーバー（`example/server/`）の独立イベントログと 1 リクエスト単位で監査する（Android `OkHttp3`/`Cronet`・iOS・Windows・Linux 採用済み、macOS 未実施）。
+- **通常パイプライン（補助）**: `example/` GUI 通常スイート・`integration_test` による `ResponseType.json` 補助計測（ストリーミング型では Parse Time に通信時間が混入する）。
+- **収集メトリクス**: Total Wall Time (ms)、Net Time / Parse Time (Avg / P50 / P95, ms)、Jank Frames（16.6ms 超、Release では N/A）、Max Frame Duration (ms)、Peak RSS / Delta (MiB)。
+- **証跡契約**: 構造化ログプレフィックスは `TURBO_BENCHMARK `（後方互換で `IOS_BENCHMARK ` も受理）、一時ファイルは `turbo-benchmark.jsonl` / `turbo-benchmark-diagnostic.txt`、`session_start` に `platform` / `engine` メタデータを含める。デスクトップ自動実行時は `session_complete` / `session_failed` 出力を検知して停止する。
 
----
+## 3. 実行前提・安全性・プラットフォーム別構成
 
-## 2. 収集メトリクスと計測境界
+- **必須条件**: 公式計測は **Release ビルド必須**。未取得・全失敗・取得不能な値（Release のフレーム計測等）はゼロ置換せず **N/A** とする。
+- **公開安全性**: ログ・レポートに端末 ID、ユーザー名、LAN アドレス、秘密鍵、証明書、署名情報を含めない。Simulator・ホストテスト結果を実機値として流用しない。
+- **ビルド時パラメータ契約**: `BENCHMARK_BASE_URL` / `BENCHMARK_LOCAL_TLS` / `BENCHMARK_ENGINE` / `BENCHMARK_SOURCE_SHA` を注入して `VerifiedBenchmarkApp` を起動する。Android のリポジトリ既定は `okhttp` を維持し、`cronet` 計測時のみ一時切替する。
 
-### 2.1 メトリクス定義
-
-| メトリクス項目 | 単位 | 計測境界・定義 |
-| :--- | :---: | :--- |
-| **Total Wall Time** | ms | 10周の全リクエスト完了までの総所要時間（実効スループット） |
-| **Net Time (Avg / P50 / P95)** | ms | `fetch()` 開始 〜 アダプタから全本文バイト列（または `ResponseBody`）が返却されるまでの経過時間 |
-| **Parse Time (Avg / P50 / P95)** | ms | `transformResponse` 開始 〜 デコード・マッピング完了までの実効待ち時間（セマフォ獲得待ち時間を含む） |
-| **Jank Frames** | 回 (%) | `SchedulerBinding`（`FrameTiming`）で 16.6ms（60fps 基準）を超過したフレーム数と発生率（※Flutter の仕様上、Release ビルドでは無効化されるため実機では N/A） |
-| **Max Frame Duration** | ms | 計測中に発生した単一フレームの最大所要時間（UI フリーズの最大幅） |
-| **Peak RSS / Delta** | MiB | `ProcessInfo.currentRss` による計測中の最大メモリ消費量および開始時からの増分 |
-
-### 2.2 欠損値および安全性の原則
-
-- 未取得の計測、全失敗時の統計、RSS 取得例外、フレーム未取得（Release 実機等）はゼロに置換せず **N/A** とする。
-- 公開ログおよびレポートには端末 ID、ユーザー名、LAN アドレス、秘密鍵、証明書、署名情報を含めない。
-- Simulator やホストテストの数値を実機結果として流用・偽装しない。実機計測が未実施の場合は未実施と明記する。
-
----
-
-## 3. 実行前提条件と共通手順
-
-1. **Release ビルド必須**: JIT オーバーヘッドや assert、デバッガ通信による歪みを排除するため、必ず `--release` モードで実行する。
-2. **HTTP/2 モックサーバーの起動**:
-   - 厳密計測では SAN 付き自己署名証明書を生成し、`REQUIRE_TLS=1 BENCHMARK_LOG=1` で `node example/server/http2_mock_server.mjs` を起動してサーバー側イベントログ（JSONL）を記録する。
-3. **厳密分割プロトコルの共通ビルド契約（`example/` ディレクトリ）**:
-   - 全プラットフォーム共通で `fvm flutter build <target> --release -t lib/main.dart` に以下の `--dart-define` を指定して `VerifiedBenchmarkApp` を起動する：
-     - `BENCHMARK_BASE_URL`: 接続先オリジン（`https://...`）
-     - `BENCHMARK_LOCAL_TLS`: 自己署名証明書バイパス可否（`true` / Android Cronet のみ `false`）
-     - `BENCHMARK_ENGINE`: エンジン識別子（`okhttp` / `cronet` / `urlsession` / `winhttp` / `libcurl`）
-     - `BENCHMARK_SOURCE_SHA`: 計測対象の `git rev-parse HEAD`
-   - 完了後、`tool/benchmark/export_benchmark.py` に端末証跡ログとサーバーログを渡して 1対1 監査・CSV 出力を行う（各 OS 固有の再現コマンド詳細は `docs/benchmarks/<platform>.md` を参照）。
-
-| プラットフォーム | ビルドターゲット / エンジン | 接続先 (`BENCHMARK_BASE_URL`) | `BENCHMARK_LOCAL_TLS` | 端末証跡の取得元と保存先 |
-| :--- | :--- | :--- | :---: | :--- |
-| **Android (OkHttp3)** | `apk` / `okhttp`（既定） | `https://127.0.0.1:8443`（`adb reverse`）等 | `true` | `adb logcat` (`TURBO_BENCHMARK`) → `data/android/<DATE>-okhttp` |
-| **Android (Cronet)** | `apk` / `cronet`（一時切替） | 同上（Network Security Config で信頼） | `false` | `adb logcat` (`TURBO_BENCHMARK`) → `data/android/<DATE>-cronet` |
-| **iOS 実機** | `ios` / `urlsession` | `https://<LAN_IP>:8444` | `true` | ホストログ / `turbo-benchmark.jsonl` → `data/ios/<DATE>` |
-| **Windows Desktop** | `windows` / `winhttp` | `https://127.0.0.1:8443` | `true` | `%TEMP%\turbo-benchmark.jsonl` → `data/windows/<DATE>` |
-| **Linux Desktop** | `linux` / `libcurl` | `https://127.0.0.1:8443` | `true` | `/tmp/turbo-benchmark.jsonl` → `data/linux/<DATE>` |
-| **macOS Desktop** | `macos` / `urlsession` | `https://127.0.0.1:8443` | `true` | `$TMPDIR/turbo-benchmark.jsonl` → `data/macos/<DATE>` |
-
-   - **デスクトップ自動実行時の終了検知**: `VerifiedBenchmarkApp` は完了後もウィンドウを開いたまま待機するため、`Directory.systemTemp`（Windows: `%TEMP%`, Linux: `/tmp`, macOS: `$TMPDIR`）配下の `turbo-benchmark.jsonl` に `"type":"session_complete"`（または `"type":"session_failed"`）が出力されたことを検知してアプリおよびモックサーバーを停止する。
-4. **補助実行コマンド（通常パイプライン）**:
-   - GUI 通常スイート: `fvm flutter run --release -d <device_id>`
-   - CLI 統合テスト: `fvm flutter test integration_test/benchmark_suite_test.dart -d <device_id> --release`
+| プラットフォーム | `BENCHMARK_ENGINE` | `BENCHMARK_LOCAL_TLS` | 証跡保存先（`tool/benchmark/` 配下） |
+| :--- | :--- | :---: | :--- |
+| **Android (OkHttp3)** | `okhttp`（既定） | `true` | `data/android/<DATE>-okhttp-*.csv` |
+| **Android (Cronet)** | `cronet`（一時切替） | `false`（Network Security Config 利用） | `data/android/<DATE>-cronet-*.csv` |
+| **iOS / macOS** | `urlsession` | `true` | `data/ios/<DATE>-*.csv` / `data/macos/<DATE>-*.csv` |
+| **Windows / Linux** | `winhttp` / `libcurl` | `true` | `data/windows/<DATE>-*.csv` / `data/linux/<DATE>-*.csv` |
