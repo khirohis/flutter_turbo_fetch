@@ -17,6 +17,7 @@ internal enum TurboRequestBuildError: Error, Equatable {
 internal enum TurboUrlSessionHelpers {
   static let defaultTimeoutInterval: TimeInterval = 60.0
   private static let defaultTimeoutIntervalMs: Int64 = 60_000
+  private static let asciiSpaceSet = CharacterSet(charactersIn: " ")
 
   /// Validates and builds a `URLRequest` along with the normalized HTTP method and whether a
   /// non-empty request body will be transmitted.
@@ -187,7 +188,7 @@ internal enum TurboUrlSessionHelpers {
   }
 
   // ---------------------------------------------------------------------------
-  // Hot-Path Validation & Normalization Helpers
+  // Validation & Normalization Helpers
   // ---------------------------------------------------------------------------
 
   private static func normalizeAndValidateHttpMethod(_ rawMethod: String) throws -> String {
@@ -198,199 +199,50 @@ internal enum TurboUrlSessionHelpers {
       break
     }
 
-    let utf8 = rawMethod.utf8
-    guard !utf8.isEmpty else {
+    guard !rawMethod.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) else {
       throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
     }
-
-    // Reject control characters anywhere before trimming ASCII spaces.
-    for byte in utf8 {
-      if byte < 0x20 || byte == 0x7F {
-        throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
-      }
-    }
-
-    var start = utf8.startIndex
-    var end = utf8.endIndex
-    while start < end && utf8[start] == 0x20 {
-      utf8.formIndex(after: &start)
-    }
-    while end > start {
-      let prev = utf8.index(before: end)
-      if utf8[prev] == 0x20 {
-        end = prev
-      } else {
-        break
-      }
-    }
-
-    guard start < end else {
+    let trimmed = rawMethod.trimmingCharacters(in: asciiSpaceSet)
+    guard !trimmed.isEmpty, trimmed.utf8.allSatisfy(isHttpTokenByte) else {
       throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
     }
-
-    var hasLowercase = false
-    var idx = start
-    while idx < end {
-      let byte = utf8[idx]
-      if !isHttpTokenByte(byte) {
-        throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
-      }
-      if byte >= 0x61 && byte <= 0x7A {
-        hasLowercase = true
-      }
-      utf8.formIndex(after: &idx)
-    }
-
-    if !hasLowercase && start == utf8.startIndex && end == utf8.endIndex {
-      return rawMethod
-    }
-
-    var normalizedBytes: [UInt8] = []
-    normalizedBytes.reserveCapacity(utf8.distance(from: start, to: end))
-    idx = start
-    while idx < end {
-      let byte = utf8[idx]
-      normalizedBytes.append((byte >= 0x61 && byte <= 0x7A) ? (byte & ~0x20) : byte)
-      utf8.formIndex(after: &idx)
-    }
-    return String(decoding: normalizedBytes, as: UTF8.self)
+    return trimmed.uppercased()
   }
 
   private static func validateAndBuildUrl(_ rawUrl: String) throws -> URL {
     guard !rawUrl.isEmpty,
           !containsControlOrSpaceCharacters(rawUrl),
-          hasValidAuthorityPort(rawUrl)
-    else {
-      throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
-    }
-
-    let parsedUrl: URL?
-    if #available(iOS 17.0, macOS 14.0, *) {
-      parsedUrl = URL(string: rawUrl, encodingInvalidCharacters: false)
-    } else {
-      parsedUrl = URL(string: rawUrl)
-    }
-
-    guard let url = parsedUrl,
-          let scheme = url.scheme,
+          let components = URLComponents(string: rawUrl),
+          let scheme = components.scheme,
           isHttpOrHttpsScheme(scheme),
-          let host = url.host,
-          !host.isEmpty
+          let host = components.host,
+          !host.isEmpty,
+          let url = components.url
     else {
       throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
     }
+
+    if let port = components.port {
+      guard (1...65535).contains(port) else {
+        throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
+      }
+    } else if hasEmptyPortDelimiter(in: rawUrl, hostRange: components.rangeOfHost) {
+      throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
+    }
+
     return url
   }
 
-  /// Validates that any explicit `:port` in the URL authority is a valid TCP port (1...65535)
-  /// and that bracketed IPv6 literals are well-formed.
-  private static func hasValidAuthorityPort(_ rawUrl: String) -> Bool {
-    let utf8 = rawUrl.utf8
-    // Find "://"
-    var idx = utf8.startIndex
-    var schemeEnd: String.UTF8View.Index?
-    while idx < utf8.endIndex {
-      if utf8[idx] == 0x3A { // ':'
-        let next1 = utf8.index(after: idx)
-        if next1 < utf8.endIndex && utf8[next1] == 0x2F { // '/'
-          let next2 = utf8.index(after: next1)
-          if next2 < utf8.endIndex && utf8[next2] == 0x2F { // '/'
-            schemeEnd = utf8.index(after: next2)
-            break
-          }
-        }
-        return false
-      }
-      utf8.formIndex(after: &idx)
+  private static func hasEmptyPortDelimiter(
+    in rawUrl: String,
+    hostRange: Range<String.Index>?
+  ) -> Bool {
+    guard let hostRange = hostRange else { return false }
+    var cursor = hostRange.upperBound
+    if cursor < rawUrl.endIndex && rawUrl[cursor] == "]" {
+      cursor = rawUrl.index(after: cursor)
     }
-
-    guard let authorityStart = schemeEnd, authorityStart < utf8.endIndex else {
-      return false
-    }
-
-    var authorityEnd = authorityStart
-    while authorityEnd < utf8.endIndex {
-      let b = utf8[authorityEnd]
-      if b == 0x2F || b == 0x3F || b == 0x23 { // '/', '?', '#'
-        break
-      }
-      utf8.formIndex(after: &authorityEnd)
-    }
-    guard authorityStart < authorityEnd else {
-      return false
-    }
-
-    // Strip optional userinfo ("user:pass@") using the last '@' inside authority.
-    var hostStart = authorityStart
-    var scan = authorityStart
-    while scan < authorityEnd {
-      if utf8[scan] == 0x40 { // '@'
-        hostStart = utf8.index(after: scan)
-      }
-      utf8.formIndex(after: &scan)
-    }
-    guard hostStart < authorityEnd else {
-      return false
-    }
-
-    var portStart: String.UTF8View.Index?
-    if utf8[hostStart] == 0x5B { // '[' IPv6 literal
-      var bracketEnd: String.UTF8View.Index?
-      var cursor = utf8.index(after: hostStart)
-      while cursor < authorityEnd {
-        if utf8[cursor] == 0x5D { // ']'
-          bracketEnd = cursor
-          break
-        }
-        utf8.formIndex(after: &cursor)
-      }
-      guard let closeBracket = bracketEnd else {
-        return false
-      }
-      let afterBracket = utf8.index(after: closeBracket)
-      if afterBracket == authorityEnd {
-        return true
-      }
-      guard utf8[afterBracket] == 0x3A else { // ':'
-        return false
-      }
-      portStart = utf8.index(after: afterBracket)
-    } else {
-      var cursor = hostStart
-      while cursor < authorityEnd {
-        if utf8[cursor] == 0x3A { // ':'
-          if portStart != nil {
-            return false // Multiple colons outside IPv6 brackets
-          }
-          portStart = utf8.index(after: cursor)
-        }
-        utf8.formIndex(after: &cursor)
-      }
-    }
-
-    guard let pStart = portStart else {
-      return true
-    }
-    guard pStart < authorityEnd else {
-      return false // Empty port after ':'
-    }
-
-    var portValue = 0
-    var digitCount = 0
-    var pCursor = pStart
-    while pCursor < authorityEnd {
-      let b = utf8[pCursor]
-      guard b >= 0x30 && b <= 0x39 else { // '0'...'9'
-        return false
-      }
-      digitCount += 1
-      if digitCount > 5 {
-        return false
-      }
-      portValue = portValue * 10 + Int(b - 0x30)
-      utf8.formIndex(after: &pCursor)
-    }
-    return portValue >= 1 && portValue <= 65535
+    return cursor < rawUrl.endIndex && rawUrl[cursor] == ":"
   }
 
   @inline(__always)
@@ -424,75 +276,29 @@ internal enum TurboUrlSessionHelpers {
   }
 
   private static func isHttpOrHttpsScheme(_ scheme: String) -> Bool {
-    let utf8 = scheme.utf8
-    let count = utf8.count
-    guard count == 4 || count == 5 else {
-      return false
-    }
-    var idx = utf8.startIndex
-    let b0 = utf8[idx] | 0x20
-    utf8.formIndex(after: &idx)
-    let b1 = utf8[idx] | 0x20
-    utf8.formIndex(after: &idx)
-    let b2 = utf8[idx] | 0x20
-    utf8.formIndex(after: &idx)
-    let b3 = utf8[idx] | 0x20
-    guard b0 == 0x68 && b1 == 0x74 && b2 == 0x74 && b3 == 0x70 else {
-      return false
-    }
-    if count == 4 {
-      return true
-    }
-    utf8.formIndex(after: &idx)
-    return (utf8[idx] | 0x20) == 0x73
+    return scheme.caseInsensitiveCompare("http") == .orderedSame
+      || scheme.caseInsensitiveCompare("https") == .orderedSame
   }
 
   @inline(__always)
   private static func containsControlOrSpaceCharacters(_ text: String) -> Bool {
-    for byte in text.utf8 {
-      if byte <= 0x20 || byte == 0x7F {
-        return true
-      }
-    }
-    return false
+    return text.utf8.contains { $0 <= 0x20 || $0 == 0x7F }
   }
 
   @inline(__always)
   private static func isValidHeaderName(_ name: String) -> Bool {
-    let utf8 = name.utf8
-    guard !utf8.isEmpty else {
-      return false
-    }
-    for byte in utf8 {
-      if byte <= 0x20 || byte == 0x3A || byte >= 0x7F {
-        return false
-      }
-    }
-    return true
+    return !name.utf8.isEmpty && name.utf8.allSatisfy(isHttpTokenByte)
   }
 
   @inline(__always)
   private static func isValidHeaderValue(_ value: String) -> Bool {
-    for byte in value.utf8 {
-      if (byte < 0x20 && byte != 0x09) || byte == 0x7F {
-        return false
-      }
-    }
-    return true
+    return value.utf8.allSatisfy { ($0 >= 0x20 || $0 == 0x09) && $0 != 0x7F }
   }
 
   private static func asciiLowercased(_ text: String) -> String {
-    var hasUppercaseAscii = false
-    for byte in text.utf8 {
-      if byte >= 0x41 && byte <= 0x5A {
-        hasUppercaseAscii = true
-        break
-      }
-    }
-    guard hasUppercaseAscii else {
+    guard text.utf8.contains(where: { $0 >= 0x41 && $0 <= 0x5A }) else {
       return text
     }
-
     var bytes = Array(text.utf8)
     for i in 0..<bytes.count {
       let byte = bytes[i]

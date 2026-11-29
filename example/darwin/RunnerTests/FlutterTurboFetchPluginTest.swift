@@ -88,9 +88,8 @@ final class FlutterTurboFetchPluginTest: XCTestCase {
   }
 
   func testPostToMain_executesImmediatelyOnMainThread() {
-    let plugin = FlutterTurboFetchPlugin()
     var executed = false
-    plugin.postToMain {
+    FlutterTurboFetchPlugin.postToMain {
       executed = true
     }
     XCTAssertTrue(executed, "postToMain should execute synchronously when already on main thread")

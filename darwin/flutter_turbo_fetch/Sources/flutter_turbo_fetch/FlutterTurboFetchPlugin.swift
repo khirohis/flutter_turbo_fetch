@@ -61,10 +61,6 @@ public class FlutterTurboFetchPlugin: NSObject, FlutterPlugin, TurboFetchHostApi
     executor.cancel(requestId: requestId)
   }
 
-  internal func postToMain(_ action: @escaping () -> Void) {
-    Self.postToMain(action)
-  }
-
   internal static func postToMain(_ action: @escaping () -> Void) {
     if Thread.isMainThread {
       action()

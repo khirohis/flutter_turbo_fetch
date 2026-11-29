@@ -315,8 +315,9 @@ final class TurboSessionManagerTest: XCTestCase {
     let ftpRedirectRequest = URLRequest(url: URL(string: "ftp://example.com/file")!)
     XCTAssertNil(evaluateRedirect(for: followRedirectTask, newRequest: ftpRedirectRequest))
 
+    // Unregistered or already-removed tasks must fail closed and refuse redirects
     let unregisteredTask = session.dataTask(with: originalUrl)
-    XCTAssertEqual(redirectUrl, evaluateRedirect(for: unregisteredTask)?.url)
+    XCTAssertNil(evaluateRedirect(for: unregisteredTask))
 
     noRedirectTask.cancel()
     followRedirectTask.cancel()
@@ -983,6 +984,57 @@ internal final class FakeTurboTimerScheduler: TurboTimerScheduler {
     let target = handles.first { $0.isActive && $0.delayMs == delayMs }
     lock.unlock()
     return target?.fire() ?? false
+  }
+}
+
+private extension TurboSessionManager {
+  @discardableResult
+  func registerTask(
+    task: URLSessionTask,
+    followRedirects: Bool,
+    allowBadCertificates: Bool,
+    hasRequestBody: Bool,
+    connectTimeoutMs: Int64?,
+    sendTimeoutMs: Int64?,
+    receiveTimeoutMs: Int64?
+  ) -> TurboTaskContext {
+    let (_, generation) = acquireSessionWithGeneration()
+    let context = TurboTaskContext(
+      followRedirects: followRedirects,
+      allowBadCertificates: allowBadCertificates,
+      hasRequestBody: hasRequestBody,
+      connectTimeoutMs: connectTimeoutMs,
+      sendTimeoutMs: sendTimeoutMs,
+      receiveTimeoutMs: receiveTimeoutMs,
+      timerScheduler: timerScheduler
+    )
+    _ = registerTask(task: task, context: context, expectedGeneration: generation)
+    return context
+  }
+}
+
+private extension TurboSessionTaskDelegate {
+  @discardableResult
+  func registerTask(
+    task: URLSessionTask,
+    followRedirects: Bool,
+    allowBadCertificates: Bool,
+    hasRequestBody: Bool,
+    connectTimeoutMs: Int64?,
+    sendTimeoutMs: Int64?,
+    receiveTimeoutMs: Int64?
+  ) -> TurboTaskContext {
+    let context = TurboTaskContext(
+      followRedirects: followRedirects,
+      allowBadCertificates: allowBadCertificates,
+      hasRequestBody: hasRequestBody,
+      connectTimeoutMs: connectTimeoutMs,
+      sendTimeoutMs: sendTimeoutMs,
+      receiveTimeoutMs: receiveTimeoutMs,
+      timerScheduler: timerScheduler
+    )
+    _ = registerTask(task: task, context: context, expectedGeneration: currentGeneration)
+    return context
   }
 }
 

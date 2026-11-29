@@ -17,16 +17,6 @@ internal final class TurboUnfairLock {
   }
 
   @inline(__always)
-  func lock() {
-    os_unfair_lock_lock(pointer)
-  }
-
-  @inline(__always)
-  func unlock() {
-    os_unfair_lock_unlock(pointer)
-  }
-
-  @inline(__always)
   func withLock<T>(_ body: () throws -> T) rethrows -> T {
     os_unfair_lock_lock(pointer)
     defer { os_unfair_lock_unlock(pointer) }
@@ -67,30 +57,26 @@ internal final class DispatchTurboTimerScheduler: TurboTimerScheduler {
       )
       self.timer = source
       source.setEventHandler { [weak self] in
-        guard let self = self else { return }
-        let activeTimer: DispatchSourceTimer? = self.lock.withLock {
-          let current = self.timer
-          self.timer = nil
-          return current
-        }
-        guard let activeTimer = activeTimer else { return }
-        activeTimer.cancel()
-        activeTimer.setEventHandler(handler: nil)
+        guard let self = self, self.takeAndCancelTimer() else { return }
         work()
       }
       source.resume()
     }
 
     func cancel() {
+      _ = takeAndCancelTimer()
+    }
+
+    private func takeAndCancelTimer() -> Bool {
       let activeTimer: DispatchSourceTimer? = lock.withLock {
         let current = timer
         timer = nil
         return current
       }
-      if let activeTimer = activeTimer {
-        activeTimer.cancel()
-        activeTimer.setEventHandler(handler: nil)
-      }
+      guard let activeTimer = activeTimer else { return false }
+      activeTimer.cancel()
+      activeTimer.setEventHandler(handler: nil)
+      return true
     }
 
     deinit {
@@ -137,6 +123,14 @@ internal final class TurboTaskContext {
     case connect
     case send
     case receive
+
+    var errorCode: String {
+      switch self {
+      case .connect: return "connectionTimeout"
+      case .send: return "sendTimeout"
+      case .receive: return "receiveTimeout"
+      }
+    }
   }
 
   private typealias DetachedTimers = (TurboTimerHandle?, TurboTimerHandle?, TurboTimerHandle?)
@@ -193,17 +187,13 @@ internal final class TurboTaskContext {
   }
 
   func attachTask(_ task: URLSessionDataTask) {
-    lock.withLock {
-      attachedTask = task
-    }
+    lock.withLock { attachedTask = task }
   }
 
   /// Invokes the registered `onResult` callback at most once and immediately releases its reference.
   func finishOnce(_ response: TurboHttpResponse) {
     let callback: ((TurboHttpResponse) -> Void)? = lock.withLock {
-      if hasCompletedCallback {
-        return nil
-      }
+      if hasCompletedCallback { return nil }
       hasCompletedCallback = true
       let pending = onResult
       onResult = nil
@@ -215,33 +205,14 @@ internal final class TurboTaskContext {
   /// Arms initial phase timers outside `lock`. Safe to call after registering the context;
   /// becomes a no-op if the task was already finished or cancelled.
   func startTimers(for task: URLSessionTask) {
-    let plan: (connectMs: Int64?, sendMs: Int64?, receiveMs: Int64?) = lock.withLock {
-      guard !isFinished, timedOutErrorCode == nil else {
-        return (nil, nil, nil)
-      }
-      let cMs = (connectTimeoutMs.flatMap { $0 > 0 ? $0 : nil } != nil && connectTimer == nil)
-        ? connectTimeoutMs : nil
-      let sMs: Int64?
-      let rMs: Int64?
-      if hasRequestBody {
-        sMs = (sendTimeoutMs.flatMap { $0 > 0 ? $0 : nil } != nil && sendTimer == nil)
-          ? sendTimeoutMs : nil
-        rMs = nil
-      } else {
-        sMs = nil
-        rMs = (receiveTimeoutMs.flatMap { $0 > 0 ? $0 : nil } != nil && receiveTimer == nil)
-          ? receiveTimeoutMs : nil
-      }
-      return (cMs, sMs, rMs)
-    }
-
-    if let connectMs = plan.connectMs {
+    if let connectMs = positiveTimeout(connectTimeoutMs) {
       armTimer(.connect, delayMs: connectMs, for: task)
     }
-    if let sendMs = plan.sendMs {
-      armTimer(.send, delayMs: sendMs, for: task)
-    }
-    if let receiveMs = plan.receiveMs {
+    if hasRequestBody {
+      if let sendMs = positiveTimeout(sendTimeoutMs) {
+        armTimer(.send, delayMs: sendMs, for: task)
+      }
+    } else if let receiveMs = positiveTimeout(receiveTimeoutMs) {
       armTimer(.receive, delayMs: receiveMs, for: task)
     }
   }
@@ -255,16 +226,12 @@ internal final class TurboTaskContext {
   ) {
     var connectToCancel: TurboTimerHandle?
     var sendToCancel: TurboTimerHandle?
-    var receiveMsToArm: Int64?
-    var sendMsToArm: Int64?
+    var phaseToArm: (TimerPhase, Int64)?
 
-    lock.lock()
-    if !isFinished && timedOutErrorCode == nil {
+    lock.withLock {
+      guard !isFinished && timedOutErrorCode == nil else { return }
       didEstablishConnection = true
-      if let activeConnect = connectTimer {
-        connectToCancel = activeConnect
-        connectTimer = nil
-      }
+      connectToCancel = takeTimerLocked(.connect)
 
       if totalBytesExpectedToSend > 0
         && totalBytesSent >= totalBytesExpectedToSend
@@ -272,31 +239,23 @@ internal final class TurboTaskContext {
       {
         isBodySendCompleted = true
         isSendTimerDeferred = false
-        if let activeSend = sendTimer {
-          sendToCancel = activeSend
-          sendTimer = nil
-        }
-
-        if let receiveMs = receiveTimeoutMs, receiveMs > 0, receiveTimer == nil {
+        sendToCancel = takeTimerLocked(.send)
+        if let receiveMs = positiveTimeout(receiveTimeoutMs), receiveTimer == nil {
           isReceiveTimerDeferred = false
-          receiveMsToArm = receiveMs
+          phaseToArm = (.receive, receiveMs)
         }
       } else if !isBodySendCompleted && isSendTimerDeferred {
         isSendTimerDeferred = false
-        if let sendMs = sendTimeoutMs, sendMs > 0, sendTimer == nil {
-          sendMsToArm = sendMs
+        if let sendMs = positiveTimeout(sendTimeoutMs), sendTimer == nil {
+          phaseToArm = (.send, sendMs)
         }
       }
     }
-    lock.unlock()
 
     connectToCancel?.cancel()
     sendToCancel?.cancel()
-    if let receiveMs = receiveMsToArm {
-      armTimer(.receive, delayMs: receiveMs, for: task)
-    }
-    if let sendMs = sendMsToArm {
-      armTimer(.send, delayMs: sendMs, for: task)
+    if let (phase, delayMs) = phaseToArm {
+      armTimer(phase, delayMs: delayMs, for: task)
     }
   }
 
@@ -306,26 +265,18 @@ internal final class TurboTaskContext {
     var sendToCancel: TurboTimerHandle?
     var receiveMsToArm: Int64?
 
-    lock.lock()
-    if !isFinished && timedOutErrorCode == nil {
+    lock.withLock {
+      guard !isFinished && timedOutErrorCode == nil else { return }
       didEstablishConnection = true
       isBodySendCompleted = true
       isSendTimerDeferred = false
       isReceiveTimerDeferred = false
-
-      if let activeConnect = connectTimer {
-        connectToCancel = activeConnect
-        connectTimer = nil
-      }
-      if let activeSend = sendTimer {
-        sendToCancel = activeSend
-        sendTimer = nil
-      }
-      if let receiveMs = receiveTimeoutMs, receiveMs > 0, receiveTimer == nil {
+      connectToCancel = takeTimerLocked(.connect)
+      sendToCancel = takeTimerLocked(.send)
+      if let receiveMs = positiveTimeout(receiveTimeoutMs), receiveTimer == nil {
         receiveMsToArm = receiveMs
       }
     }
-    lock.unlock()
 
     connectToCancel?.cancel()
     sendToCancel?.cancel()
@@ -337,12 +288,10 @@ internal final class TurboTaskContext {
   /// Marks the context finished, cancels all active timers, and returns an immutable final snapshot.
   @discardableResult
   func finishAndSnapshot() -> TurboTaskContextSnapshot {
-    lock.lock()
-    isFinished = true
-    let detached = detachAllTimersLocked()
-    let finalSnapshot = makeSnapshotLocked()
-    lock.unlock()
-
+    let (detached, finalSnapshot): (DetachedTimers, TurboTaskContextSnapshot) = lock.withLock {
+      isFinished = true
+      return (detachAllTimersLocked(), makeSnapshotLocked())
+    }
     cancelTimers(detached)
     return finalSnapshot
   }
@@ -366,57 +315,59 @@ internal final class TurboTaskContext {
   // Internal Timer Scheduling & Callbacks (Lock-Free External Calls)
   // ---------------------------------------------------------------------------
 
-  private func armTimer(_ phase: TimerPhase, delayMs: Int64, for task: URLSessionTask) {
-    let stillActive: Bool = lock.withLock {
-      guard !isFinished && timedOutErrorCode == nil else { return false }
-      switch phase {
-      case .connect:
-        return !didEstablishConnection && connectTimer == nil
-      case .send:
-        return !isBodySendCompleted && sendTimer == nil
-      case .receive:
-        return receiveTimer == nil
-      }
-    }
-    guard stillActive else { return }
+  @inline(__always)
+  private func positiveTimeout(_ ms: Int64?) -> Int64? {
+    guard let ms = ms, ms > 0 else { return nil }
+    return ms
+  }
 
-    let handle: TurboTimerHandle
+  private func canArmLocked(_ phase: TimerPhase) -> Bool {
+    guard !isFinished && timedOutErrorCode == nil else { return false }
+    switch phase {
+    case .connect: return !didEstablishConnection && connectTimer == nil
+    case .send: return !isBodySendCompleted && sendTimer == nil
+    case .receive: return receiveTimer == nil
+    }
+  }
+
+  private func storeTimerLocked(_ phase: TimerPhase, handle: TurboTimerHandle) {
+    switch phase {
+    case .connect: connectTimer = handle
+    case .send: sendTimer = handle
+    case .receive: receiveTimer = handle
+    }
+  }
+
+  private func takeTimerLocked(_ phase: TimerPhase) -> TurboTimerHandle? {
+    let current: TurboTimerHandle?
     switch phase {
     case .connect:
-      handle = timerScheduler.schedule(afterMs: delayMs) { [weak self, weak task] in
-        guard let self = self, let task = task else { return }
-        self.handleConnectTimerFired(delayMs: delayMs, for: task)
-      }
+      current = connectTimer
+      connectTimer = nil
     case .send:
-      handle = timerScheduler.schedule(afterMs: delayMs) { [weak self, weak task] in
-        guard let self = self, let task = task else { return }
-        self.handleSendTimerFired(delayMs: delayMs, for: task)
-      }
+      current = sendTimer
+      sendTimer = nil
     case .receive:
-      handle = timerScheduler.schedule(afterMs: delayMs) { [weak self, weak task] in
-        guard let self = self, let task = task else { return }
-        self.handleReceiveTimerFired(delayMs: delayMs, for: task)
-      }
+      current = receiveTimer
+      receiveTimer = nil
+    }
+    return current
+  }
+
+  private func armTimer(_ phase: TimerPhase, delayMs: Int64, for task: URLSessionTask) {
+    guard lock.withLock({ canArmLocked(phase) }) else { return }
+
+    let handle = timerScheduler.schedule(afterMs: delayMs) { [weak self, weak task] in
+      guard let self = self, let task = task else { return }
+      self.handleTimerFired(phase: phase, delayMs: delayMs, for: task)
     }
 
-    let shouldCancelHandle: Bool = lock.withLock {
-      guard !isFinished && timedOutErrorCode == nil else { return true }
-      switch phase {
-      case .connect:
-        if didEstablishConnection || connectTimer != nil { return true }
-        connectTimer = handle
-        return false
-      case .send:
-        if isBodySendCompleted || sendTimer != nil { return true }
-        sendTimer = handle
-        return false
-      case .receive:
-        if receiveTimer != nil { return true }
-        receiveTimer = handle
-        return false
-      }
+    let accepted: Bool = lock.withLock {
+      guard canArmLocked(phase) else { return false }
+      storeTimerLocked(phase, handle: handle)
+      return true
     }
-    if shouldCancelHandle {
+    if !accepted {
       handle.cancel()
     }
   }
@@ -429,38 +380,59 @@ internal final class TurboTaskContext {
       && task.response == nil
   }
 
-  private func handleConnectTimerFired(delayMs: Int64, for task: URLSessionTask) {
+  private func handleTimerFired(phase: TimerPhase, delayMs: Int64, for task: URLSessionTask) {
     let taskIdle = Self.isTaskNetworkIdle(task)
     var detached: DetachedTimers = (nil, nil, nil)
     var shouldCancelTask = false
     var deferredSendMs: Int64?
     var deferredReceiveMs: Int64?
 
-    lock.lock()
-    if !isFinished && timedOutErrorCode == nil {
-      if !didEstablishConnection && taskIdle {
-        detached = recordTimeoutLocked(errorCode: "connectionTimeout", delayMs: delayMs)
-        shouldCancelTask = true
-      } else {
-        didEstablishConnection = true
-        connectTimer = nil
-        if isSendTimerDeferred && !isBodySendCompleted {
-          isSendTimerDeferred = false
-          if let sendMs = sendTimeoutMs, sendMs > 0, sendTimer == nil {
-            deferredSendMs = sendMs
+    lock.withLock {
+      guard !isFinished && timedOutErrorCode == nil else { return }
+
+      switch phase {
+      case .connect:
+        if !didEstablishConnection && taskIdle {
+          detached = recordTimeoutLocked(errorCode: phase.errorCode, delayMs: delayMs)
+          shouldCancelTask = true
+        } else {
+          didEstablishConnection = true
+          connectTimer = nil
+          if isSendTimerDeferred && !isBodySendCompleted {
+            isSendTimerDeferred = false
+            deferredSendMs = (sendTimer == nil) ? positiveTimeout(sendTimeoutMs) : nil
+          }
+          if isReceiveTimerDeferred && isBodySendCompleted {
+            isReceiveTimerDeferred = false
+            deferredReceiveMs = (receiveTimer == nil) ? positiveTimeout(receiveTimeoutMs) : nil
           }
         }
-        if isReceiveTimerDeferred && isBodySendCompleted {
-          isReceiveTimerDeferred = false
-          if let receiveMs = receiveTimeoutMs, receiveMs > 0, receiveTimer == nil {
-            deferredReceiveMs = receiveMs
-          }
+
+      case .send:
+        guard !isBodySendCompleted else { return }
+        if connectTimer != nil && !didEstablishConnection && taskIdle {
+          sendTimer = nil
+          isSendTimerDeferred = true
+        } else {
+          detached = recordTimeoutLocked(errorCode: phase.errorCode, delayMs: delayMs)
+          shouldCancelTask = true
+        }
+
+      case .receive:
+        if connectTimer != nil && !didEstablishConnection && taskIdle {
+          receiveTimer = nil
+          isReceiveTimerDeferred = true
+        } else {
+          detached = recordTimeoutLocked(errorCode: phase.errorCode, delayMs: delayMs)
+          shouldCancelTask = true
         }
       }
     }
-    lock.unlock()
 
-    completeTimeoutActions(detached: detached, shouldCancelTask: shouldCancelTask, task: task)
+    cancelTimers(detached)
+    if shouldCancelTask {
+      task.cancel()
+    }
     if let sendMs = deferredSendMs {
       armTimer(.send, delayMs: sendMs, for: task)
     }
@@ -469,63 +441,10 @@ internal final class TurboTaskContext {
     }
   }
 
-  private func handleSendTimerFired(delayMs: Int64, for task: URLSessionTask) {
-    let taskIdle = Self.isTaskNetworkIdle(task)
-    var detached: DetachedTimers = (nil, nil, nil)
-    var shouldCancelTask = false
-
-    lock.lock()
-    if !isFinished && timedOutErrorCode == nil && !isBodySendCompleted {
-      if connectTimer != nil && !didEstablishConnection && taskIdle {
-        // Still establishing connection within connectTimeoutMs: defer send timeout until connected.
-        sendTimer = nil
-        isSendTimerDeferred = true
-      } else {
-        detached = recordTimeoutLocked(errorCode: "sendTimeout", delayMs: delayMs)
-        shouldCancelTask = true
-      }
-    }
-    lock.unlock()
-
-    completeTimeoutActions(detached: detached, shouldCancelTask: shouldCancelTask, task: task)
-  }
-
-  private func handleReceiveTimerFired(delayMs: Int64, for task: URLSessionTask) {
-    let taskIdle = Self.isTaskNetworkIdle(task)
-    var detached: DetachedTimers = (nil, nil, nil)
-    var shouldCancelTask = false
-
-    lock.lock()
-    if !isFinished && timedOutErrorCode == nil {
-      if connectTimer != nil && !didEstablishConnection && taskIdle {
-        // Still establishing connection within connectTimeoutMs: defer receive timeout until connected.
-        receiveTimer = nil
-        isReceiveTimerDeferred = true
-      } else {
-        detached = recordTimeoutLocked(errorCode: "receiveTimeout", delayMs: delayMs)
-        shouldCancelTask = true
-      }
-    }
-    lock.unlock()
-
-    completeTimeoutActions(detached: detached, shouldCancelTask: shouldCancelTask, task: task)
-  }
-
   private func recordTimeoutLocked(errorCode: String, delayMs: Int64) -> DetachedTimers {
     timedOutErrorCode = errorCode
     timedOutTimeoutMs = delayMs
     return detachAllTimersLocked()
-  }
-
-  private func completeTimeoutActions(
-    detached: DetachedTimers,
-    shouldCancelTask: Bool,
-    task: URLSessionTask
-  ) {
-    cancelTimers(detached)
-    if shouldCancelTask {
-      task.cancel()
-    }
   }
 
   private func cancelTimers(_ timers: DetachedTimers) {

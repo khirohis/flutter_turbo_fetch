@@ -49,7 +49,10 @@ final class TurboHttpExecutorTest: XCTestCase {
       sessionFactory: { delegate in
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let callbackQueue = OperationQueue()
+        callbackQueue.name = "test.flutter_turbo_fetch.mock_session"
+        callbackQueue.maxConcurrentOperationCount = 4
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: callbackQueue)
       },
       timerScheduler: timerScheduler
     )
@@ -255,6 +258,29 @@ final class TurboHttpExecutorTest: XCTestCase {
         from: createRequest(url: "https://example.com/path\u{0007}bad")
       )
     )
+
+    // Header names with RFC 9110 delimiter characters or spaces are rejected
+    for badName in [
+      "X-Bad(Header)",
+      "X-Bad/Header",
+      "X-Bad,Header",
+      "X-Bad=Header",
+      "X-Bad:Header",
+      "X-Bad Header",
+    ] {
+      XCTAssertThrowsError(
+        try TurboUrlSessionHelpers.buildUrlRequest(
+          from: createRequest(headers: [badName: "value"])
+        ),
+        "Expected invalid RFC 9110 header name '\(badName)' to be rejected"
+      )
+    }
+
+    // Valid RFC 9110 tchar header names are accepted
+    let validTokenHeader = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(headers: ["X-Custom_Header.1": "ok"])
+    )
+    XCTAssertEqual("ok", validTokenHeader.urlRequest.value(forHTTPHeaderField: "X-Custom_Header.1"))
 
     // Header values with forbidden control characters (other than HTAB) are rejected
     for badValue in ["val\0null", "val\u{0007}bell", "val\u{001F}us", "val\u{007F}del"] {

@@ -75,12 +75,7 @@ internal class TurboHttpExecutor {
         from: request
       )
     } catch let TurboRequestBuildError.invalidParameter(message) {
-      onResult(
-        TurboHttpResponse(
-          errorCode: "connectionError",
-          errorMessage: message
-        )
-      )
+      onResult(TurboHttpResponse(errorCode: "connectionError", errorMessage: message))
       return
     } catch {
       onResult(
@@ -128,10 +123,7 @@ internal class TurboHttpExecutor {
           request: request
         )
         taskContext.finishOnce(
-          TurboHttpResponse(
-            errorCode: errorCode,
-            errorMessage: errorMessage
-          )
+          TurboHttpResponse(errorCode: errorCode, errorMessage: errorMessage)
         )
         return
       }
@@ -165,14 +157,7 @@ internal class TurboHttpExecutor {
       context: taskContext,
       expectedGeneration: generation
     ) else {
-      taskContext.finishAndSnapshot()
-      task.cancel()
-      taskContext.finishOnce(
-        TurboHttpResponse(
-          errorCode: "cancel",
-          errorMessage: "Request cancelled due to session shutdown."
-        )
-      )
+      abortForShutdown(requestId: nil, task: task, context: taskContext)
       return
     }
 
@@ -183,15 +168,7 @@ internal class TurboHttpExecutor {
     // Re-check generation after publishing to `activeTasks` to close the window where `shutdown()`
     // drained `activeTasks` before this insertion completed.
     guard sessionManager.isCurrentGeneration(generation) else {
-      _ = cleanupTask(for: request.requestId, task: task)
-      taskContext.finishAndSnapshot()
-      task.cancel()
-      taskContext.finishOnce(
-        TurboHttpResponse(
-          errorCode: "cancel",
-          errorMessage: "Request cancelled due to session shutdown."
-        )
-      )
+      abortForShutdown(requestId: request.requestId, task: task, context: taskContext)
       return
     }
 
@@ -199,18 +176,34 @@ internal class TurboHttpExecutor {
     task.resume()
   }
 
+  private func abortForShutdown(
+    requestId: String?,
+    task: URLSessionDataTask,
+    context: TurboTaskContext
+  ) {
+    if let requestId = requestId {
+      _ = cleanupTask(for: requestId, task: task)
+    }
+    context.finishAndSnapshot()
+    task.cancel()
+    context.finishOnce(
+      TurboHttpResponse(
+        errorCode: "cancel",
+        errorMessage: "Request cancelled due to session shutdown."
+      )
+    )
+  }
+
   private func cleanupTask(
     for requestId: String,
     task: URLSessionDataTask?
   ) -> TurboTaskContextSnapshot? {
-    if let task = task {
-      lock.withLock {
-        if activeTasks[requestId] === task {
-          activeTasks.removeValue(forKey: requestId)
-        }
+    guard let task = task else { return nil }
+    lock.withLock {
+      if activeTasks[requestId] === task {
+        activeTasks.removeValue(forKey: requestId)
       }
-      return sessionManager.removeTask(for: task)
     }
-    return nil
+    return sessionManager.removeTask(for: task)
   }
 }
