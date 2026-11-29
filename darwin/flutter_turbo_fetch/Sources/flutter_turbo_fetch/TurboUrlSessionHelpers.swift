@@ -16,54 +16,27 @@ internal enum TurboRequestBuildError: Error, Equatable {
 /// redirect scheme filtering, and error classification.
 internal enum TurboUrlSessionHelpers {
   static let defaultTimeoutInterval: TimeInterval = 60.0
-
-  private static let httpMethodDelimiters: Set<UInt32> = Set(
-    "()<>@,;:\\\"/[]?={}".unicodeScalars.map { $0.value }
-  )
+  private static let defaultTimeoutIntervalMs: Int64 = 60_000
 
   /// Validates and builds a `URLRequest` along with the normalized HTTP method and whether a
   /// non-empty request body will be transmitted.
   static func buildUrlRequest(
     from request: TurboHttpRequest
   ) throws -> (urlRequest: URLRequest, normalizedMethod: String, hasRequestBody: Bool) {
-    guard !containsControlCharacters(request.method) else {
-      throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(request.method)'.")
-    }
-    let normalizedMethod = request.method
-      .trimmingCharacters(in: CharacterSet(charactersIn: " "))
-      .uppercased()
-    guard isValidHttpMethod(normalizedMethod) else {
-      throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(request.method)'.")
-    }
-
-    guard !request.url.isEmpty,
-          !containsControlCharacters(request.url),
-          let components = URLComponents(string: request.url),
-          let scheme = components.scheme?.lowercased(),
-          scheme == "http" || scheme == "https",
-          let host = components.host,
-          !host.isEmpty,
-          let url = components.url
-    else {
-      throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(request.url)")
-    }
+    let normalizedMethod = try normalizeAndValidateHttpMethod(request.method)
+    let url = try validateAndBuildUrl(request.url)
 
     var urlRequest = URLRequest(url: url)
     urlRequest.httpMethod = normalizedMethod
 
     // Only extend URLRequest.timeoutInterval when an explicit positive timeout exceeds the OS default (60s).
     // Never shorten it below the OS default, so unset phases (e.g. connectTimeoutMs only) are not aborted early.
-    let positiveTimeoutsMs = [
-      request.connectTimeoutMs,
-      request.sendTimeoutMs,
-      request.receiveTimeoutMs,
-    ].compactMap { $0 }.filter { $0 > 0 }
-
-    if let maxTimeoutMs = positiveTimeoutsMs.max() {
-      let maxTimeoutSeconds = TimeInterval(maxTimeoutMs) / 1000.0
-      if maxTimeoutSeconds > defaultTimeoutInterval {
-        urlRequest.timeoutInterval = maxTimeoutSeconds
-      }
+    var maxTimeoutMs: Int64 = 0
+    if let v = request.connectTimeoutMs, v > maxTimeoutMs { maxTimeoutMs = v }
+    if let v = request.sendTimeoutMs, v > maxTimeoutMs { maxTimeoutMs = v }
+    if let v = request.receiveTimeoutMs, v > maxTimeoutMs { maxTimeoutMs = v }
+    if maxTimeoutMs > defaultTimeoutIntervalMs {
+      urlRequest.timeoutInterval = TimeInterval(maxTimeoutMs) / 1000.0
     }
 
     for (rawKey, rawValue) in request.headers {
@@ -87,10 +60,10 @@ internal enum TurboUrlSessionHelpers {
 
   /// Returns `true` only when the redirect target URL uses an `http` or `https` scheme.
   static func isAllowedRedirectScheme(_ url: URL?) -> Bool {
-    guard let scheme = url?.scheme?.lowercased() else {
+    guard let scheme = url?.scheme else {
       return false
     }
-    return scheme == "http" || scheme == "https"
+    return isHttpOrHttpsScheme(scheme)
   }
 
   /// Validates response size against `maxResponseBytes` (two-stage check) and maps `HTTPURLResponse`
@@ -128,19 +101,18 @@ internal enum TurboUrlSessionHelpers {
     let rawHeaders = httpResponse.allHeaderFields
     var headersMap: [String?: Any?] = Dictionary(minimumCapacity: rawHeaders.count)
     for (rawKey, rawValue) in rawHeaders {
-      let key = String(describing: rawKey).lowercased()
-      let value = String(describing: rawValue)
-      if var existingList = headersMap[key] as? [String] {
+      let rawKeyStr = (rawKey as? String) ?? String(describing: rawKey)
+      let key = asciiLowercased(rawKeyStr)
+      let value = (rawValue as? String) ?? String(describing: rawValue)
+      if var existingList = headersMap.updateValue([value], forKey: key) as? [String] {
         existingList.append(value)
         headersMap[key] = existingList
-      } else {
-        headersMap[key] = [value]
       }
     }
 
     let bodyData = FlutterStandardTypedData(bytes: data ?? Data())
     let statusCode = Int64(httpResponse.statusCode)
-    let statusMessage = HTTPURLResponse.localizedString(forStatusCode: httpResponse.statusCode)
+    let statusMessage = reasonPhrase(for: httpResponse.statusCode)
 
     return TurboHttpResponse(
       statusCode: statusCode,
@@ -215,52 +187,354 @@ internal enum TurboUrlSessionHelpers {
   }
 
   // ---------------------------------------------------------------------------
-  // RFC Validation Helpers
+  // Hot-Path Validation & Normalization Helpers
   // ---------------------------------------------------------------------------
 
-  private static func isValidHttpMethod(_ method: String) -> Bool {
-    guard !method.isEmpty else {
-      return false
+  private static func normalizeAndValidateHttpMethod(_ rawMethod: String) throws -> String {
+    switch rawMethod {
+    case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
+      return rawMethod
+    default:
+      break
     }
-    for scalar in method.unicodeScalars {
-      let v = scalar.value
-      if v <= 0x20 || v >= 0x7F || httpMethodDelimiters.contains(v) {
-        return false
+
+    let utf8 = rawMethod.utf8
+    guard !utf8.isEmpty else {
+      throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
+    }
+
+    // Reject control characters anywhere before trimming ASCII spaces.
+    for byte in utf8 {
+      if byte < 0x20 || byte == 0x7F {
+        throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
       }
     }
-    return true
+
+    var start = utf8.startIndex
+    var end = utf8.endIndex
+    while start < end && utf8[start] == 0x20 {
+      utf8.formIndex(after: &start)
+    }
+    while end > start {
+      let prev = utf8.index(before: end)
+      if utf8[prev] == 0x20 {
+        end = prev
+      } else {
+        break
+      }
+    }
+
+    guard start < end else {
+      throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
+    }
+
+    var hasLowercase = false
+    var idx = start
+    while idx < end {
+      let byte = utf8[idx]
+      if !isHttpTokenByte(byte) {
+        throw TurboRequestBuildError.invalidParameter("Invalid HTTP method: '\(rawMethod)'.")
+      }
+      if byte >= 0x61 && byte <= 0x7A {
+        hasLowercase = true
+      }
+      utf8.formIndex(after: &idx)
+    }
+
+    if !hasLowercase && start == utf8.startIndex && end == utf8.endIndex {
+      return rawMethod
+    }
+
+    var normalizedBytes: [UInt8] = []
+    normalizedBytes.reserveCapacity(utf8.distance(from: start, to: end))
+    idx = start
+    while idx < end {
+      let byte = utf8[idx]
+      normalizedBytes.append((byte >= 0x61 && byte <= 0x7A) ? (byte & ~0x20) : byte)
+      utf8.formIndex(after: &idx)
+    }
+    return String(decoding: normalizedBytes, as: UTF8.self)
   }
 
-  private static func containsControlCharacters(_ text: String) -> Bool {
-    for scalar in text.unicodeScalars {
-      let v = scalar.value
-      if v < 0x20 || v == 0x7F {
+  private static func validateAndBuildUrl(_ rawUrl: String) throws -> URL {
+    guard !rawUrl.isEmpty,
+          !containsControlOrSpaceCharacters(rawUrl),
+          hasValidAuthorityPort(rawUrl)
+    else {
+      throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
+    }
+
+    let parsedUrl: URL?
+    if #available(iOS 17.0, macOS 14.0, *) {
+      parsedUrl = URL(string: rawUrl, encodingInvalidCharacters: false)
+    } else {
+      parsedUrl = URL(string: rawUrl)
+    }
+
+    guard let url = parsedUrl,
+          let scheme = url.scheme,
+          isHttpOrHttpsScheme(scheme),
+          let host = url.host,
+          !host.isEmpty
+    else {
+      throw TurboRequestBuildError.invalidParameter("Invalid request URL: \(rawUrl)")
+    }
+    return url
+  }
+
+  /// Validates that any explicit `:port` in the URL authority is a valid TCP port (1...65535)
+  /// and that bracketed IPv6 literals are well-formed.
+  private static func hasValidAuthorityPort(_ rawUrl: String) -> Bool {
+    let utf8 = rawUrl.utf8
+    // Find "://"
+    var idx = utf8.startIndex
+    var schemeEnd: String.UTF8View.Index?
+    while idx < utf8.endIndex {
+      if utf8[idx] == 0x3A { // ':'
+        let next1 = utf8.index(after: idx)
+        if next1 < utf8.endIndex && utf8[next1] == 0x2F { // '/'
+          let next2 = utf8.index(after: next1)
+          if next2 < utf8.endIndex && utf8[next2] == 0x2F { // '/'
+            schemeEnd = utf8.index(after: next2)
+            break
+          }
+        }
+        return false
+      }
+      utf8.formIndex(after: &idx)
+    }
+
+    guard let authorityStart = schemeEnd, authorityStart < utf8.endIndex else {
+      return false
+    }
+
+    var authorityEnd = authorityStart
+    while authorityEnd < utf8.endIndex {
+      let b = utf8[authorityEnd]
+      if b == 0x2F || b == 0x3F || b == 0x23 { // '/', '?', '#'
+        break
+      }
+      utf8.formIndex(after: &authorityEnd)
+    }
+    guard authorityStart < authorityEnd else {
+      return false
+    }
+
+    // Strip optional userinfo ("user:pass@") using the last '@' inside authority.
+    var hostStart = authorityStart
+    var scan = authorityStart
+    while scan < authorityEnd {
+      if utf8[scan] == 0x40 { // '@'
+        hostStart = utf8.index(after: scan)
+      }
+      utf8.formIndex(after: &scan)
+    }
+    guard hostStart < authorityEnd else {
+      return false
+    }
+
+    var portStart: String.UTF8View.Index?
+    if utf8[hostStart] == 0x5B { // '[' IPv6 literal
+      var bracketEnd: String.UTF8View.Index?
+      var cursor = utf8.index(after: hostStart)
+      while cursor < authorityEnd {
+        if utf8[cursor] == 0x5D { // ']'
+          bracketEnd = cursor
+          break
+        }
+        utf8.formIndex(after: &cursor)
+      }
+      guard let closeBracket = bracketEnd else {
+        return false
+      }
+      let afterBracket = utf8.index(after: closeBracket)
+      if afterBracket == authorityEnd {
+        return true
+      }
+      guard utf8[afterBracket] == 0x3A else { // ':'
+        return false
+      }
+      portStart = utf8.index(after: afterBracket)
+    } else {
+      var cursor = hostStart
+      while cursor < authorityEnd {
+        if utf8[cursor] == 0x3A { // ':'
+          if portStart != nil {
+            return false // Multiple colons outside IPv6 brackets
+          }
+          portStart = utf8.index(after: cursor)
+        }
+        utf8.formIndex(after: &cursor)
+      }
+    }
+
+    guard let pStart = portStart else {
+      return true
+    }
+    guard pStart < authorityEnd else {
+      return false // Empty port after ':'
+    }
+
+    var portValue = 0
+    var digitCount = 0
+    var pCursor = pStart
+    while pCursor < authorityEnd {
+      let b = utf8[pCursor]
+      guard b >= 0x30 && b <= 0x39 else { // '0'...'9'
+        return false
+      }
+      digitCount += 1
+      if digitCount > 5 {
+        return false
+      }
+      portValue = portValue * 10 + Int(b - 0x30)
+      utf8.formIndex(after: &pCursor)
+    }
+    return portValue >= 1 && portValue <= 65535
+  }
+
+  @inline(__always)
+  private static func isHttpTokenByte(_ byte: UInt8) -> Bool {
+    if byte <= 0x20 || byte >= 0x7F {
+      return false
+    }
+    // Reject RFC 9110 delimiters: ()<>@,;:\"/[]?={}
+    switch byte {
+    case 0x22, // "
+         0x28, // (
+         0x29, // )
+         0x2C, // ,
+         0x2F, // /
+         0x3A, // :
+         0x3B, // ;
+         0x3C, // <
+         0x3D, // =
+         0x3E, // >
+         0x3F, // ?
+         0x40, // @
+         0x5B, // [
+         0x5C, // \
+         0x5D, // ]
+         0x7B, // {
+         0x7D: // }
+      return false
+    default:
+      return true
+    }
+  }
+
+  private static func isHttpOrHttpsScheme(_ scheme: String) -> Bool {
+    let utf8 = scheme.utf8
+    let count = utf8.count
+    guard count == 4 || count == 5 else {
+      return false
+    }
+    var idx = utf8.startIndex
+    let b0 = utf8[idx] | 0x20
+    utf8.formIndex(after: &idx)
+    let b1 = utf8[idx] | 0x20
+    utf8.formIndex(after: &idx)
+    let b2 = utf8[idx] | 0x20
+    utf8.formIndex(after: &idx)
+    let b3 = utf8[idx] | 0x20
+    guard b0 == 0x68 && b1 == 0x74 && b2 == 0x74 && b3 == 0x70 else {
+      return false
+    }
+    if count == 4 {
+      return true
+    }
+    utf8.formIndex(after: &idx)
+    return (utf8[idx] | 0x20) == 0x73
+  }
+
+  @inline(__always)
+  private static func containsControlOrSpaceCharacters(_ text: String) -> Bool {
+    for byte in text.utf8 {
+      if byte <= 0x20 || byte == 0x7F {
         return true
       }
     }
     return false
   }
 
+  @inline(__always)
   private static func isValidHeaderName(_ name: String) -> Bool {
-    guard !name.isEmpty else {
+    let utf8 = name.utf8
+    guard !utf8.isEmpty else {
       return false
     }
-    for scalar in name.unicodeScalars {
-      let v = scalar.value
-      if v <= 0x20 || v == 0x3A || v >= 0x7F {
+    for byte in utf8 {
+      if byte <= 0x20 || byte == 0x3A || byte >= 0x7F {
         return false
       }
     }
     return true
   }
 
+  @inline(__always)
   private static func isValidHeaderValue(_ value: String) -> Bool {
-    for scalar in value.unicodeScalars {
-      let v = scalar.value
-      if (v < 0x20 && v != 0x09) || v == 0x7F {
+    for byte in value.utf8 {
+      if (byte < 0x20 && byte != 0x09) || byte == 0x7F {
         return false
       }
     }
     return true
+  }
+
+  private static func asciiLowercased(_ text: String) -> String {
+    var hasUppercaseAscii = false
+    for byte in text.utf8 {
+      if byte >= 0x41 && byte <= 0x5A {
+        hasUppercaseAscii = true
+        break
+      }
+    }
+    guard hasUppercaseAscii else {
+      return text
+    }
+
+    var bytes = Array(text.utf8)
+    for i in 0..<bytes.count {
+      let byte = bytes[i]
+      if byte >= 0x41 && byte <= 0x5A {
+        bytes[i] = byte | 0x20
+      }
+    }
+    return String(decoding: bytes, as: UTF8.self)
+  }
+
+  private static func reasonPhrase(for statusCode: Int) -> String {
+    switch statusCode {
+    case 200: return "OK"
+    case 201: return "Created"
+    case 202: return "Accepted"
+    case 204: return "No Content"
+    case 206: return "Partial Content"
+    case 301: return "Moved Permanently"
+    case 302: return "Found"
+    case 303: return "See Other"
+    case 304: return "Not Modified"
+    case 307: return "Temporary Redirect"
+    case 308: return "Permanent Redirect"
+    case 400: return "Bad Request"
+    case 401: return "Unauthorized"
+    case 403: return "Forbidden"
+    case 404: return "Not Found"
+    case 405: return "Method Not Allowed"
+    case 408: return "Request Timeout"
+    case 409: return "Conflict"
+    case 410: return "Gone"
+    case 413: return "Payload Too Large"
+    case 415: return "Unsupported Media Type"
+    case 422: return "Unprocessable Entity"
+    case 429: return "Too Many Requests"
+    case 500: return "Internal Server Error"
+    case 501: return "Not Implemented"
+    case 502: return "Bad Gateway"
+    case 503: return "Service Unavailable"
+    case 504: return "Gateway Timeout"
+    default:
+      return HTTPURLResponse.localizedString(forStatusCode: statusCode)
+    }
   }
 }

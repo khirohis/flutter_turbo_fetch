@@ -299,6 +299,117 @@ final class TurboHttpExecutorTest: XCTestCase {
     XCTAssertEqual(60.0, nonPositive.urlRequest.timeoutInterval, accuracy: 0.001)
   }
 
+  func testBuildUrlRequest_fastPathMethodsAndUrlEdgeCases() throws {
+    // Common HTTP methods hit fast path and normalize cleanly
+    for method in ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"] {
+      let built = try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(method: method))
+      XCTAssertEqual(method, built.normalizedMethod)
+      XCTAssertEqual(method, built.urlRequest.httpMethod)
+    }
+
+    // Custom RFC token method with surrounding ASCII spaces
+    let customBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(method: " propfind ")
+    )
+    XCTAssertEqual("PROPFIND", customBuilt.normalizedMethod)
+
+    // Uppercase HTTP/HTTPS scheme and IPv6 host with port and query
+    let upperScheme = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(url: "HTTPS://example.com/resource")
+    )
+    XCTAssertEqual("HTTPS://example.com/resource", upperScheme.urlRequest.url?.absoluteString)
+
+    let ipv6 = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(url: "https://[::1]:8443/api?a=1&b=2")
+    )
+    XCTAssertEqual("/api", ipv6.urlRequest.url?.path)
+
+    // Missing host with path must still be rejected
+    XCTAssertThrowsError(
+      try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(url: "https:///only-path"))
+    )
+  }
+
+  func testBuildUrlRequest_rejectsInvalidPortsAndUnencodedWhitespaceUrls() throws {
+    for invalidUrl in [
+      "https://example.com:99999/test",
+      "https://example.com:0/test",
+      "https://example.com:abc/test",
+      "https://example.com:/test",
+      "https://exa mple.com/test",
+      "https://example.com/path with space",
+      "https://example.com/test?q=a b",
+    ] {
+      XCTAssertThrowsError(
+        try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(url: invalidUrl)),
+        "Expected invalid URL '\(invalidUrl)' to be rejected"
+      )
+    }
+
+    // Valid ports, userinfo, IPv6, and percent-encoded paths are accepted
+    for validUrl in [
+      "https://example.com:443/path%20encoded",
+      "https://[::1]:65535/ok",
+      "https://user:pass@example.com:8080/ok?q=a%20b",
+    ] {
+      XCTAssertNoThrow(
+        try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(url: validUrl)),
+        "Expected valid URL '\(validUrl)' to be accepted"
+      )
+    }
+  }
+
+  func testBuildResponse_normalizesLowercaseAndMixedCaseHeadersAndReasonPhrases() {
+    let url = URL(string: "https://example.com/items")!
+    let httpResponse = HTTPURLResponse(
+      url: url,
+      statusCode: 201,
+      httpVersion: "HTTP/2.0",
+      headerFields: [
+        "content-type": "application/json",
+        "x-request-id": "req-42",
+        "X-Custom-Header": "MixedValue",
+        "Cache-Control": "no-store",
+      ]
+    )!
+
+    let response = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: httpResponse,
+      data: Data("{\"ok\":true}".utf8),
+      requestMethod: "POST",
+      maxResponseBytes: nil
+    )
+
+    XCTAssertNil(response.errorCode)
+    XCTAssertEqual(201, response.statusCode)
+    XCTAssertEqual("Created", response.statusMessage)
+    XCTAssertEqual(["application/json"], response.headers?["content-type"] as? [String])
+    XCTAssertEqual(["req-42"], response.headers?["x-request-id"] as? [String])
+    XCTAssertEqual(["MixedValue"], response.headers?["x-custom-header"] as? [String])
+    XCTAssertEqual(["no-store"], response.headers?["cache-control"] as? [String])
+
+    // Common status codes return standard English reason phrases; uncommon codes fall back safely
+    for (code, expectedPhrase) in [(200, "OK"), (204, "No Content"), (404, "Not Found"), (500, "Internal Server Error")] {
+      let res = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/2.0", headerFields: nil)!
+      let built = TurboUrlSessionHelpers.buildResponse(
+        httpResponse: res,
+        data: nil,
+        requestMethod: "GET",
+        maxResponseBytes: nil
+      )
+      XCTAssertEqual(expectedPhrase, built.statusMessage)
+    }
+
+    let uncommonRes = HTTPURLResponse(url: url, statusCode: 418, httpVersion: "HTTP/2.0", headerFields: nil)!
+    let uncommonBuilt = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: uncommonRes,
+      data: nil,
+      requestMethod: "GET",
+      maxResponseBytes: nil
+    )
+    XCTAssertFalse((uncommonBuilt.statusMessage ?? "").isEmpty)
+  }
+
   func testExecute_invalidUrl_returnsConnectionError() {
     let executor = TurboHttpExecutor()
     defer { executor.shutdown() }
@@ -911,6 +1022,98 @@ final class TurboHttpExecutorTest: XCTestCase {
     XCTAssertEqual(1, callCount)
     XCTAssertEqual(200, capturedResponse?.statusCode)
     XCTAssertEqual(Data("still-delivered".utf8), capturedResponse?.body?.data)
+  }
+
+  func testExecute_concurrentBurstCompletesAllRequestsSafely() {
+    let requestCount = 24
+    let executor = createMockedExecutor { request in
+      let path = request.url?.path ?? ""
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: ["content-type": "text/plain", "x-path": path]
+      )!
+      return (response, Data(path.utf8))
+    }
+    defer { executor.shutdown() }
+
+    let allCompleted = expectation(description: "All concurrent requests completed")
+    allCompleted.expectedFulfillmentCount = requestCount
+
+    let resultsLock = NSLock()
+    var responsesById: [String: TurboHttpResponse] = [:]
+
+    DispatchQueue.concurrentPerform(iterations: requestCount) { idx in
+      let reqId = "burst-\(idx)"
+      let url = "https://example.com/item/\(idx)"
+      executor.execute(request: createRequest(requestId: reqId, url: url)) { response in
+        resultsLock.lock()
+        responsesById[reqId] = response
+        resultsLock.unlock()
+        allCompleted.fulfill()
+      }
+    }
+
+    wait(for: [allCompleted], timeout: 10.0)
+    XCTAssertEqual(requestCount, responsesById.count)
+    XCTAssertEqual(0, executor.activeTaskCount)
+
+    for idx in 0..<requestCount {
+      let reqId = "burst-\(idx)"
+      let expectedPath = "/item/\(idx)"
+      let response = responsesById[reqId]
+      XCTAssertNil(response?.errorCode)
+      XCTAssertEqual(200, response?.statusCode)
+      XCTAssertEqual(Data(expectedPath.utf8), response?.body?.data)
+      XCTAssertEqual([expectedPath], response?.headers?["x-path"] as? [String])
+    }
+  }
+
+  func testExecute_interleavedWithConcurrentShutdown_alwaysCompletesOnceWithNoLeak() {
+    let requestCount = 24
+    let executor = createMockedExecutor { request in
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data("ok".utf8))
+    }
+    defer { executor.shutdown() }
+
+    let allCompleted = expectation(description: "All requests complete even under interleaved shutdowns")
+    allCompleted.expectedFulfillmentCount = requestCount
+
+    let countsLock = NSLock()
+    var completionCounts: [String: Int] = [:]
+
+    DispatchQueue.concurrentPerform(iterations: requestCount) { idx in
+      let reqId = "shutdown-race-\(idx)"
+      if idx % 6 == 3 {
+        executor.shutdown()
+      }
+      executor.execute(
+        request: createRequest(requestId: reqId, url: "https://example.com/race/\(idx)")
+      ) { _ in
+        countsLock.lock()
+        completionCounts[reqId, default: 0] += 1
+        countsLock.unlock()
+        allCompleted.fulfill()
+      }
+    }
+
+    wait(for: [allCompleted], timeout: 10.0)
+    XCTAssertEqual(requestCount, completionCounts.count)
+    for idx in 0..<requestCount {
+      XCTAssertEqual(
+        1,
+        completionCounts["shutdown-race-\(idx)"],
+        "Each request must invoke its callback exactly once under interleaved shutdown"
+      )
+    }
+    XCTAssertEqual(0, executor.activeTaskCount)
   }
 }
 

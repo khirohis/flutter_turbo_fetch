@@ -10,42 +10,8 @@ import Foundation
 /// URLSession request execution and in-flight task management layer responsible for
 /// request orchestration, race-safe active task tracking, and guaranteed one-shot completion.
 internal class TurboHttpExecutor {
-  private final class ActiveTaskEntry {
-    private let lock = NSLock()
-    private var _task: URLSessionDataTask?
-    private var completed = false
-    private let onResult: (TurboHttpResponse) -> Void
-
-    init(onResult: @escaping (TurboHttpResponse) -> Void) {
-      self.onResult = onResult
-    }
-
-    var task: URLSessionDataTask? {
-      lock.lock()
-      defer { lock.unlock() }
-      return _task
-    }
-
-    func setTask(_ task: URLSessionDataTask) {
-      lock.lock()
-      _task = task
-      lock.unlock()
-    }
-
-    func finishOnce(_ response: TurboHttpResponse) {
-      lock.lock()
-      if completed {
-        lock.unlock()
-        return
-      }
-      completed = true
-      lock.unlock()
-      onResult(response)
-    }
-  }
-
   private let sessionManager: TurboSessionManager
-  private let lock = NSLock()
+  private let lock = TurboUnfairLock()
   private var activeTasks: [String: URLSessionDataTask] = [:]
 
   init(sessionManager: TurboSessionManager = TurboSessionManager()) {
@@ -57,34 +23,35 @@ internal class TurboHttpExecutor {
   // ---------------------------------------------------------------------------
 
   var activeTaskCount: Int {
-    lock.lock()
-    defer { lock.unlock() }
-    return activeTasks.count
+    return lock.withLock { activeTasks.count }
   }
 
   func hasActiveTask(requestId: String) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return activeTasks[requestId] != nil
+    return lock.withLock { activeTasks[requestId] != nil }
   }
 
   func shutdown() {
-    lock.lock()
-    let tasks = Array(activeTasks.values)
-    activeTasks.removeAll()
-    lock.unlock()
+    // Advance session generation first so any concurrent `execute()` observes shutdown
+    // before registering or resuming a task on the invalidated session.
+    let sessionToInvalidate = sessionManager.detachSessionAndAdvanceGeneration()
+
+    let tasks: [URLSessionDataTask] = lock.withLock {
+      let values = Array(activeTasks.values)
+      activeTasks.removeAll()
+      return values
+    }
 
     for task in tasks {
       sessionManager.removeTask(for: task)
       task.cancel()
     }
-    sessionManager.shutdown()
+    sessionToInvalidate?.invalidateAndCancel()
   }
 
   func cancel(requestId: String) {
-    lock.lock()
-    let task = activeTasks.removeValue(forKey: requestId)
-    lock.unlock()
+    let task: URLSessionDataTask? = lock.withLock {
+      activeTasks.removeValue(forKey: requestId)
+    }
 
     if let task = task {
       sessionManager.removeTask(for: task)
@@ -125,19 +92,32 @@ internal class TurboHttpExecutor {
       return
     }
 
-    let session = sessionManager.acquireSession()
-    let entry = ActiveTaskEntry(onResult: onResult)
+    let (session, generation) = sessionManager.acquireSessionWithGeneration()
+    let taskContext = TurboTaskContext(
+      followRedirects: request.followRedirects,
+      allowBadCertificates: request.allowBadCertificates,
+      hasRequestBody: hasRequestBody,
+      connectTimeoutMs: request.connectTimeoutMs,
+      sendTimeoutMs: request.sendTimeoutMs,
+      receiveTimeoutMs: request.receiveTimeoutMs,
+      timerScheduler: sessionManager.timerScheduler,
+      onResult: onResult
+    )
 
     // Use completionHandler API (never URLSessionDataDelegate) so CFNetwork concatenates chunks in C/C++ layer.
     let task = session.dataTask(with: urlRequest) { [weak self, weak sessionManager] data, response, error in
-      let resolvedTask = entry.task
-      let taskSnapshot: TurboTaskContextSnapshot?
+      let resolvedTask = taskContext.task
+      let taskSnapshot: TurboTaskContextSnapshot
       if let self = self {
-        taskSnapshot = self.cleanupTask(for: request.requestId, task: resolvedTask)
+        taskSnapshot =
+          self.cleanupTask(for: request.requestId, task: resolvedTask)
+          ?? taskContext.finishAndSnapshot()
       } else if let sessionManager = sessionManager, let resolvedTask = resolvedTask {
-        taskSnapshot = sessionManager.removeTask(for: resolvedTask)
+        taskSnapshot =
+          sessionManager.removeTask(for: resolvedTask)
+          ?? taskContext.finishAndSnapshot()
       } else {
-        taskSnapshot = nil
+        taskSnapshot = taskContext.finishAndSnapshot()
       }
 
       if let error = error {
@@ -147,7 +127,7 @@ internal class TurboHttpExecutor {
           context: taskSnapshot,
           request: request
         )
-        entry.finishOnce(
+        taskContext.finishOnce(
           TurboHttpResponse(
             errorCode: errorCode,
             errorMessage: errorMessage
@@ -157,7 +137,7 @@ internal class TurboHttpExecutor {
       }
 
       guard let httpResponse = response as? HTTPURLResponse else {
-        entry.finishOnce(
+        taskContext.finishOnce(
           TurboHttpResponse(
             errorCode: "connectionError",
             errorMessage: "Non-HTTP response received"
@@ -166,7 +146,7 @@ internal class TurboHttpExecutor {
         return
       }
 
-      entry.finishOnce(
+      taskContext.finishOnce(
         TurboUrlSessionHelpers.buildResponse(
           httpResponse: httpResponse,
           data: data,
@@ -176,23 +156,44 @@ internal class TurboHttpExecutor {
       )
     }
 
-    entry.setTask(task)
+    taskContext.attachTask(task)
 
-    // Register delegate context first, then active task map (avoiding nested locks),
-    // then arm phase timers (becomes a no-op if cancel/shutdown already ran), then resume.
-    let taskContext = sessionManager.registerTask(
+    // Register delegate context under the expected session generation (avoiding nested locks).
+    // If `shutdown()` intervened, cancel without resuming on an invalidated URLSession.
+    guard sessionManager.registerTask(
       task: task,
-      followRedirects: request.followRedirects,
-      allowBadCertificates: request.allowBadCertificates,
-      hasRequestBody: hasRequestBody,
-      connectTimeoutMs: request.connectTimeoutMs,
-      sendTimeoutMs: request.sendTimeoutMs,
-      receiveTimeoutMs: request.receiveTimeoutMs
-    )
+      context: taskContext,
+      expectedGeneration: generation
+    ) else {
+      taskContext.finishAndSnapshot()
+      task.cancel()
+      taskContext.finishOnce(
+        TurboHttpResponse(
+          errorCode: "cancel",
+          errorMessage: "Request cancelled due to session shutdown."
+        )
+      )
+      return
+    }
 
-    lock.lock()
-    activeTasks[request.requestId] = task
-    lock.unlock()
+    lock.withLock {
+      activeTasks[request.requestId] = task
+    }
+
+    // Re-check generation after publishing to `activeTasks` to close the window where `shutdown()`
+    // drained `activeTasks` before this insertion completed.
+    guard sessionManager.isCurrentGeneration(generation) else {
+      _ = cleanupTask(for: request.requestId, task: task)
+      taskContext.finishAndSnapshot()
+      task.cancel()
+      taskContext.finishOnce(
+        TurboHttpResponse(
+          errorCode: "cancel",
+          errorMessage: "Request cancelled due to session shutdown."
+        )
+      )
+      return
+    }
 
     taskContext.startTimers(for: task)
     task.resume()
@@ -202,15 +203,14 @@ internal class TurboHttpExecutor {
     for requestId: String,
     task: URLSessionDataTask?
   ) -> TurboTaskContextSnapshot? {
-    lock.lock()
-    if let task = task, activeTasks[requestId] === task {
-      activeTasks.removeValue(forKey: requestId)
+    if let task = task {
+      lock.withLock {
+        if activeTasks[requestId] === task {
+          activeTasks.removeValue(forKey: requestId)
+        }
+      }
+      return sessionManager.removeTask(for: task)
     }
-    lock.unlock()
-
-    guard let task = task else {
-      return nil
-    }
-    return sessionManager.removeTask(for: task)
+    return nil
   }
 }

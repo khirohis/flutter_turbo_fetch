@@ -5,7 +5,7 @@ import XCTest
 @testable import flutter_turbo_fetch
 
 final class TurboSessionManagerTest: XCTestCase {
-  func testAcquireSession_reusesSingleSharedSessionWithOsDefaults() {
+  func testAcquireSession_reusesSingleSharedSessionWithCachelessConfigAndConcurrentQueue() {
     let manager = TurboSessionManager()
     defer { manager.shutdown() }
 
@@ -15,10 +15,131 @@ final class TurboSessionManagerTest: XCTestCase {
       URLSessionConfiguration.default.httpMaximumConnectionsPerHost,
       session1.configuration.httpMaximumConnectionsPerHost
     )
+    XCTAssertNil(session1.configuration.urlCache, "HTTP URLCache must be disabled")
+    XCTAssertEqual(
+      .reloadIgnoringLocalCacheData,
+      session1.configuration.requestCachePolicy
+    )
+    XCTAssertFalse(session1.configuration.httpShouldSetCookies)
+    XCTAssertNil(session1.configuration.httpCookieStorage)
+    XCTAssertNil(session1.configuration.urlCredentialStorage)
+    XCTAssertGreaterThan(
+      session1.delegateQueue.maxConcurrentOperationCount,
+      1,
+      "delegateQueue must be concurrent rather than the default serial queue"
+    )
+    XCTAssertNotEqual(
+      OperationQueue.defaultMaxConcurrentOperationCount,
+      session1.delegateQueue.maxConcurrentOperationCount,
+      "delegateQueue concurrency should be bounded"
+    )
 
     // Repeated acquisition reuses the same URLSession instance
     let session2 = manager.acquireSession()
     XCTAssertTrue(session1 === session2)
+  }
+
+  func testDispatchTimerScheduler_firesAndCancelsSafelyAndIdempotently() {
+    let scheduler = DispatchTurboTimerScheduler(label: "test.turbo.timer.scheduler")
+
+    // 1. Scheduled timer fires
+    let firedExp = expectation(description: "DispatchSourceTimer fires")
+    let fireHandle = scheduler.schedule(afterMs: 15) {
+      firedExp.fulfill()
+    }
+    wait(for: [firedExp], timeout: 2.0)
+    // Cancelling an already-fired timer must be a safe no-op
+    fireHandle.cancel()
+
+    // 2. Cancelled timer does not fire, and repeated cancel is idempotent
+    var cancelledTimerFired = false
+    let cancelHandle = scheduler.schedule(afterMs: 20) {
+      cancelledTimerFired = true
+    }
+    cancelHandle.cancel()
+    cancelHandle.cancel()
+
+    let waitExp = expectation(description: "Wait past cancelled timer deadline")
+    let waitHandle = scheduler.schedule(afterMs: 60) {
+      waitExp.fulfill()
+    }
+    wait(for: [waitExp], timeout: 2.0)
+    waitHandle.cancel()
+    XCTAssertFalse(cancelledTimerFired, "Cancelled timer must never fire")
+  }
+
+  func testDispatchTimerScheduler_clampsInt64MaxDelayWithoutImmediateFireOrCrash() {
+    let scheduler = DispatchTurboTimerScheduler(label: "test.turbo.timer.overflow")
+    var firedPrematurely = false
+    let extremeHandle = scheduler.schedule(afterMs: Int64.max) {
+      firedPrematurely = true
+    }
+    defer { extremeHandle.cancel() }
+
+    let waitExp = expectation(description: "Ensure Int64.max timer does not fire prematurely")
+    let waitHandle = scheduler.schedule(afterMs: 40) {
+      waitExp.fulfill()
+    }
+    wait(for: [waitExp], timeout: 2.0)
+    waitHandle.cancel()
+    XCTAssertFalse(firedPrematurely, "Int64.max delay must be safely clamped without overflow fire")
+  }
+
+  func testTaskContext_withSynchronouslyFiringScheduler_doesNotDeadlockAndTimesOutCleanly() {
+    final class SyncFiringTimerScheduler: TurboTimerScheduler {
+      private final class NoopHandle: TurboTimerHandle {
+        func cancel() {}
+      }
+
+      func schedule(afterMs delayMs: Int64, execute work: @escaping () -> Void) -> TurboTimerHandle {
+        // Fires synchronously on the caller's thread to verify non-reentrant locks are never held
+        // across scheduler invocations.
+        work()
+        return NoopHandle()
+      }
+    }
+
+    let scheduler = SyncFiringTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let url = URL(string: "https://example.com/sync-fire")!
+
+    // 1. Synchronous connect timeout inside startTimers must not deadlock
+    let task1 = session.dataTask(with: url)
+    let ctx1 = delegate.registerTask(
+      task: task1,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false,
+      connectTimeoutMs: 500,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: 1_000
+    )
+    ctx1.startTimers(for: task1)
+    let snap1 = delegate.removeTask(for: task1)
+    XCTAssertEqual("connectionTimeout", snap1?.timedOutErrorCode)
+    XCTAssertEqual(500, snap1?.timedOutTimeoutMs)
+
+    // 2. Synchronous receive timeout inside handleRedirectReceived must not deadlock
+    let task2 = session.dataTask(with: url)
+    let ctx2 = delegate.registerTask(
+      task: task2,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: true,
+      connectTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: 750
+    )
+    ctx2.handleRedirectReceived(for: task2)
+    let snap2 = delegate.removeTask(for: task2)
+    XCTAssertEqual("receiveTimeout", snap2?.timedOutErrorCode)
+    XCTAssertEqual(750, snap2?.timedOutTimeoutMs)
   }
 
   func testAcquireSession_recoversAfterShutdown() {
@@ -36,6 +157,44 @@ final class TurboSessionManagerTest: XCTestCase {
     XCTAssertFalse(manager.isShutdown)
 
     manager.shutdown()
+  }
+
+  func testRegisterTask_withStaleGenerationAfterShutdown_isRejected() {
+    let manager = TurboSessionManager()
+    defer { manager.shutdown() }
+
+    let (session1, gen1) = manager.acquireSessionWithGeneration()
+    let staleTask = session1.dataTask(with: URL(string: "https://example.com/stale")!)
+
+    // Shutdown advances generation and invalidates session1
+    manager.shutdown()
+
+    let staleContext = TurboTaskContext(
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false
+    )
+    XCTAssertFalse(
+      manager.registerTask(task: staleTask, context: staleContext, expectedGeneration: gen1),
+      "Registering a task from a pre-shutdown generation must be rejected"
+    )
+    XCTAssertNil(manager.removeTask(for: staleTask))
+    staleTask.cancel()
+
+    // New session generation accepts registration normally
+    let (session2, gen2) = manager.acquireSessionWithGeneration()
+    XCTAssertNotEqual(gen1, gen2)
+    let freshTask = session2.dataTask(with: URL(string: "https://example.com/fresh")!)
+    let freshContext = TurboTaskContext(
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false
+    )
+    XCTAssertTrue(
+      manager.registerTask(task: freshTask, context: freshContext, expectedGeneration: gen2)
+    )
+    XCTAssertNotNil(manager.removeTask(for: freshTask))
+    freshTask.cancel()
   }
 
   func testTaskContext_usesObjectIdentifierToPreventCrossSessionTaskIdCollision() {
