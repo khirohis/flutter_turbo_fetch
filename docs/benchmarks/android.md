@@ -17,30 +17,19 @@ For cross-platform comparisons and common evaluation methodology, see [`docs/ben
 | :--- | :--- |
 | **Device / SoC** | Google Pixel 10a (`arm64-v8a`, Google Tensor G4) |
 | **OS** | Android 17 (API 37) |
-| **Native Engines** | (1) `OkHttp3` `4.12.0` (`TurboClientManager` shared `ConnectionPool`, 16MiB HTTP/2 window, default)<br>(2) `Cronet` `143.7445.0` (`cronet-api` + `cronet-embedded`, Chromium C++ HTTP/2 + BoringSSL) |
-| **Release APK Size** | `46.7 MB` (`OkHttp3`) / `63.8 MB` (`Cronet` with `cronet-embedded`, `+17.1 MB`) |
+| **Native Engines** | (1) `OkHttp3` `4.12.0` (`OkHttpClientManager` shared `ConnectionPool`, 16MiB HTTP/2 window, default)<br>(2) `Cronet` `143.7445.0` (`cronet-api` + `cronet-embedded`, Chromium C++ HTTP/2 + BoringSSL) |
+| **Release APK Size** | `46.7 MB` (`OkHttp3`) / `63.8 MB` (`Cronet` with `cronet-embedded`, `+17.1 MB`, decimal MB reported by Flutter CLI) |
 | **Flutter / Dart SDK** | Flutter 3.47.8 / Dart 3.13.7 (FVM) |
 | **Mock Server** | Node.js v26.12.1 Dual-Stack HTTP/2 TLS Server (`example/server/http2_mock_server.mjs`) |
 | **Network Interface** | Local Wi-Fi LAN (`https://<LAN_IP>:8444`) — identical network class to the iOS physical-device benchmark |
 | **Execution Mode** | Android Release AOT (`fvm flutter build apk --release -t lib/main.dart`), screen kept awake throughout each session |
 | **Evidence & Integrity** | Per engine: 90 measured trials, 8,700 measured requests, 0 failures (excluding 9 warmup trials / 870 requests) |
 
-### 1.2 Split-Pipeline Rigorous Measurement Protocol
+### 1.2 Android-Specific Protocol Notes
 
-Following [`specs/architectures/benchmark.md`](../../specs/architectures/benchmark.md), both Android engines were evaluated independently under the **controlled split-pipeline protocol**:
+Both engines follow the common **Split-Pipeline Rigorous Protocol** (`ResponseType.bytes`, 1 warmup + 10 measured round-robin trials per scenario, 1:1 server audit; see [`docs/benchmark-results.md`](../benchmark-results.md) §1.3), totaling **180 measured trials / 17,400 measured requests** across the two engines:
 
-1. **Warmup & Sample Size (N=10 Trials per Engine)**:
-   - For each scenario (A, B, C), each adapter executes **1 warmup trial** (90–100 requests) followed by **10 measured trials** (90 measured trials / 8,700 measured requests per engine; 180 measured trials / 17,400 measured requests combined). Warmup data is excluded from statistical summaries.
-2. **Round-Robin Rotation**:
-   - Execution order rotates cyclically across trials (`IO -> dio_http2 -> Turbo`, `dio_http2 -> Turbo -> IO`, `Turbo -> IO -> dio_http2`) to eliminate thermal, radio, and scheduler bias.
-3. **Common Reception Boundary (`ResponseType.bytes`)**:
-   - Every adapter receives the full response body as bytes (`ResponseType.bytes`). `Network Time` ends strictly upon **complete full-body reception**.
-   - Those bytes are then passed to `BackgroundTransformer` (`IO` / `dio_http2`) or `TurboTransformer` (`TurboFetch`) to isolate `Parse Time`.
-4. **TLS Verification Parity**:
-   - `OkHttp3` uses `allowBadCertificates: true` (`BENCHMARK_LOCAL_TLS=true`) against a local SAN-enabled self-signed certificate.
-   - `Cronet` does not support `allowBadCertificates: true`; it verifies the same SAN-enabled local certificate via Android Network Security Config (`BENCHMARK_LOCAL_TLS=false` for `TurboFetch`, while `IO` / `dio_http2` keep `allowBadCertificates: true`).
-5. **1-to-1 Server Audit**:
-   - Every request's HTTP status (`200`), exact byte length, HTTP protocol version (`1.1` vs `2.0`), and ALPN (`h2`) are audited 1-to-1 against independent server logs (`server.csv`).
+- **TLS Verification Parity**: `OkHttp3` uses `BENCHMARK_LOCAL_TLS=true` (`allowBadCertificates: true`) against a local SAN-enabled self-signed certificate. Because `Cronet` does not support `allowBadCertificates: true`, it verifies the same local certificate via Android Network Security Config (`BENCHMARK_LOCAL_TLS=false` for `TurboFetch`, while `IO` / `dio_http2` keep `allowBadCertificates: true`).
 
 ---
 
@@ -179,7 +168,7 @@ Comparing the two engines on the exact same Pixel 10a hardware highlights a clea
 1. **Network Layer Throughput & Tail Latency**:
    - `Cronet` runs Chromium's native C++ HTTP/2 stack and BoringSSL directly beneath JNI, avoiding JVM/Okio framing overhead. This cuts per-request median `Network Time` by **22.7%** in Scenario B (`13.72 ms -> 10.61 ms`) and **13.3%** in Scenario C (`32.89 ms -> 28.51 ms`), while tightening Scenario C `Network P95` by **23.5%** (`55.46 ms -> 42.45 ms`).
 2. **APK Footprint & Runtime RSS**:
-   - Bundling `cronet-embedded` increases the Release APK by **+17.1 MB** (`46.7 MB -> 63.8 MB`), and Scenario C `Sampled Peak RSS` rises by **+13.1 MiB** (`281.12 MiB -> 294.24 MiB`) due to Chromium's native library and direct `ByteBuffer` pool. *(Apps targeting Google Play devices can eliminate the APK increase by using `play-services-cronet` instead of `cronet-embedded`.)*
+   - Bundling `cronet-embedded` increases the Release APK by **+17.1 MB** (`46.7 MB -> 63.8 MB`, decimal MB reported by Flutter CLI), and Scenario C `Sampled Peak RSS` rises by **+13.1 MiB** (`281.12 MiB -> 294.24 MiB`) due to Chromium's native library and direct `ByteBuffer` pool. *(Apps targeting Google Play devices can eliminate the APK increase by using `play-services-cronet` instead of `cronet-embedded`.)*
 3. **Developer Ergonomics**:
    - `OkHttp3` remains the default engine because it requires zero extra dependencies, keeps APK size minimal, and supports `allowBadCertificates: true` for local development without Android Network Security Config XML.
 
@@ -248,7 +237,7 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
    ```
 
 ### 6.3 Reproducing `Cronet`
-Temporarily configure `flutter_turbo_fetch.androidEngine=cronet` in `example/android/gradle.properties`, add `org.chromium.net:cronet-embedded:143.7445.0` to `example/android/app/build.gradle.kts`, register the temporary SAN certificate via Android Network Security Config (`network_security_config.xml`), pass `allowLocalCertificate = false` for the `TurboFetch` preset only, build with `--dart-define=BENCHMARK_ENGINE=cronet`, and revert all temporary changes after exporting `tool/benchmark/data/android/<YYYY-MM-DD>-cronet-*.csv`.
+Temporarily configure `flutter_turbo_fetch.androidEngine=cronet` in `example/android/gradle.properties`, add `org.chromium.net:cronet-embedded:143.7445.0` to `example/android/app/build.gradle.kts`, register the temporary SAN certificate via Android Network Security Config (`network_security_config.xml`), build with `--dart-define=BENCHMARK_LOCAL_TLS=false` (keeping local TLS bypass for `IO` / `dio_http2` only) and `--dart-define=BENCHMARK_ENGINE=cronet`, and revert all temporary changes after exporting `tool/benchmark/data/android/<YYYY-MM-DD>-cronet-*.csv`.
 
 ---
 

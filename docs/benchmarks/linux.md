@@ -21,20 +21,9 @@ For cross-platform comparisons and common evaluation methodology, see [`docs/ben
 | **Execution Mode** | Linux Desktop Release AOT (`fvm flutter build linux --release -t lib/main.dart`) |
 | **Evidence & Integrity** | 90 measured trials, 8,700 measured requests, 0 failures (excluding 9 warmup trials / 870 requests) |
 
-### 1.2 Split-Pipeline Rigorous Measurement Protocol
+### 1.2 Protocol Notes
 
-Following the common standard established in [`specs/architectures/benchmark.md`](../../specs/architectures/benchmark.md), the Linux Desktop benchmark employs a **controlled split-pipeline protocol** to eliminate timing asymmetries between streaming and batch adapters:
-
-1. **Warmup & Sample Size (N=10 Trials)**:
-   - For each scenario (A, B, C), each adapter executes **1 warmup trial** (90–100 requests) to stabilize TCP/TLS sessions and connection pools, followed by **10 measured trials** (total 90 measured trials / 8,700 measured requests). Warmup data is logged separately and strictly excluded from statistical reporting.
-2. **Round-Robin Rotation**:
-   - Execution order rotates cyclically across trials (`IO -> dio_http2 -> Turbo`, `dio_http2 -> Turbo -> IO`, `Turbo -> IO -> dio_http2`) to eliminate bias from OS thread scheduling, thermal state, and CPU frequency scaling.
-3. **Common Reception Boundary (`ResponseType.bytes`)**:
-   - Every adapter receives the complete response payload as bytes (`ResponseType.bytes`). `Network Time` ends strictly upon **complete full-body reception**.
-   - Those bytes are then passed to each preset's configured transformer: `BackgroundTransformer` for IO and `dio_http2`, and `TurboTransformer` for `TurboFetch`. `Parse Time` measures stream consolidation, UTF-8/JSON decoding, and any associated Isolate/semaphore handoff.
-4. **Server Pre-generation & End-to-End Audit**:
-   - All response payloads (5KiB–200KiB) are pre-generated on the mock server at startup.
-   - Client request sequences, response byte lengths, HTTP status codes, and negotiated protocols (`1.1` vs `2.0` + ALPN `h2`) are audited 1-to-1 against independent server-side event logs (`server.csv`).
+This evaluation follows the common **Split-Pipeline Rigorous Protocol** (`ResponseType.bytes`, 1 warmup + 10 measured round-robin trials per scenario, 1:1 server audit; see [`docs/benchmark-results.md`](../benchmark-results.md) §1.3), totaling **90 measured trials / 8,700 measured requests**.
 
 ---
 
@@ -174,9 +163,6 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
 
 ## 5. Raw Evidence & Artifacts
 
-Raw benchmark measurements and server event verification logs are tracked under [`tool/benchmark/data/linux/`](../../tool/benchmark/data/linux/):
+Raw benchmark measurements (90 measured trials / 8,700 measured requests + warmups) and server event verification logs are tracked under [`tool/benchmark/data/linux/`](../../tool/benchmark/data/linux/):
 
-- **[Raw Trials CSV](../../tool/benchmark/data/linux/2026-11-23-raw.csv)**: 90 measured trials + 9 warmups with timing, protocol, bytes, engine metadata, and RSS.
-- **[Per-Request CSV](../../tool/benchmark/data/linux/2026-11-23-requests.csv)**: 8,700 measured requests (+ 870 warmups) with individual Network/Parse times.
-- **[Server Log Evidence](../../tool/benchmark/data/linux/2026-11-23-server.csv)**: Server-side independent matching log entries.
-- **[Summary Metrics CSV](../../tool/benchmark/data/linux/2026-11-23-summary.csv)**: Full statistical metrics including Mean, Median, Sample SD, Min, and Max.
+- **[Raw Trials CSV](../../tool/benchmark/data/linux/2026-11-23-raw.csv)** / **[Per-Request CSV](../../tool/benchmark/data/linux/2026-11-23-requests.csv)** / **[Server Log Evidence](../../tool/benchmark/data/linux/2026-11-23-server.csv)** / **[Summary Metrics CSV](../../tool/benchmark/data/linux/2026-11-23-summary.csv)**
