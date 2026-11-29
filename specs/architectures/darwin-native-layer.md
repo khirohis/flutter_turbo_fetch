@@ -16,11 +16,11 @@
   - `URLSession` のコールバック実行キュー（`delegateQueue`）にはデフォルトの単一シリアルキュー（`nil`）を使わず有界な並列キューを用い、HTTP/2 高並列バースト時の完了処理による Head-of-Line Blocking を防止する。
   - セッション再生成時の `taskIdentifier` 衝突を防ぐため、セッション間で一意なタスク単位のキーでリクエスト設定・実行状態を管理する。
   - `URLSessionTaskDelegate` を介し、タスク単位で以下を制御する：
-    - **リダイレクト制御（`willPerformHTTPRedirection`）**: `followRedirects = false` の場合は追従せず 3xx レスポンスを返却する。`followRedirects = true` の場合もリダイレクト先スキームが `http` / `https` 以外であれば追従を拒否する。リダイレクト応答到達時点で接続・送信タイマーを解除して受信フェーズへ遷移する。
+    - **リダイレクト制御（`willPerformHTTPRedirection`）**: 管理外・除去済みタスクまたは `followRedirects = false` の場合は追従せず 3xx レスポンスを返却する。`followRedirects = true` の場合もリダイレクト先スキームが `http` / `https` 以外であれば追従を拒否する。リダイレクト応答到達時点で接続・送信タイマーを解除して受信フェーズへ遷移する。
     - **証明書検証制御（`didReceive challenge`）**: `allowBadCertificates = true` かつサーバー信頼評価（`NSURLAuthenticationMethodServerTrust`）で有効な `SecTrust` が得られた場合のみ許可し、それ以外は OS 標準検証（`.performDefaultHandling`）に委ねる。
     - **送信進捗追跡（`didSendBodyData`）**: ボディ送信の開始で接続タイマーを解除し、送信完了で送信タイマーを解除して受信タイマーを開始する。
 - **CFNetwork 一括受信・フェーズ監視（`TurboHttpExecutor`）**:
-  - **事前検証**: 通信開始前に HTTP メソッド（空文字・空白・RFC 非準拠トークン文字禁止）、URL（`http` / `https`・ホスト必須・制御文字禁止）、ヘッダ（RFC 準拠のキー・値、制御文字禁止）を検証し、不正時はアクティブ管理へ登録せず即座に `connectionError` を返却する。
+  - **事前検証**: 通信開始前に HTTP メソッド（空文字・空白のみ・RFC 非準拠トークン文字禁止）、URL（`http` / `https`・ホスト必須・制御文字禁止）、ヘッダ（RFC 準拠のキー・値、制御文字禁止）を検証し、不正時はアクティブ管理へ登録せず即座に `connectionError` を返却する。
   - **CFNetwork 一括受信**: `URLSessionDataDelegate`（細切れチャンク）を意図的に使わず、`session.dataTask(with:completionHandler:)` を使用することで、CFNetwork C/C++ 層でチャンク一括結合を完結させて Dart へ返却する。
   - **競合安全なタスク管理と 1 回限り完了保証**: タスク開始前に `requestId` とタスク状態を登録し、完了時は同一タスク一致を確認した上でアクティブ管理から除去してコールバックを **1 リクエストにつき 1 回のみ** 呼び出す（キャンセル・タイムアウト・完了・デタッチが競合してもコールバック脱落や状態競合を起こさないこと）。
   - **フェーズ別タイマーと `URLRequest.timeoutInterval` 制御**:
