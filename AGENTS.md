@@ -51,19 +51,13 @@
 
 ## 5. ドキュメント構成（`specs/` & `docs/`）
 
-本プロジェクトでは、「AI・メンテナー向けの作業場（[`specs/`](specs/README.md)）」と「利用者向けの公開リファレンス（[`docs/`](docs/README.md)）」をルートレベルで明確に分離しています。各ファイルの一覧と詳細はそれぞれのインデックスを参照してください。
-
-- **内部仕様・管理（[`specs/README.md`](specs/README.md)）— 日本語正本**:
-  - 開発ロードマップ（[`specs/roadmap.md`](specs/roadmap.md)）、運用規約（`specs/guidelines/`）、アーキテクチャ仕様（`specs/architectures/`）。
-- **公開リファレンス（[`docs/README.md`](docs/README.md)）— 英語正本**:
-  - 設計根拠ホワイトペーパー、概念ガイド・利用例、マルチプラットフォーム比較ベンチマーク実測レポート。
-  - ※ `docs/` 内のコードは概念説明用の簡略スニペットに留め、実ソース全文コピーや骨子不変の微修正への逐次追従は行わない（正本は `lib/` 等の実ファイル）。
+「AI・メンテナー向けの作業場（[`specs/`](specs/README.md) — 日本語正本）」と「利用者向けの公開リファレンス（[`docs/`](docs/README.md) — 英語正本）」をルートレベルで分離しています。各ファイル一覧と詳細な配置・記述規約はそれぞれのインデックスおよび `specs/guidelines/` を参照してください。
 
 ---
 
 ## 6. 開発・リファクタリングの標準サイクル & 運用規約
 
-機能追加やリファクタリングを行う際は、必ず以下の **3ステップのサイクル** を順に回すこと。
+機能追加やリファクタリングを行う際は、必ず以下の **3ステップのサイクル** を順に回すこと（ドキュメント整備のみの場合はステップ 1 のみで完結する）。
 **各ステップの完了時は必ずユーザーのレビューを受け、ユーザーからの合図（承認・進行指示）を待ってから次のステップへ進むこと。勝手に次のステップへ進んではならない。**
 
 1. **ドキュメント修正（最重要ディスカッション）**:
@@ -76,12 +70,14 @@
 ### 開発進行時の共通ルール
 
 - **事前確認の徹底**: 実装前に判断が必要な選択肢がある場合は、コードを書く前に必ずユーザーへ質問して方針を確定させる。
-- **MoSCoW 形式による提案・レビュー**: コードやテストの精査・改善提案時は、指摘事項を以下の 4 段階に分類して提示し、ユーザーの合意を得てから変更を行うこと：
+- **MoSCoW 形式による提案・レビュー**: コードやテスト・ドキュメントの精査・改善提案時は、指摘事項を以下の 4 段階に分類して提示し、ユーザーの合意を得てから変更を行うこと：
   - `[Must]`: 仕様違反・重大な欠落・クリティカルな不具合（マージ不可・必須対応）
   - `[Should]`: Flaky 排除・設計改善・責務重複排除（強く推奨）
   - `[Could]`: 些細なスリム化・可読性向上・docstring 追加（余力があれば対応、省略可能）
   - `[Won't]`: 今回は意図的にスコープ外とする領域・将来の課題（スコープクリープ防止）
 - **FVM の使用**: 本リポジトリは FVM（`.fvmrc`）でバージョンを固定しているため、必ず `fvm flutter ...` および `fvm dart ...` を使用すること。
-- **Git ブランチ・リリース運用**: [`specs/guidelines/branch-strategy.md`](specs/guidelines/branch-strategy.md) に厳格に従うこと（`main` 直接コミット禁止、目的別ブランチでの作業、`--no-ff` マージ必須）。
-- **言語運用ポリシー**: [`specs/guidelines/language-policy.md`](specs/guidelines/language-policy.md) に厳格に従うこと（ユーザー対話および `specs/` は**日本語**、コード・テスト・コミット・公開ドキュメント等の成果物は**英語 [US English]**）。
-- **ディレクトリ構成ルール**: [`specs/guidelines/directory-structure.md`](specs/guidelines/directory-structure.md) に厳格に従うこと（ルート責務分離、`example/lib/main.dart` へのエントリポイント一本化、`docs/` への生データ混入禁止、命名・階層のフラット性維持）。
+- **運用ガイドラインの遵守**: 以下はそれぞれの正本ガイドラインに厳格に従うこと。
+  - Git ブランチ・リリース運用: [`specs/guidelines/branch-strategy.md`](specs/guidelines/branch-strategy.md)（`main` 直接コミット禁止、`--no-ff` マージ必須）
+  - 言語運用ポリシー: [`specs/guidelines/language-policy.md`](specs/guidelines/language-policy.md)（制御系・`specs/` は日本語、成果物・`docs/` は英語 [US English]）
+  - ディレクトリ構成ルール: [`specs/guidelines/directory-structure.md`](specs/guidelines/directory-structure.md)
+  - テスト方針・品質基準: [`specs/guidelines/testing-policy.md`](specs/guidelines/testing-policy.md)

@@ -20,14 +20,12 @@
     - **証明書検証制御（`didReceive challenge`）**: `allowBadCertificates = true` かつサーバー信頼評価（`NSURLAuthenticationMethodServerTrust`）で有効な `SecTrust` が得られた場合のみ許可し、それ以外は OS 標準検証（`.performDefaultHandling`）に委ねる。
     - **送信進捗追跡（`didSendBodyData`）**: ボディ送信の開始で接続タイマーを解除し、送信完了で送信タイマーを解除して受信タイマーを開始する。
 - **CFNetwork 一括受信・フェーズ監視（`TurboHttpExecutor`）**:
-  - **事前検証**: 通信開始前に HTTP メソッド（空文字・空白のみ・RFC 非準拠トークン文字禁止）、URL（`http` / `https`・ホスト必須・制御文字禁止）、ヘッダ（RFC 準拠のキー・値、制御文字禁止）を検証し、不正時はアクティブ管理へ登録せず即座に `connectionError` を返却する。
   - **CFNetwork 一括受信**: `URLSessionDataDelegate`（細切れチャンク）を意図的に使わず、`session.dataTask(with:completionHandler:)` を使用することで、CFNetwork C/C++ 層でチャンク一括結合を完結させて Dart へ返却する。
-  - **競合安全なタスク管理と 1 回限り完了保証**: タスク開始前に `requestId` とタスク状態を登録し、完了時は同一タスク一致を確認した上でアクティブ管理から除去してコールバックを **1 リクエストにつき 1 回のみ** 呼び出す（キャンセル・タイムアウト・完了・デタッチが競合してもコールバック脱落や状態競合を起こさないこと）。
   - **フェーズ別タイマーと `URLRequest.timeoutInterval` 制御**:
     - `URLSession` 標準の単一タイマーではフェーズを区別できないため、フェーズ別タイマー（`connect` / `send` / `receive`）と `didSendBodyData` による送信進捗追跡を組み合わせてタイムアウトを検知・分類する（各タイムアウト値は `> 0` の正値のみ有効とし、完了・キャンセル時はタイマー資源を滞留させず即座に解放する）。
     - 接続未確立（送受信バイト 0 かつレスポンスヘッダ未受信）かつ `connectTimeoutMs` が有効な間は、後段フェーズ（`send` / `receive`）のタイマーが先に誤発火しないようガードする。
     - `URLRequest.timeoutInterval` は、未設定フェーズが存在する場合に OS 標準タイマーを不用意に短縮して誤タイムアウトを起こさないよう、指定タイムアウトの最大値が OS 標準値（60 秒）を上回る場合のみ延長する。
-  - **`maxResponseBytes` の 2 段階検証**: `maxResponseBytes` 指定時（負値は `0` に正規化）は、`completionHandler` 内で (1) `HTTPURLResponse.expectedContentLength`（ただしレスポンスボディを持たない `HEAD` リクエストではスキップ）と (2) 一括受信データ `data.count` の 2 段階検証を行い、超過時は `maxResponseBytesExceeded` を返却する（`URLSessionDataDelegate` による途中中断は行わない）。
+  - **`maxResponseBytes` の検証方式**: `completionHandler` 内で (1) `HTTPURLResponse.expectedContentLength`（レスポンスボディを持たない `HEAD` リクエストではスキップ）と (2) 一括受信データ `data.count` の 2 段階検証を行う（`URLSessionDataDelegate` による途中中断は行わない）。
 
 ---
 
@@ -35,11 +33,12 @@
 
 | ネイティブエラー / 状態 | 共通エラーコード | 判定条件・備考 |
 | :--- | :--- | :--- |
-| フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | **最優先判定**: 発火したフェーズに応じたタイムアウトコード |
+| フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発火したフェーズに応じたタイムアウトコード（エラー応答時に最優先） |
 | `NSURLErrorCancelled` | `cancel` | リクエストキャンセル |
 | `NSURLErrorTimedOut` | `connectionTimeout` | 送受信バイト 0 かつ `task.response == nil` かつ `connectTimeoutMs > 0` |
 | `NSURLErrorTimedOut` | `sendTimeout` | ボディ未送信完了かつ `sendTimeoutMs > 0` |
 | `NSURLErrorTimedOut` | `receiveTimeout` | 上記以外の OS タイマーによるタイムアウト |
 | `NSURLErrorServerCertificate*` / `ClientCertificate*` / `SecureConnectionFailed` | `badCertificate` | サーバー/クライアント証明書検証・TLS 接続エラー |
 | `NSURLErrorNotConnectedToInternet` / `CannotFindHost` / `CannotConnectToHost` / `NetworkConnectionLost` / `DNSLookupFailed` / `HTTPTooManyRedirects` / `ResourceUnavailable` / `RedirectToNonExistentLocation` / `InternationalRoamingOff` / `CallIsActive` / `DataNotAllowed` / `BadURL` / `UnsupportedURL` | `connectionError` | ネットワーク接続不良・名前解決失敗・リダイレクト異常・不正 URL / メソッド / ヘッダ |
+| 正常応答受領後の `maxResponseBytes` 超過 | `maxResponseBytesExceeded` | `completionHandler` 内の 2 段階検証で上限を超過 |
 | その他未分類のエラー | `unknown` | 予期せぬ実行時エラー |

@@ -63,5 +63,5 @@
   - → `example/lib/main.dart` に一本化し、条件分岐で処理する。
 - ❌ **`example/` 内に Python スクリプト等のツールを置く**:
   - → プロジェクトルートの `tool/` に配置する。
-- ❌ **特定プラットフォーム専用の小粒度な仕様書を `specs/architectures/` に追加する**:
-  - → 既存の共通仕様書（`benchmark.md` 等）に章として統合する。
+- ❌ **OS 固有ネイティブ層仕様（`<platform>-native-layer.md`）以外の特定プラットフォーム専用ファイルを `specs/architectures/` に乱立させる**:
+  - → ベンチマーク手順等のプラットフォーム別追記（例: `ios-benchmark.md`）は作成せず、既存の共通仕様書（`benchmark.md` 等）に統合する。

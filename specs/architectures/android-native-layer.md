@@ -23,16 +23,17 @@
   - タイムアウト、リダイレクト追従（`followRedirects` / `followSslRedirects`）、および `allowBadCertificates` 時の全信頼 `X509TrustManager` + `HostnameVerifier` は、`sharedClient.newBuilder()` による軽量な派生クライアントで適用する。
   - 同一リクエスト設定に対する毎回のクライアント再構築を避けるため、設定の組み合わせごとに派生クライアントを有界キャッシュで再利用し、`shutdown()` およびベースクライアント再生成時にキャッシュを破棄する。
 - **送信フェーズ追跡とレスポンスボディ読み出し（`OkHttpTurboHttpExecutor`）**:
-  - リクエストボディ送信中は `RequestBody.writeTo(sink)` 内で `isSendingBody` フラグを立て、タイムアウト発生時に `sendTimeout` と `receiveTimeout` を識別する。
-  - レスポンスボディの読み出しでは、不要な中間バッファリングによるピークメモリ増大を避けつつ、`maxResponseBytes` 上限を `Content-Length` と実データ量の 2 段階で検証し、超過検知時は全量をメモリ展開せず即座に中断して `maxResponseBytesExceeded` を返却する。
+  - リクエストボディ送信中は送信フェーズを追跡し、タイムアウト発生時に `sendTimeout` と `receiveTimeout` を識別する。
+  - レスポンスボディの読み出しでは不要な中間バッファリングによるピークメモリ増大を避けつつ、`maxResponseBytes` 上限を 2 段階で検証し、超過検知時は全量をメモリ展開せず即座に中断する。
 
 ### 2.1 例外マッピング（OkHttp → 共通エラーコード）
 
 | ネイティブ例外 / 状態 | 共通エラーコード | 判定条件・備考 |
 | :--- | :--- | :--- |
+| `maxResponseBytes` 上限超過 | `maxResponseBytesExceeded` | **最優先判定**: `Content-Length` または実読み出し量が上限を超過 |
 | `call.isCanceled()` | `cancel` | リクエストキャンセル |
 | `SocketTimeoutException` | `connectionTimeout` | 例外メッセージに `connect` を含む場合 |
-| `SocketTimeoutException` / `InterruptedIOException` | `sendTimeout` | `isSendingBody == true`（ボディ送信中）の場合 |
+| `SocketTimeoutException` / `InterruptedIOException` | `sendTimeout` | リクエストボディ送信中の場合 |
 | `SocketTimeoutException` / `InterruptedIOException` | `receiveTimeout` | 上記以外のタイムアウト |
 | `InterruptedIOException` | `cancel` | メッセージに `timeout` を含まないスレッド中断 |
 | `SSLException` / `CertificateException` | `badCertificate` | TLS / 証明書検証エラー |
@@ -62,7 +63,8 @@
 
 | ネイティブ例外 / 状態 | 共通エラーコード | 判定条件・備考 |
 | :--- | :--- | :--- |
-| フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | **最優先判定**: 発火したフェーズに応じたタイムアウトコード |
+| `maxResponseBytes` 上限超過検知済み | `maxResponseBytesExceeded` | **最優先判定**: `onResponseStarted` / `onReadCompleted` の上限超過による即時キャンセル |
+| フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発火したフェーズに応じたタイムアウトコード |
 | `onCanceled`（タイマー・上限超過・非追従リダイレクト以外） | `cancel` | `cancelRequest` / `shutdown` によるリクエストキャンセル |
 | `NetworkException.ERROR_CONNECTION_TIMED_OUT` | `connectionTimeout` | TCP / TLS 接続確立時のタイムアウト |
 | `NetworkException.ERROR_TIMED_OUT` | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発生時の実行フェーズに応じて分類 |

@@ -11,7 +11,7 @@
 
 ### 1. 開発ロードマップ・履歴
 
-- [`roadmap.md`](roadmap.md): Phase 0〜Phase 5 の開発ステップと達成履歴
+- [`roadmap.md`](roadmap.md): Phase 0〜Phase 6 の開発ステップと達成履歴
 
 ### 2. 開発ガイドライン・運用規約 (`guidelines/`)
 

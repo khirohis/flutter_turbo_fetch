@@ -34,6 +34,7 @@
 2. マージ前品質ゲートを通過させる：
    - `fvm flutter test`: 全テスト合格
    - `fvm dart analyze`: 警告・エラー 0 件
+   - ネイティブ層を変更した場合は、[`testing-policy.md`](testing-policy.md) に従い該当プラットフォームのネイティブ単体テストを全件合格させる。
 3. `main` へ `--no-ff` マージし、作業ブランチを削除する。
 
 ---
