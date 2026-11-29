@@ -1,3 +1,11 @@
+## 0.1.3
+
+* **Android Native Layer Refactoring (`OkHttp3` & `Cronet`)**: Cached configured `OkHttpClient` instances, reduced response-body read overhead, added Cronet direct `ByteBuffer` pooling, async engine initialization, and dedicated watchdog scheduling, and decomposed Cronet execution into focused single-responsibility classes with expanded unit tests.
+* **Darwin Native Layer Hardening & Privacy Manifest (`iOS` & `macOS`)**: Extracted task context and `URLSession` helpers, adopted cacheless sessions with concurrent delegate queues, hardened lock, generation, redirect, and header validation, added deterministic timer tests, and bundled `PrivacyInfo.xcprivacy` for both SPM and CocoaPods.
+* **Windows Native Layer Refactoring (`WinHTTP`)**: Extracted `WinHttpTransport` and helper modules, added per-origin connection handle caching, optimized direct body reads, header parsing, and request submission, and expanded C++ unit tests.
+* **Linux Native Layer Refactoring (`libcurl`)**: Split `libcurl` transport, request context, and helper modules, hardened concurrency and request validation, optimized response dispatch, and expanded C++ unit tests.
+* **Documentation Alignment**: Synced `docs/` with the refactored native implementations and streamlined public technical guides and benchmark reports.
+
 ## 0.1.2
 
 * **Dart Layer Hardening & Refactoring**: Fixed unhandled asynchronous exceptions during request cancellation, prevented dispatching requests cancelled while reading `requestStream`, added validation requiring `maxConcurrentIsolates >= 1` in `TurboTransformer`, and simplified internal adapter/transformer/options pipelines.
