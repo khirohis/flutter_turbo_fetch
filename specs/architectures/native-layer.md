@@ -1,63 +1,41 @@
 # ネイティブ層共通仕様および通信ブリッジ仕様
 
-> 通信方式（MethodChannel/Pigeon vs FFI）の比較背景については [`docs/design-rationale.md`](../../docs/design-rationale.md) を参照。  
-> 各 OS 固有の設計・エラーマッピングについては [`android-native-layer.md`](./android-native-layer.md) / [`darwin-native-layer.md`](./darwin-native-layer.md) / [`windows-native-layer.md`](./windows-native-layer.md) / [`linux-native-layer.md`](./linux-native-layer.md) を参照。
+> 通信方式の比較背景は [`docs/design-rationale.md`](../../docs/design-rationale.md)、各 OS 固有仕様は [`android`](android-native-layer.md) / [`darwin`](darwin-native-layer.md) / [`windows`](windows-native-layer.md) / [`linux`](linux-native-layer.md) を参照。
 
----
+## 1. 通信ブリッジ契約（Pigeon）
 
-## 1. Dart ⇄ ネイティブ間の通信ブリッジ仕様（Pigeon）
+- スキーマ定義・生成設定の正本は [`pigeons/messages.dart`](../../pigeons/messages.dart)。非同期 Host API により、結合済み生バイト配列（`Uint8List`）を 1 リクエスト 1 往復で返却する。
+- レスポンスヘッダは複数値リストで返却し（単一文字列も許容）、Dart 側で小文字キーへ正規化する。
+- `allowBadCertificates` はローカル検証用（既定 `false`、Android Cronet 非サポート）。
+- `cancelRequest(requestId)` は指定リクエストを即座に中断する（全リクエスト一括破棄は Engine デタッチ時のシャットダウン、または Dart 側 `close(force: true)` による個別キャンセルで実行）。
 
-通信ブリッジには **Pigeon（`StandardMessageCodec` ベースの型安全コード生成、`@HostApi` + `@async`）** を採用し、OS バックグラウンドで結合した単一のレスポンスボディ `Uint8List` を 1 リクエストにつき 1 往復でやり取りする。  
-※ 生成コードの出力先・設定の正本は [`pigeons/messages.dart`](../../pigeons/messages.dart) とする（iOS / macOS は `darwin/` 単一 Swift、Windows は C++ Client Wrapper、Linux は GObject C API を採用）。
+## 2. 全プラットフォーム共通の不変条件
 
-- **リクエスト情報（`TurboHttpRequest`）**:
-  - `requestId`: リクエスト識別子（キャンセル紐付け用）
-  - `url` / `method` / `headers`（`Map<String?, String?>`） / `body`（nullable `Uint8List`）
-  - `connectTimeoutMs` / `receiveTimeoutMs` / `sendTimeoutMs`: 各フェーズのタイムアウト（ミリ秒）
-  - `followRedirects`: リダイレクト追従設定（真偽値）
-  - `allowBadCertificates`: 自己署名証明書等の許可設定（ローカル検証用、デフォルト `false`。Android Cronet では非サポート）
-  - `maxResponseBytes`: レスポンスボディの最大許容バイト数（nullable、未指定時は無制限）
-- **レスポンス情報（`TurboHttpResponse`）**:
-  - `statusCode` / `statusMessage`
-  - `headers`: マルチバリュー対応レスポンスヘッダ（`Map<String?, Object?>?`。ネイティブ層は `List<String>` 値で返却〔単一 `String` 値も許容〕し、Dart 側で小文字キーの `Map<String, List<String>>` へ正規化）
-  - `body`: 一括結合済みレスポンスボディ（`Uint8List`）
-  - `errorCode` / `errorMessage`: エラー発生時の共通エラーコードと詳細メッセージ
-- **キャンセル API（`TurboFetchHostApi`）**:
-  - `cancelRequest(requestId)`: 指定リクエストを即座に中断する。
-  - ※ 全リクエストの一括破棄は、Engine デタッチ時に各ネイティブの内部 `shutdown()` で実行されるほか、Dart の `close(force: true)` からは管理中のアクティブ `requestId` ごとに `cancelRequest` が呼び出される。
+1. **3 層責務分離**:
+   - `FlutterTurboFetchPlugin`: Flutter Engine / Pigeon ブリッジとメインスレッド返却のみ（HTTP ライブラリ非依存）。
+   - `TurboHttpExecutor`: 実行中リクエスト管理、非同期一括受信、共通エラーコード分類。
+   - `TurboClientManager` / `TurboSessionManager`: HTTP/2 共有クライアント/セッション保持とシャットダウン後の自動再生成。
+2. **事前検証・リダイレクト安全性・競合防止・1 回限り完了**:
+   - 通信開始前に HTTP メソッド、URL（`http` / `https`・ホスト必須・制御文字禁止）、ヘッダ（RFC 準拠・制御文字禁止）を検証し、不正時はアクティブ登録せず即座に `connectionError` を返却する。
+   - リダイレクト追従時もリダイレクト先を `http` / `https` のみに制限する（フェイルクローズ）。
+   - 非同期タスク開始前に必ず同期的に `requestId` を登録し、正常・エラー・キャンセルいずれの経路でも資源解放後にコールバックを **1 回のみ** 呼び出す。
+3. **`maxResponseBytes` の 2 段階フェイルセーフ検証**:
+   - 負値は `0` に正規化し、(1) `Content-Length`（リダイレクト中間応答等を除く）と (2) 実データ量の 2 段階で検証する。超過時は切り詰めず `maxResponseBytesExceeded` を返却する（ストリーム読み出し OS では検知時点で即時中断）。
+4. **Engine デタッチ時の解放と自動復帰**:
+   - デタッチ／破棄時は実行中の全リクエストを一括キャンセルし、共有セッション・接続プール・ワーカースレッドを解放する。
+   - 自動再生成復帰は `TurboClientManager` / `TurboSessionManager`（および再アタッチ時に新規生成されるプラグイン）が担う（C++ 層のシャットダウン済み `TurboHttpExecutor` 自体は不可逆で、以降の要求は `cancel` を返す）。
 
----
+## 3. 共通エラーコード体系
 
-## 2. 全プラットフォーム共通のアーキテクチャ不変条件
-
-すべての対応 OS（Android / iOS / macOS / Windows / Linux）のネイティブ実装は、以下の共通設計原則に従う。
-
-1. **3層クラス責務分離（SRP & テスタビリティ）**:
-   - **`FlutterTurboFetchPlugin`（インターフェース層）**: Flutter Engine / Pigeon とのブリッジおよびメインスレッドへのコールバック返却を担当し、HTTP 通信ライブラリへの直接依存を持たない。
-   - **`TurboHttpExecutor`（通信実行・タスク管理層）**: 実行中リクエストの排他管理、1 リクエスト単位の非同期一括受信、およびネイティブ例外から共通エラーコードへの分類を担当する。
-   - **`TurboClientManager` / `TurboSessionManager`（セッション・接続管理層）**: HTTP/2 共有クライアント/セッションの保持、および Shutdown 後の自動再生成（再アタッチ復帰）を担当する。
-2. **実行・キャンセルの競合防止とコールバック保証**:
-   - リクエスト構築時のエラー（不正な URL や改行文字を含む不正ヘッダ等）はクラッシュさせず、アクティブ管理マップへ登録する前に即座に `connectionError` レスポンスを返却する。
-   - 非同期通信タスクを開始する **前に必ず同期的に `requestId` をアクティブ管理マップへ登録** し、直後のキャンセル呼び出しや即時完了との競合（Race Condition）を防止する。
-   - 正常完了・エラー・キャンセルのいずれの経路でも、通信ハンドルと登録情報を確実に解放した上でコールバックを **1 リクエストにつき 1 回のみ** 呼び出す。
-3. **`maxResponseBytes` の2段階フェイルセーフ検証**:
-   - 上限指定時は、(1) `Content-Length` ヘッダおよび (2) 実データ量の 2 段階で検証し、超過時は切り詰めて正常返却せず `maxResponseBytesExceeded` を返却する（ストリーム読み出しを行う OS では超過検知時点で即座に通信を中断する）。
-4. **Engine デタッチ時のクリーンアップと自動復帰**:
-   - Engine デタッチ（またはプラグイン破棄）時は、実行中の全リクエストを一括キャンセルし、共有セッション・接続プール・ワーカースレッドを確実に解放する。その後再びリクエストが実行された場合は、共有セッションを自動的に再生成して復帰する。
-
----
-
-## 3. プラットフォーム共通エラーコード体系
-
-ネイティブ層で発生した例外・エラーは、Dart 層の `DioExceptionType` と整合する以下の共通エラーコードへ正規化して返却する。
+複合状態が重なった場合は原則 **`maxResponseBytesExceeded` → フェーズ別タイムアウト → `cancel` → 通信・証明書・その他エラー** の順で判定する。
 
 | 共通エラーコード | 対応する `DioExceptionType` | 発生契機 |
 | :--- | :--- | :--- |
-| `cancel` | `DioExceptionType.cancel` | `cancelRequest` 呼び出し、または通信中断 |
-| `connectionTimeout` | `DioExceptionType.connectionTimeout` | TCP 接続確立 / TLS ハンドシェイク時のタイムアウト |
+| `cancel` | `DioExceptionType.cancel` | `cancelRequest`、シャットダウン、通信中断 |
+| `connectionTimeout` | `DioExceptionType.connectionTimeout` | TCP 接続確立 / TLS ハンドシェイクのタイムアウト |
 | `sendTimeout` | `DioExceptionType.sendTimeout` | リクエストボディ送信中のタイムアウト |
 | `receiveTimeout` | `DioExceptionType.receiveTimeout` | レスポンス待機・ボディ受信中のタイムアウト |
 | `badCertificate` | `DioExceptionType.badCertificate` | SSL/TLS 証明書検証エラー |
-| `maxResponseBytesExceeded` | `DioExceptionType.unknown` | 受信データ量が `maxResponseBytes` 上限を超過（上限値をメッセージに明記） |
-| `connectionError` | `DioExceptionType.connectionError` | DNS 解決失敗、接続拒否、到達不能、不正な URL / ヘッダ等 |
-| `unknown` | `DioExceptionType.unknown` | 非サポート設定、ネイティブエンジン初期化失敗、その他予期せぬ実行時例外 |
+| `maxResponseBytesExceeded` | `DioExceptionType.unknown` | `maxResponseBytes` 上限超過（上限値をメッセージに明記） |
+| `connectionError` | `DioExceptionType.connectionError` | DNS・接続拒否・到達不能・リダイレクト異常・不正 URL / ヘッダ等 |
+| `unknown` | `DioExceptionType.unknown` | 非サポート設定・エンジン初期化失敗・その他予期せぬ例外 |
