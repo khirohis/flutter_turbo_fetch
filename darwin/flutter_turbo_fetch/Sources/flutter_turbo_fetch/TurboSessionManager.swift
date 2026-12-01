@@ -103,11 +103,7 @@ internal final class TurboSessionManager {
 
     let callbackQueue = OperationQueue()
     callbackQueue.name = "io.github.khirohis.flutter_turbo_fetch.session"
-    callbackQueue.underlyingQueue = DispatchQueue(
-      label: "io.github.khirohis.flutter_turbo_fetch.session.queue",
-      qos: .userInitiated,
-      attributes: .concurrent
-    )
+    callbackQueue.qualityOfService = .userInitiated
     callbackQueue.maxConcurrentOperationCount = min(
       max(ProcessInfo.processInfo.activeProcessorCount, 2),
       8
