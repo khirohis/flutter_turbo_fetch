@@ -84,6 +84,7 @@ internal class FakeCronetEngine : CronetEngine() {
 
     override fun stopNetLog() {}
 
+    @Deprecated("Deprecated in CronetEngine")
     override fun getGlobalMetricsDeltas(): ByteArray = ByteArray(0)
 
     override fun openConnection(url: URL): URLConnection {
