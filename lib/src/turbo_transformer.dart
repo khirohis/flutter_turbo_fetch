@@ -7,6 +7,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'turbo_options.dart';
+import 'turbo_timeline.dart';
 
 /// Fused UTF-8 and JSON decoder that bypasses intermediate String allocations.
 final _jsonUtf8Decoder = utf8.decoder.fuse(json.decoder);
@@ -68,37 +69,75 @@ class TurboTransformer extends BackgroundTransformer {
     final responseType = options.responseType;
     final mapper =
         options.extra[turboMapperExtraKey] as TurboResponseMapper<dynamic>?;
+    final transformSpan = turboTimelineEnabled
+        ? startTurboTimeline(
+            'TurboFetch.transform',
+            arguments: <String, Object?>{'responseType': responseType.name},
+          )
+        : null;
+    int? responseBytesLength;
+    var offloaded = false;
 
-    if (responseType == ResponseType.stream) {
-      return mapper != null ? mapper(responseBody) : responseBody;
+    try {
+      if (responseType == ResponseType.stream) {
+        return mapper != null ? mapper(responseBody) : responseBody;
+      }
+
+      final bytes = await _readBytes(responseBody.stream);
+      responseBytesLength = bytes.lengthInBytes;
+
+      if (responseType == ResponseType.bytes && mapper == null) {
+        return bytes;
+      }
+
+      final (_ByteDecoder? decode, Object? emptyValue) = switch (responseType) {
+        ResponseType.bytes => (null, bytes),
+        ResponseType.plain => (_decodePlain, ''),
+        ResponseType.json => (_decodeJson, null),
+        ResponseType.stream => throw StateError('Unreachable'),
+      };
+
+      if (bytes.isEmpty) {
+        return mapper != null ? mapper(emptyValue) : emptyValue;
+      }
+
+      if (bytes.lengthInBytes < isolateThresholdBytes) {
+        return _applyPipeline(bytes, decode, mapper);
+      }
+
+      offloaded = true;
+      return await _semaphore.withResource(
+        () async {
+          final offloadSpan = turboTimelineEnabled
+              ? startTurboTimeline(
+                  'TurboFetch.offload',
+                  parent: transformSpan,
+                  arguments: <String, Object?>{
+                    'bytes': bytes.lengthInBytes,
+                    'responseType': responseType.name,
+                  },
+                )
+              : null;
+          try {
+            // TransferableTypedData avoids heap deep copies on worker materialize().
+            final transferable = TransferableTypedData.fromList([bytes]);
+            return await _runInIsolate(transferable, decode, mapper);
+          } finally {
+            offloadSpan?.finish();
+          }
+        },
+        parentSpan: transformSpan,
+      );
+    } finally {
+      if (transformSpan != null) {
+        transformSpan.finish(
+          arguments: <String, Object?>{
+            if (responseBytesLength != null) 'bytes': responseBytesLength,
+            'offloaded': offloaded,
+          },
+        );
+      }
     }
-
-    final bytes = await _readBytes(responseBody.stream);
-
-    if (responseType == ResponseType.bytes && mapper == null) {
-      return bytes;
-    }
-
-    final (_ByteDecoder? decode, Object? emptyValue) = switch (responseType) {
-      ResponseType.bytes => (null, bytes),
-      ResponseType.plain => (_decodePlain, ''),
-      ResponseType.json => (_decodeJson, null),
-      ResponseType.stream => throw StateError('Unreachable'),
-    };
-
-    if (bytes.isEmpty) {
-      return mapper != null ? mapper(emptyValue) : emptyValue;
-    }
-
-    if (bytes.lengthInBytes < isolateThresholdBytes) {
-      return _applyPipeline(bytes, decode, mapper);
-    }
-
-    return _semaphore.withResource(() {
-      // TransferableTypedData avoids heap deep copies on worker materialize().
-      final transferable = TransferableTypedData.fromList([bytes]);
-      return _runInIsolate(transferable, decode, mapper);
-    });
   }
 
   Future<Uint8List> _readBytes(Stream<Uint8List> stream) async {
@@ -130,7 +169,10 @@ class TurboTransformer extends BackgroundTransformer {
     // Isolate.run uses Isolate.exit to return the parsed object graph in O(1).
     return Isolate.run(() {
       final rawBytes = transferable.materialize().asUint8List();
-      return _applyPipeline(rawBytes, decode, mapper);
+      return timeTurboTimelineSync(
+        'TurboFetch.isolateDecode',
+        () => _applyPipeline(rawBytes, decode, mapper),
+      );
     });
   }
 }
@@ -141,13 +183,30 @@ class _Semaphore {
 
   _Semaphore(this._permits);
 
-  Future<T> withResource<T>(Future<T> Function() action) async {
-    if (_permits > 0) {
-      _permits--;
-    } else {
-      final completer = Completer<void>();
-      _queue.addLast(completer);
-      await completer.future;
+  Future<T> withResource<T>(
+    Future<T> Function() action, {
+    TurboTimelineSpan? parentSpan,
+  }) async {
+    final waitSpan = turboTimelineEnabled
+        ? startTurboTimeline(
+            'TurboFetch.semaphoreWait',
+            parent: parentSpan,
+          )
+        : null;
+    var queued = false;
+    try {
+      if (_permits > 0) {
+        _permits--;
+      } else {
+        queued = true;
+        final completer = Completer<void>();
+        _queue.addLast(completer);
+        await completer.future;
+      }
+    } finally {
+      if (waitSpan != null) {
+        waitSpan.finish(arguments: <String, Object?>{'queued': queued});
+      }
     }
 
     try {

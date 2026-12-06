@@ -32,3 +32,7 @@
 
 - **ゼロコピー往復転送**: オフロード時は入力バイト列をゼロコピー転送し、一次デコードと `mapper` を同一 Worker 内で完結させて最終成果物のみをゼロコピー返却する。
 - **並列数制限（`maxConcurrentIsolates`）**: セマフォで同時実行数を制限する。既定値は UI / Raster 用に 2 コアを残しつつ最小 `2` を保証し、`1` 未満は `RangeError` をスローする。
+
+## 4. パフォーマンス計測（`dart:developer` Timeline）
+
+- 非 Release ビルド（`dart.vm.product == false`）に限り、`TurboFetch.nativeFetch` / `transform` / `semaphoreWait` / `offload` / `isolateDecode` を `Timeline` へ記録する（URL・ヘッダ・ボディ等の機密情報は出力せず、全終了経路で確実に終了）。

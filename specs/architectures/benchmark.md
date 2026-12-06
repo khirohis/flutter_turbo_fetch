@@ -22,14 +22,15 @@
 
 - **分割パイプライン厳密プロトコル（公式標準）**: 全方式で `ResponseType.bytes` により **Net Time**（`fetch()` 開始〜全本文バイト受領）と **Parse Time**（`transformResponse` 開始〜デコード・マッピング完了、セマフォ待ち含む）を厳密分離する。**ウォームアップ 1 試行 ＋ 本測定 10 試行（N=10）** をラウンドロビン順で実行し、モックサーバー（`example/server/`）の独立イベントログと 1 リクエスト単位で監査する（Android `OkHttp3`/`Cronet`・iOS・Windows・Linux 採用済み、macOS 未実施）。
 - **通常パイプライン（補助）**: `example/` GUI 通常スイート・`integration_test` による `ResponseType.json` 補助計測（ストリーミング型では Parse Time に通信時間が混入する）。
-- **収集メトリクス**: Total Wall Time (ms)、Net Time / Parse Time (Avg / P50 / P95, ms)、Jank Frames（16.6ms 超、Release では N/A）、Max Frame Duration (ms)、Peak RSS / Delta (MiB)。
+- **Profile フレーム実測モード（補助）**: Profile ビルド＋`BENCHMARK_FRAME_METRICS=true` 指定時のみ、アニメーション稼働下で `FrameTiming`（16.67ms 超の `jank_frames` と `max_frame_ms`、0 フレーム時は `N/A`）および `Timeline` を採取する。Release / Debug での誤指定は起動時に拒否し、`export_benchmark.py` も `--allow-profile` 明示時のみ `mode == "profile"` を受理する（公式 Release 計測への混入防止）。
+- **収集メトリクス**: Total Wall Time (ms)、Net Time / Parse Time (Avg / P50 / P95, ms)、Jank Frames（16.67ms 超、Release では N/A・Profile フレーム実測モードで採取）、Max Frame Duration (ms)、Peak RSS / Delta (MiB)。
 - **証跡契約**: 構造化ログプレフィックスは `TURBO_BENCHMARK `（後方互換で `IOS_BENCHMARK ` も受理）、一時ファイルは `turbo-benchmark.jsonl` / `turbo-benchmark-diagnostic.txt`、`session_start` に `platform` / `engine` メタデータを含める。デスクトップ自動実行時は `session_complete` / `session_failed` 出力を検知して停止する。
 
 ## 3. 実行前提・安全性・プラットフォーム別構成
 
 - **必須条件**: 公式計測は **Release ビルド必須**。未取得・全失敗・取得不能な値（Release のフレーム計測等）はゼロ置換せず **N/A** とする。
 - **公開安全性**: ログ・レポートに端末 ID、ユーザー名、LAN アドレス、秘密鍵、証明書、署名情報を含めない。Simulator・ホストテスト結果を実機値として流用しない。
-- **ビルド時パラメータ契約**: `BENCHMARK_BASE_URL` / `BENCHMARK_LOCAL_TLS` / `BENCHMARK_ENGINE` / `BENCHMARK_SOURCE_SHA` を注入して `VerifiedBenchmarkApp` を起動する。Android のリポジトリ既定は `okhttp` を維持し、`cronet` 計測時のみ一時切替する。
+- **ビルド時パラメータ契約**: `BENCHMARK_BASE_URL` / `BENCHMARK_LOCAL_TLS` / `BENCHMARK_ENGINE` / `BENCHMARK_SOURCE_SHA` / `BENCHMARK_FRAME_METRICS`（既定 `false`）を注入して `VerifiedBenchmarkApp` を起動する。Android のリポジトリ既定は `okhttp` を維持し、`cronet` 計測時のみ一時切替する。
 
 | プラットフォーム | `BENCHMARK_ENGINE` | `BENCHMARK_LOCAL_TLS` | 証跡保存先（`tool/benchmark/` 配下） |
 | :--- | :--- | :---: | :--- |

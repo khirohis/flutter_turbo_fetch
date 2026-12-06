@@ -1,14 +1,14 @@
 """Validate a complete device session and export public, allowlisted evidence.
 
-Usage: python tool/benchmark/export_benchmark.py DEVICE_LOG SERVER_LOG OUTPUT_PREFIX
+Usage: python tool/benchmark/export_benchmark.py [--allow-profile] DEVICE_LOG SERVER_LOG OUTPUT_PREFIX
 """
 
+import argparse
 import csv
 import json
 import math
 import pathlib
 import statistics
-import sys
 
 
 LOG_PREFIXES = ("TURBO_BENCHMARK ", "IOS_BENCHMARK ")
@@ -24,13 +24,15 @@ def read_device(path):
     return records
 
 
-def export(device_path, server_path, prefix):
+def export(device_path, server_path, prefix, allow_profile=False):
     records = read_device(device_path)
     assert sum(r["type"] == "session_start" for r in records) == 1, "Expected one session"
     assert sum(r["type"] == "session_complete" for r in records) == 1, "Incomplete session"
     assert not any(r["type"] == "session_failed" for r in records), "Failed session"
     start = next(r for r in records if r["type"] == "session_start")
-    assert start["mode"] == "release" and len(start["source_sha"]) == 40
+    allowed_modes = ("release", "profile") if allow_profile else ("release",)
+    assert start["mode"] in allowed_modes and len(start["source_sha"]) == 40
+    session_mode = start["mode"]
     trials = [r for r in records if r["type"] == "trial"]
     requests = [r for r in records if r["type"] == "request"]
     assert len(trials) == 99 and len(requests) == 9570
@@ -82,7 +84,7 @@ def export(device_path, server_path, prefix):
         expected_position = (list(("io_http1", "dio_http2", "turbo_fetch")).index(r["preset"]) - max(r["trial"], 0)) % 3
         assert r["position"] == expected_position
         row = {k: r.get(k) for k in trial_fields}
-        row.update(source_sha=start["source_sha"], mode="release",
+        row.update(source_sha=start["source_sha"], mode=session_mode,
                    platform=start.get("platform") or None,
                    engine=start.get("engine") or None,
                    http_version=subset[0]["http_version"],
@@ -124,7 +126,8 @@ def write_summary(path, trials):
         groups.setdefault((t["scenario"], t["preset"]), []).append(t)
     numeric_fields = ["total_ms", "rps", "network_avg_ms", "network_p50_ms", "network_p95_ms",
                       "parse_avg_ms", "parse_p50_ms", "parse_p95_ms",
-                      "rss_start_bytes", "rss_peak_bytes", "rss_delta_bytes"]
+                      "rss_start_bytes", "rss_peak_bytes", "rss_delta_bytes",
+                      "jank_frames", "max_frame_ms"]
     rows = []
     for (scenario, preset), subset in sorted(groups.items()):
         assert len(subset) == 10
@@ -134,19 +137,22 @@ def write_summary(path, trials):
                 "scenario": scenario, "preset": preset, "metric": field, "n": len(vals),
                 "mean": statistics.mean(vals) if vals else "N/A",
                 "median": statistics.median(vals) if vals else "N/A",
-                "sample_sd": statistics.stdev(vals) if len(vals) > 1 else 0.0,
+                "sample_sd": statistics.stdev(vals) if len(vals) > 1 else (0.0 if vals else "N/A"),
                 "min": min(vals) if vals else "N/A", "max": max(vals) if vals else "N/A",
             })
-        for absent in ("jank_frames", "max_frame_ms"):
-            rows.append({"scenario": scenario, "preset": preset, "metric": absent,
-                         "n": 0, "mean": "N/A", "median": "N/A", "sample_sd": "N/A",
-                         "min": "N/A", "max": "N/A"})
     fields = ["scenario", "preset", "metric", "n", "mean", "median", "sample_sd", "min", "max"]
     write_csv(path, fields, rows)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print(__doc__.strip(), file=sys.stderr)
-        sys.exit(2)
-    export(sys.argv[1], sys.argv[2], sys.argv[3])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--allow-profile",
+        action="store_true",
+        help="Allow exporting auxiliary Profile-mode benchmark sessions (default: release only).",
+    )
+    parser.add_argument("device_log")
+    parser.add_argument("server_log")
+    parser.add_argument("output_prefix")
+    args = parser.parse_args()
+    export(args.device_log, args.server_log, args.output_prefix, allow_profile=args.allow_profile)

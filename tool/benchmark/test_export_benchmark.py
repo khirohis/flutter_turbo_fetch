@@ -15,8 +15,8 @@ from export_benchmark import export
 
 class ExportTests(unittest.TestCase):
     def fixture(self, root, prefix="TURBO_BENCHMARK ", platform="android", engine="okhttp",
-                line_leader=""):
-        session_start = {"type": "session_start", "mode": "release", "source_sha": "a" * 40,
+                line_leader="", mode="release", jank_frames=None, max_frame_ms=None):
+        session_start = {"type": "session_start", "mode": mode, "source_sha": "a" * 40,
                          "utc": "synthetic-test-only", "private_metadata": "must-not-export"}
         if platform is not None:
             session_start["platform"] = platform
@@ -29,11 +29,12 @@ class ExportTests(unittest.TestCase):
             count = 90 if scenario == "scenario_a" else 100
             for trial in range(-1, 10):
                 for index, preset in enumerate(presets):
-                    records.append({"type": "trial", "mode": "release", "scenario": scenario,
+                    records.append({"type": "trial", "mode": mode, "scenario": scenario,
                                     "preset": preset, "trial": trial, "warmup": trial == -1,
                                     "position": (index - max(trial, 0)) % 3, "total_ms": 100,
                                     "rps": count * 10, "success": count, "failure": 0,
-                                    "network_ms": {}, "parse_ms": {}})
+                                    "network_ms": {}, "parse_ms": {},
+                                    "jank_frames": jank_frames, "max_frame_ms": max_frame_ms})
                     for sequence in range(count):
                         protocol = "1.1" if preset == "io_http1" else "2.0"
                         records.append({"type": "request", "scenario": scenario, "preset": preset,
@@ -119,6 +120,55 @@ class ExportTests(unittest.TestCase):
             device.write_text(bad)
             with self.assertRaises(AssertionError):
                 export(device, peer, root / "out")
+
+    def test_rejects_profile_mode_by_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            device, peer, _ = self.fixture(
+                root,
+                mode="profile",
+                jank_frames=2,
+                max_frame_ms=24.5,
+            )
+            with self.assertRaises(AssertionError):
+                export(device, peer, root / "out")
+
+    def test_allow_profile_exports_profile_mode_and_frame_metrics(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            device, peer, _ = self.fixture(
+                root,
+                mode="profile",
+                jank_frames=2,
+                max_frame_ms=24.5,
+            )
+            export(device, peer, root / "out", allow_profile=True)
+            with (root / "out-raw.csv").open(newline="") as stream:
+                raw = list(csv.DictReader(stream))
+            self.assertEqual(raw[0]["mode"], "profile")
+            self.assertEqual(raw[0]["jank_frames"], "2")
+            self.assertEqual(raw[0]["max_frame_ms"], "24.5")
+            with (root / "out-summary.csv").open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            jank = [r for r in rows if r["metric"] == "jank_frames"]
+            max_frame = [r for r in rows if r["metric"] == "max_frame_ms"]
+            self.assertTrue(all(r["n"] == "10" and float(r["median"]) == 2.0 for r in jank))
+            self.assertTrue(all(r["n"] == "10" and float(r["median"]) == 24.5 for r in max_frame))
+
+    def test_allow_profile_preserves_na_when_frame_metrics_absent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            device, peer, _ = self.fixture(
+                root,
+                mode="profile",
+                jank_frames=None,
+                max_frame_ms=None,
+            )
+            export(device, peer, root / "out", allow_profile=True)
+            with (root / "out-summary.csv").open(newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            jank = [r for r in rows if r["metric"] == "jank_frames"]
+            self.assertTrue(all(r["n"] == "0" and r["median"] == "N/A" for r in jank))
 
 
 if __name__ == "__main__":

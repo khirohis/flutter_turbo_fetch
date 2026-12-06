@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:ui' show FrameTiming, TimingsCallback;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -132,5 +133,161 @@ void main() {
         jsonDecode(line.substring('TURBO_BENCHMARK '.length)) as Map<String, dynamic>;
     expect(decoded['platform'], 'android');
     expect(decoded['engine'], 'cronet');
+  });
+
+  test('Session start metadata distinguishes profile mode from release and debug', () {
+    final profile = buildSessionStartRecord(
+      platform: 'android',
+      engineOverride: 'okhttp',
+      sourceSha: 'c' * 40,
+      osVersion: 'Android 16',
+      allowLocalCertificate: false,
+      isReleaseMode: false,
+      isProfileMode: true,
+    );
+    expect(profile['mode'], 'profile');
+  });
+
+  test('Configuration validation rejects frame metrics outside profile mode', () {
+    expect(
+      () => validateVerifiedBenchmarkConfiguration(
+        baseUrl: 'https://localhost:8444',
+        allowLocalCertificate: true,
+        collectFrameMetrics: true,
+        isProfileMode: false,
+      ),
+      throwsStateError,
+    );
+    expect(
+      () => validateVerifiedBenchmarkConfiguration(
+        baseUrl: 'https://localhost:8444',
+        allowLocalCertificate: true,
+        collectFrameMetrics: true,
+        isProfileMode: true,
+      ),
+      returnsNormally,
+    );
+    expect(
+      () => validateVerifiedBenchmarkConfiguration(
+        baseUrl: 'https://localhost:8444',
+        allowLocalCertificate: true,
+        collectFrameMetrics: false,
+        isProfileMode: false,
+      ),
+      returnsNormally,
+    );
+  });
+
+  test('Profile frame metrics mode collects jank_frames and max_frame_ms and unregisters callback', () async {
+    const channel = BasicMessageChannel<Object?>(
+      'dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi.executeRequest',
+      TurboFetchHostApi.pigeonChannelCodec,
+    );
+    TimingsCallback? registeredCallback;
+    var removedCallbackCount = 0;
+
+    FrameTiming createTiming(int totalMicros) => FrameTiming(
+          vsyncStart: 0,
+          buildStart: 0,
+          buildFinish: totalMicros ~/ 2,
+          rasterStart: totalMicros ~/ 2,
+          rasterFinish: totalMicros,
+          rasterFinishWallTime: totalMicros,
+        );
+
+    var emittedTimings = false;
+    binding.defaultBinaryMessenger
+        .setMockDecodedMessageHandler<Object?>(channel, (message) async {
+      if (!emittedTimings && registeredCallback != null) {
+        emittedTimings = true;
+        registeredCallback!(<FrameTiming>[
+          createTiming(8000), // 8.00 ms (ok)
+          createTiming(16670), // 16.67 ms (boundary, not > 16.67)
+          createTiming(16680), // 16.68 ms (jank #1)
+          createTiming(25000), // 25.00 ms (jank #2, max)
+        ]);
+      }
+      final request = (message as List<Object?>).single! as TurboHttpRequest;
+      final size = int.parse(Uri.parse(request.url).queryParameters['sizeKb']!);
+      final bytes = Uint8List.fromList(utf8.encode(jsonEncode({
+        'sizeKb': size,
+        'count': 1,
+        'items': [{}],
+      })));
+      return <Object?>[
+        TurboHttpResponse(statusCode: 200, body: bytes, headers: {
+          'content-type': ['application/json'],
+          'content-length': ['${bytes.length}'],
+          'x-http-version': ['2.0'],
+        })
+      ];
+    });
+    addTearDown(() => binding.defaultBinaryMessenger
+        .setMockDecodedMessageHandler(channel, null));
+
+    final client = VerifiedBenchmarkClient(
+      BenchmarkPreset.turboFetch,
+      'https://localhost:8444',
+      true,
+      mode: 'profile',
+      collectFrameMetrics: true,
+      addTimingsCallback: (cb) => registeredCallback = cb,
+      removeTimingsCallback: (cb) {
+        if (identical(cb, registeredCallback)) {
+          removedCallbackCount++;
+          registeredCallback = null;
+        }
+      },
+    );
+    addTearDown(client.close);
+
+    final result = await client.run(BenchmarkScenario.scenarioA, 0, 2);
+    expect(result['mode'], 'profile');
+    expect(result['jank_frames'], 2);
+    expect(result['max_frame_ms'], closeTo(25.0, 0.001));
+    expect(removedCallbackCount, 1);
+    expect(registeredCallback, isNull);
+  });
+
+  test('Profile frame metrics mode keeps jank_frames and max_frame_ms null when zero frames occur', () async {
+    const channel = BasicMessageChannel<Object?>(
+      'dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi.executeRequest',
+      TurboFetchHostApi.pigeonChannelCodec,
+    );
+    binding.defaultBinaryMessenger
+        .setMockDecodedMessageHandler<Object?>(channel, (message) async {
+      final request = (message as List<Object?>).single! as TurboHttpRequest;
+      final size = int.parse(Uri.parse(request.url).queryParameters['sizeKb']!);
+      final bytes = Uint8List.fromList(utf8.encode(jsonEncode({
+        'sizeKb': size,
+        'count': 1,
+        'items': [{}],
+      })));
+      return <Object?>[
+        TurboHttpResponse(statusCode: 200, body: bytes, headers: {
+          'content-type': ['application/json'],
+          'content-length': ['${bytes.length}'],
+          'x-http-version': ['2.0'],
+        })
+      ];
+    });
+    addTearDown(() => binding.defaultBinaryMessenger
+        .setMockDecodedMessageHandler(channel, null));
+
+    final client = VerifiedBenchmarkClient(
+      BenchmarkPreset.turboFetch,
+      'https://localhost:8444',
+      true,
+      mode: 'profile',
+      collectFrameMetrics: true,
+      addTimingsCallback: (_) {},
+      removeTimingsCallback: (_) {},
+    );
+    addTearDown(client.close);
+
+    final result = await client.run(BenchmarkScenario.scenarioA, 0, 2);
+    expect(result['mode'], 'profile');
+    expect(result['jank_frames'], isNull);
+    expect(result['max_frame_ms'], isNull);
   });
 }

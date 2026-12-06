@@ -8,6 +8,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_turbo_fetch/flutter_turbo_fetch.dart';
 import 'package:flutter_turbo_fetch/src/messages.g.dart';
+import 'package:flutter_turbo_fetch/src/turbo_timeline.dart';
 
 import 'test_helpers.dart';
 
@@ -697,6 +698,186 @@ void main() {
             ),
           ),
         );
+      });
+    });
+
+    group('Timeline tracing', () {
+      List<TurboTimelineEvent> captureEvents() {
+        final events = <TurboTimelineEvent>[];
+        debugTurboTimelineObserver = events.add;
+        addTearDown(() => debugTurboTimelineObserver = null);
+        return events;
+      }
+
+      void expectNoSensitiveData(
+        List<TurboTimelineEvent> events,
+        List<String> secrets,
+      ) {
+        for (final event in events) {
+          final serialized = '${event.name} ${event.arguments}';
+          for (final secret in secrets) {
+            expect(
+              serialized,
+              isNot(contains(secret)),
+              reason: 'Timeline event must not leak sensitive data: $secret',
+            );
+          }
+        }
+      }
+
+      test('records TurboFetch.nativeFetch start/finish pair without leaking sensitive data', () async {
+        final events = captureEvents();
+        const secretUrlToken = 'secret-query-token-123';
+        const secretHeader = 'Bearer super-secret-auth-token';
+        const secretReqBody = 'sensitive-request-payload';
+        const secretResBody = 'sensitive-response-payload';
+
+        final fakeApi = FakeTurboFetchHostApi(
+          onExecute: (_) async => TurboHttpResponse(
+            statusCode: 201,
+            headers: <String?, Object?>{
+              'set-cookie': <String>['session=top-secret-cookie'],
+            },
+            body: Uint8List.fromList(utf8.encode(secretResBody)),
+          ),
+        );
+        final adapter = TurboHttpAdapter(hostApi: fakeApi);
+
+        await adapter.fetch(
+          RequestOptions(
+            path: 'https://example.com/private?token=$secretUrlToken',
+            method: 'POST',
+            headers: <String, Object?>{'Authorization': secretHeader},
+          ),
+          Stream<Uint8List>.value(
+            Uint8List.fromList(utf8.encode(secretReqBody)),
+          ),
+          null,
+        );
+
+        final nativeStarts = events
+            .where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'start')
+            .toList();
+        final nativeFinishes = events
+            .where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'finish')
+            .toList();
+        expect(nativeStarts, hasLength(1));
+        expect(nativeFinishes, hasLength(1));
+        expect(nativeStarts.single.arguments?['method'], 'POST');
+        expect(nativeFinishes.single.arguments?['statusCode'], 201);
+        expect(
+          nativeFinishes.single.arguments?['bytes'],
+          utf8.encode(secretResBody).length,
+        );
+        expectNoSensitiveData(events, <String>[
+          secretUrlToken,
+          secretHeader,
+          secretReqBody,
+          secretResBody,
+          'top-secret-cookie',
+          'example.com',
+        ]);
+      });
+
+      test('always finishes TurboFetch.nativeFetch on native error, host exception, and cancellation', () async {
+        // 1. Native errorCode response
+        var events = captureEvents();
+        final errorAdapter = TurboHttpAdapter(
+          hostApi: FakeTurboFetchHostApi(
+            onExecute: (_) async => TurboHttpResponse(
+              errorCode: 'receiveTimeout',
+              errorMessage: 'Timed out',
+            ),
+          ),
+        );
+        await expectLater(
+          errorAdapter.fetch(
+            RequestOptions(path: 'https://example.com/timeout?secret=abc'),
+            null,
+            null,
+          ),
+          throwsA(isA<DioException>()),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'start'),
+          hasLength(1),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'finish'),
+          hasLength(1),
+        );
+        expectNoSensitiveData(events, <String>['secret=abc', 'example.com']);
+
+        // 2. Unexpected hostApi exception
+        events = captureEvents();
+        final throwingAdapter = TurboHttpAdapter(
+          hostApi: FakeTurboFetchHostApi(
+            onExecute: (_) async => throw Exception('Bridge failure'),
+          ),
+        );
+        await expectLater(
+          throwingAdapter.fetch(
+            RequestOptions(path: 'https://example.com/error?secret=def'),
+            null,
+            null,
+          ),
+          throwsA(isA<DioException>()),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'start'),
+          hasLength(1),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'finish'),
+          hasLength(1),
+        );
+        expectNoSensitiveData(events, <String>['secret=def', 'example.com']);
+
+        // 3. Cancellation while in-flight
+        events = captureEvents();
+        final cancelCompleter = Completer<void>();
+        final executeCompleter = Completer<TurboHttpResponse>();
+        final cancelAdapter = TurboHttpAdapter(
+          hostApi: FakeTurboFetchHostApi(
+            onExecute: (_) {
+              scheduleMicrotask(cancelCompleter.complete);
+              return executeCompleter.future;
+            },
+            onCancel: (_) {
+              if (!executeCompleter.isCompleted) {
+                executeCompleter.complete(
+                  TurboHttpResponse(
+                    errorCode: 'cancel',
+                    errorMessage: 'Cancelled',
+                  ),
+                );
+              }
+            },
+          ),
+        );
+        await expectLater(
+          cancelAdapter.fetch(
+            RequestOptions(path: 'https://example.com/cancel?secret=ghi'),
+            null,
+            cancelCompleter.future,
+          ),
+          throwsA(
+            isA<DioException>().having(
+              (e) => e.type,
+              'type',
+              DioExceptionType.cancel,
+            ),
+          ),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'start'),
+          hasLength(1),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.nativeFetch' && e.phase == 'finish'),
+          hasLength(1),
+        );
+        expectNoSensitiveData(events, <String>['secret=ghi', 'example.com']);
       });
     });
   });

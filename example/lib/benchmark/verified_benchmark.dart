@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'benchmark_models.dart';
@@ -59,9 +60,19 @@ int? _rss() {
 /// This is a controlled split-pipeline experiment, not the stock Dio pipeline.
 class VerifiedBenchmarkClient {
   VerifiedBenchmarkClient(
-      this.preset, String baseUrl, bool allowLocalCertificate)
-      : dio = BenchmarkRunner.createBenchmarkDio(
-            preset: preset, allowBadCertificates: allowLocalCertificate) {
+    this.preset,
+    String baseUrl,
+    bool allowLocalCertificate, {
+    this.mode = 'release',
+    this.collectFrameMetrics = false,
+    void Function(TimingsCallback)? addTimingsCallback,
+    void Function(TimingsCallback)? removeTimingsCallback,
+  })  : _addTimingsCallback = addTimingsCallback,
+        _removeTimingsCallback = removeTimingsCallback,
+        dio = BenchmarkRunner.createBenchmarkDio(
+          preset: preset,
+          allowBadCertificates: allowLocalCertificate,
+        ) {
     transformer =
         (dio.transformer as BenchmarkTimingTransformer).delegateTransformer;
     dio.httpClientAdapter =
@@ -70,7 +81,13 @@ class VerifiedBenchmarkClient {
     dio.options.baseUrl = baseUrl;
   }
 
+  static const double _jankThresholdMs = 16.67;
+
   final BenchmarkPreset preset;
+  final String mode;
+  final bool collectFrameMetrics;
+  final void Function(TimingsCallback)? _addTimingsCallback;
+  final void Function(TimingsCallback)? _removeTimingsCallback;
   final Dio dio;
   late final Transformer transformer;
 
@@ -87,6 +104,29 @@ class VerifiedBenchmarkClient {
         rssSamples++;
         peakRss = math.max(peakRss ?? value, value);
       }
+    }
+
+    var totalFrames = 0;
+    var jankFrames = 0;
+    var maxFrameDurationMs = 0.0;
+    var collectingFrames = collectFrameMetrics;
+    void onFrameTimings(List<FrameTiming> timings) {
+      if (!collectingFrames) return;
+      for (final timing in timings) {
+        totalFrames++;
+        final spanMs = timing.totalSpan.inMicroseconds / 1000.0;
+        if (spanMs > _jankThresholdMs) {
+          jankFrames++;
+        }
+        if (spanMs > maxFrameDurationMs) {
+          maxFrameDurationMs = spanMs;
+        }
+      }
+    }
+
+    if (collectFrameMetrics) {
+      (_addTimingsCallback ?? SchedulerBinding.instance.addTimingsCallback)(
+          onFrameTimings);
     }
 
     final timer =
@@ -170,6 +210,11 @@ class VerifiedBenchmarkClient {
       await Future.wait(List.generate(scenario.concurrency, (_) => worker()));
     } finally {
       wall.stop();
+      collectingFrames = false;
+      if (collectFrameMetrics) {
+        (_removeTimingsCallback ??
+            SchedulerBinding.instance.removeTimingsCallback)(onFrameTimings);
+      }
       timer.cancel();
       sample();
     }
@@ -182,9 +227,10 @@ class VerifiedBenchmarkClient {
     rows.sort((a, b) => (a['sequence'] as int).compareTo(b['sequence'] as int));
     final successes = rows.where((row) => row['error'] == null).toList();
     final elapsedMs = wall.elapsedMicroseconds / 1000;
+    final hasFrames = collectFrameMetrics && totalFrames > 0;
     return {
       'schema': 1,
-      'mode': 'release',
+      'mode': mode,
       'scenario': scenario.id,
       'preset': preset.id,
       'trial': trial,
@@ -203,8 +249,8 @@ class VerifiedBenchmarkClient {
       'rss_delta_bytes':
           startRss == null || peakRss == null ? null : peakRss! - startRss,
       'rss_samples': rssSamples,
-      'jank_frames': null,
-      'max_frame_ms': null,
+      'jank_frames': hasFrames ? jankFrames : null,
+      'max_frame_ms': hasFrames ? maxFrameDurationMs : null,
       'requests': rows,
     };
   }
