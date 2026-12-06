@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'messages.g.dart';
 import 'turbo_options.dart';
+import 'turbo_timeline.dart';
 
 /// A high-performance Dio [HttpClientAdapter] that leverages platform-native
 /// batch HTTP/2 reception (Android OkHttp3 / iOS & macOS URLSession / Windows WinHTTP / Linux libcurl).
@@ -86,7 +87,32 @@ class TurboHttpAdapter implements HttpClientAdapter {
         requestBody: requestBody,
         maxResponseBytes: maxResponseBytes,
       );
-      response = await _hostApi.executeRequest(turboRequest);
+      final nativeSpan = turboTimelineEnabled
+          ? startTurboTimeline(
+              'TurboFetch.nativeFetch',
+              arguments: <String, Object?>{'method': turboRequest.method},
+            )
+          : null;
+      TurboHttpResponse? nativeResponse;
+      try {
+        nativeResponse = await _hostApi.executeRequest(turboRequest);
+        response = nativeResponse;
+      } finally {
+        if (nativeSpan != null) {
+          nativeSpan.finish(
+            arguments: <String, Object?>{
+              if (nativeResponse?.statusCode != null)
+                'statusCode': nativeResponse!.statusCode,
+              if (nativeResponse != null)
+                'bytes': nativeResponse.body?.lengthInBytes ?? 0,
+              if (nativeResponse?.errorCode != null)
+                'errorCode': nativeResponse!.errorCode,
+              if (nativeResponse == null)
+                'cancelled': _activeRequests[requestId] == true,
+            },
+          );
+        }
+      }
     } on DioException {
       rethrow;
     } catch (e, stackTrace) {

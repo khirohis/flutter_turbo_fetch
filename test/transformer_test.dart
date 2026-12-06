@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_turbo_fetch/flutter_turbo_fetch.dart';
+import 'package:flutter_turbo_fetch/src/turbo_timeline.dart';
 
 import 'test_helpers.dart';
 
@@ -391,6 +392,185 @@ void main() {
 
         final results = await Future.wait(futures);
         expect(results, <int>[0, 1, 2, 3, 4, 5]);
+      });
+    });
+
+    group('Timeline tracing', () {
+      List<TurboTimelineEvent> captureEvents() {
+        final events = <TurboTimelineEvent>[];
+        debugTurboTimelineObserver = events.add;
+        addTearDown(() => debugTurboTimelineObserver = null);
+        return events;
+      }
+
+      void expectBalancedAsyncSpan(
+        List<TurboTimelineEvent> events,
+        String name,
+        int expectedCount,
+      ) {
+        final starts = events
+            .where((e) => e.name == name && e.phase == 'start')
+            .length;
+        final finishes = events
+            .where((e) => e.name == name && e.phase == 'finish')
+            .length;
+        expect(starts, expectedCount, reason: 'Expected $expectedCount start events for $name');
+        expect(finishes, expectedCount, reason: 'Expected $expectedCount finish events for $name');
+      }
+
+      void expectNoSensitiveData(
+        List<TurboTimelineEvent> events,
+        List<String> secrets,
+      ) {
+        for (final event in events) {
+          final serialized = '${event.name} ${event.arguments}';
+          for (final secret in secrets) {
+            expect(
+              serialized,
+              isNot(contains(secret)),
+              reason: 'Timeline event must not leak sensitive data: $secret',
+            );
+          }
+        }
+      }
+
+      test('records TurboFetch.transform only on Main Isolate below threshold without leaking data', () async {
+        final events = captureEvents();
+        final transformer = TurboTransformer(isolateThresholdBytes: 1024);
+        const secretBody = '{"secret":"do-not-log-this"}';
+        final bytes = Uint8List.fromList(utf8.encode(secretBody));
+
+        final result = await transformer.transformResponse(
+          RequestOptions(
+            path: 'https://example.com/items?token=secret-url-token',
+            responseType: ResponseType.json,
+            headers: <String, Object?>{'Authorization': 'Bearer secret-hdr'},
+          ),
+          ResponseBody.fromBytes(bytes, 200),
+        );
+
+        expect(result, <String, dynamic>{'secret': 'do-not-log-this'});
+        expectBalancedAsyncSpan(events, 'TurboFetch.transform', 1);
+        expectBalancedAsyncSpan(events, 'TurboFetch.semaphoreWait', 0);
+        expectBalancedAsyncSpan(events, 'TurboFetch.offload', 0);
+        expectNoSensitiveData(events, <String>[
+          'do-not-log-this',
+          'secret-url-token',
+          'secret-hdr',
+          'example.com',
+        ]);
+      });
+
+      test('records transform, semaphoreWait, and offload pairs when offloading to Worker Isolate', () async {
+        final events = captureEvents();
+        final transformer = TurboTransformer(
+          isolateThresholdBytes: 64,
+          maxConcurrentIsolates: 1,
+        );
+        const secretToken = 'worker-secret-value';
+
+        final payloads = List<Uint8List>.generate(
+          2,
+          (i) => Uint8List.fromList(
+            utf8.encode(
+              jsonEncode(<String, Object>{
+                'id': i,
+                'secret': secretToken,
+                'padding': 'x' * 128,
+              }),
+            ),
+          ),
+        );
+
+        await Future.wait(
+          payloads.map(
+            (payload) => transformer.transformResponse(
+              RequestOptions(
+                path: 'https://example.com/offload?apiKey=secret-key',
+                responseType: ResponseType.json,
+              ),
+              ResponseBody.fromBytes(payload, 200),
+            ),
+          ),
+        );
+
+        expectBalancedAsyncSpan(events, 'TurboFetch.transform', 2);
+        expectBalancedAsyncSpan(events, 'TurboFetch.semaphoreWait', 2);
+        expectBalancedAsyncSpan(events, 'TurboFetch.offload', 2);
+        expectNoSensitiveData(events, <String>[
+          secretToken,
+          'secret-key',
+          'example.com',
+        ]);
+      });
+
+      test('finishes all started spans when decoding fails on Main or Worker Isolate', () async {
+        final transformer = TurboTransformer(isolateThresholdBytes: 64);
+
+        // 1. Malformed JSON below threshold (Main Isolate)
+        var events = captureEvents();
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(path: '/bad-small', responseType: ResponseType.json),
+            ResponseBody.fromBytes(
+              Uint8List.fromList(utf8.encode('{invalid')),
+              200,
+            ),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expectBalancedAsyncSpan(events, 'TurboFetch.transform', 1);
+        expectBalancedAsyncSpan(events, 'TurboFetch.semaphoreWait', 0);
+        expectBalancedAsyncSpan(events, 'TurboFetch.offload', 0);
+
+        // 2. Malformed JSON above threshold (Worker Isolate)
+        events = captureEvents();
+        final invalidLarge = Uint8List.fromList(
+          utf8.encode('{invalid-${'z' * 128}'),
+        );
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(path: '/bad-large', responseType: ResponseType.json),
+            ResponseBody.fromBytes(invalidLarge, 200),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+        expectBalancedAsyncSpan(events, 'TurboFetch.transform', 1);
+        expectBalancedAsyncSpan(events, 'TurboFetch.semaphoreWait', 1);
+        expectBalancedAsyncSpan(events, 'TurboFetch.offload', 1);
+      });
+
+      test('timeTurboTimelineSync records syncStart/syncFinish pair on success and error, and span finish is idempotent', () {
+        final events = captureEvents();
+
+        final value = timeTurboTimelineSync<int>(
+          'TurboFetch.isolateDecode',
+          () => 42,
+        );
+        expect(value, 42);
+
+        expect(
+          () => timeTurboTimelineSync<void>(
+            'TurboFetch.isolateDecode',
+            () => throw StateError('decode boom'),
+          ),
+          throwsStateError,
+        );
+
+        expect(
+          events.where((e) => e.name == 'TurboFetch.isolateDecode' && e.phase == 'syncStart'),
+          hasLength(2),
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.isolateDecode' && e.phase == 'syncFinish'),
+          hasLength(2),
+        );
+
+        final span = startTurboTimeline('TurboFetch.transform');
+        expect(span, isNotNull);
+        span!.finish();
+        span.finish();
+        expectBalancedAsyncSpan(events, 'TurboFetch.transform', 1);
       });
     });
   });
