@@ -1,3 +1,9 @@
+## 0.1.4
+
+* **Dart Layer `dart:developer` Timeline Tracing**: Added zero-overhead-in-release (`dart.vm.product`-guarded) `Timeline` spans (`TurboFetch.nativeFetch`, `TurboFetch.transform`, `TurboFetch.semaphoreWait`, `TurboFetch.offload`, and `TurboFetch.isolateDecode`) for Flutter DevTools and Perfetto profiling without logging sensitive request data.
+* **Darwin & Android Build Warning Fixes**: Replaced `unowned(unsafe)` `underlyingQueue` configuration with `OperationQueue.qualityOfService` in the Darwin native layer to eliminate Xcode compiler warnings, and annotated the deprecated Cronet test fake override in Android tests.
+* **Auxiliary Profile Frame Benchmark Mode**: Added opt-in Profile-mode UI frame metrics collection (`BENCHMARK_FRAME_METRICS=true`) and exporter support (`--allow-profile`) in the example benchmark suite while keeping Release benchmark exports strictly isolated.
+
 ## 0.1.3
 
 * **Android Native Layer Refactoring (`OkHttp3` & `Cronet`)**: Cached configured `OkHttpClient` instances, reduced response-body read overhead, added Cronet direct `ByteBuffer` pooling, async engine initialization, and dedicated watchdog scheduling, and decomposed Cronet execution into focused single-responsibility classes with expanded unit tests.
