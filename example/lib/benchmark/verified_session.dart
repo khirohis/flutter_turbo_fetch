@@ -27,6 +27,50 @@ String defaultBenchmarkEngineForPlatform(String platform) {
   }
 }
 
+String resolveBenchmarkBuildMode({
+  required bool isReleaseMode,
+  bool isProfileMode = false,
+}) {
+  if (isReleaseMode) return 'release';
+  if (isProfileMode) return 'profile';
+  return 'debug';
+}
+
+bool _isPrivateBenchmarkHost(String host) {
+  if (host == 'localhost' || host == '127.0.0.1') return true;
+  final parts = host.split('.').map(int.tryParse).toList();
+  if (parts.length != 4 || parts.any((p) => p == null || p < 0 || p > 255)) {
+    return false;
+  }
+  return parts[0] == 10 ||
+      (parts[0] == 192 && parts[1] == 168) ||
+      (parts[0] == 172 && parts[1]! >= 16 && parts[1]! <= 31);
+}
+
+void validateVerifiedBenchmarkConfiguration({
+  required String baseUrl,
+  required bool allowLocalCertificate,
+  bool collectFrameMetrics = false,
+  bool isProfileMode = false,
+}) {
+  final uri = Uri.parse(baseUrl);
+  if (uri.scheme != 'https' ||
+      uri.userInfo.isNotEmpty ||
+      uri.query.isNotEmpty ||
+      uri.fragment.isNotEmpty ||
+      (uri.path.isNotEmpty && uri.path != '/')) {
+    throw StateError(
+        'Requires an HTTPS origin without paths or query parameters');
+  }
+  if (allowLocalCertificate && !_isPrivateBenchmarkHost(uri.host)) {
+    throw StateError('Local TLS bypass requires a private IPv4 or localhost');
+  }
+  if (collectFrameMetrics && !isProfileMode) {
+    throw StateError(
+        'BENCHMARK_FRAME_METRICS=true requires a Flutter Profile build');
+  }
+}
+
 Map<String, Object?> buildSessionStartRecord({
   required String platform,
   required String engineOverride,
@@ -34,6 +78,7 @@ Map<String, Object?> buildSessionStartRecord({
   required String osVersion,
   required bool allowLocalCertificate,
   required bool isReleaseMode,
+  bool isProfileMode = false,
   String? utc,
 }) {
   final normalizedPlatform = platform.trim().toLowerCase();
@@ -44,7 +89,10 @@ Map<String, Object?> buildSessionStartRecord({
   return {
     'type': 'session_start',
     'schema': 1,
-    'mode': isReleaseMode ? 'release' : 'debug',
+    'mode': resolveBenchmarkBuildMode(
+      isReleaseMode: isReleaseMode,
+      isProfileMode: isProfileMode,
+    ),
     'utc': utc ?? DateTime.now().toUtc().toIso8601String(),
     'source_sha': sourceSha,
     'platform': normalizedPlatform,
@@ -63,10 +111,12 @@ class VerifiedBenchmarkApp extends StatelessWidget {
     super.key,
     required this.baseUrl,
     this.allowLocalCertificate = false,
+    this.collectFrameMetrics = false,
   });
 
   final String baseUrl;
   final bool allowLocalCertificate;
+  final bool collectFrameMetrics;
 
   @override
   Widget build(BuildContext context) {
@@ -79,6 +129,7 @@ class VerifiedBenchmarkApp extends StatelessWidget {
       home: VerifiedBenchmarkSession(
         baseUrl: baseUrl,
         allowLocalCertificate: allowLocalCertificate,
+        collectFrameMetrics: collectFrameMetrics,
       ),
     );
   }
@@ -89,55 +140,55 @@ class VerifiedBenchmarkSession extends StatefulWidget {
     super.key,
     required this.baseUrl,
     this.allowLocalCertificate = false,
+    this.collectFrameMetrics = false,
   });
 
   final String baseUrl;
   final bool allowLocalCertificate;
+  final bool collectFrameMetrics;
 
   @override
   State<VerifiedBenchmarkSession> createState() =>
       _VerifiedBenchmarkSessionState();
 }
 
-class _VerifiedBenchmarkSessionState extends State<VerifiedBenchmarkSession> {
+class _VerifiedBenchmarkSessionState extends State<VerifiedBenchmarkSession>
+    with SingleTickerProviderStateMixin {
   String status = 'Preparing';
   late File evidence;
+  AnimationController? _frameDriver;
 
   @override
   void initState() {
     super.initState();
-    _validateConfiguration();
+    validateVerifiedBenchmarkConfiguration(
+      baseUrl: widget.baseUrl,
+      allowLocalCertificate: widget.allowLocalCertificate,
+      collectFrameMetrics: widget.collectFrameMetrics,
+      isProfileMode: kProfileMode,
+    );
+    if (widget.collectFrameMetrics) {
+      _frameDriver = AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 1000),
+      )..repeat();
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _run());
   }
 
-  void _validateConfiguration() {
-    final uri = Uri.parse(widget.baseUrl);
-    if (uri.scheme != 'https' ||
-        uri.userInfo.isNotEmpty ||
-        uri.query.isNotEmpty ||
-        uri.fragment.isNotEmpty ||
-        (uri.path.isNotEmpty && uri.path != '/')) {
-      throw StateError('Requires an HTTPS origin without paths or query parameters');
-    }
-    if (widget.allowLocalCertificate && !_isPrivateHost(uri.host)) {
-      throw StateError('Local TLS bypass requires a private IPv4 or localhost');
-    }
-  }
-
-  static bool _isPrivateHost(String host) {
-    if (host == 'localhost' || host == '127.0.0.1') return true;
-    final parts = host.split('.').map(int.tryParse).toList();
-    if (parts.length != 4 || parts.any((p) => p == null || p < 0 || p > 255)) {
-      return false;
-    }
-    return parts[0] == 10 ||
-        (parts[0] == 192 && parts[1] == 168) ||
-        (parts[0] == 172 && parts[1]! >= 16 && parts[1]! <= 31);
+  @override
+  void dispose() {
+    _frameDriver?.dispose();
+    super.dispose();
   }
 
   Future<void> _run() async {
     evidence = File('${Directory.systemTemp.path}/$benchmarkEvidenceFileName');
     evidence.writeAsStringSync('');
+    final buildMode = resolveBenchmarkBuildMode(
+      isReleaseMode: kReleaseMode,
+      isProfileMode: kProfileMode,
+    );
     try {
       _emit(buildSessionStartRecord(
         platform: Platform.operatingSystem,
@@ -146,12 +197,19 @@ class _VerifiedBenchmarkSessionState extends State<VerifiedBenchmarkSession> {
         osVersion: Platform.operatingSystemVersion,
         allowLocalCertificate: widget.allowLocalCertificate,
         isReleaseMode: kReleaseMode,
+        isProfileMode: kProfileMode,
       ));
 
       for (final scenario in BenchmarkScenario.values) {
         final clients = {
           for (final p in BenchmarkPreset.values)
-            p: VerifiedBenchmarkClient(p, widget.baseUrl, widget.allowLocalCertificate)
+            p: VerifiedBenchmarkClient(
+              p,
+              widget.baseUrl,
+              widget.allowLocalCertificate,
+              mode: buildMode,
+              collectFrameMetrics: widget.collectFrameMetrics,
+            )
         };
         try {
           for (var trial = -1; trial < 10; trial++) {
@@ -209,19 +267,39 @@ class _VerifiedBenchmarkSessionState extends State<VerifiedBenchmarkSession> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('Verified Release Benchmark')),
+        appBar: AppBar(
+          title: Text(
+            widget.collectFrameMetrics
+                ? 'Verified Profile Frame Benchmark'
+                : 'Verified Release Benchmark',
+          ),
+        ),
         body: Padding(
           padding: const EdgeInsets.all(24),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const LinearProgressIndicator(),
+              Row(
+                children: [
+                  if (_frameDriver != null) ...[
+                    RotationTransition(
+                      turns: _frameDriver!,
+                      child: const Icon(Icons.sync, size: 24),
+                    ),
+                    const SizedBox(width: 12),
+                  ],
+                  const Expanded(child: LinearProgressIndicator()),
+                ],
+              ),
               const SizedBox(height: 24),
               Text(status),
               const SizedBox(height: 24),
-              const Text(
-                'Keep this screen open. Results are streamed to stdout/host log.\n'
-                'Frame metrics: N/A in this Release protocol.',
+              Text(
+                widget.collectFrameMetrics
+                    ? 'Keep this screen open. Results are streamed to stdout/host log.\n'
+                        'Frame metrics: collecting FrameTiming (>16.67 ms jank) in Profile mode.'
+                    : 'Keep this screen open. Results are streamed to stdout/host log.\n'
+                        'Frame metrics: N/A in this Release protocol.',
               ),
             ],
           ),

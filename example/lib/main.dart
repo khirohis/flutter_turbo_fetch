@@ -15,6 +15,7 @@ export 'benchmark/verified_session.dart';
 
 const _automatedBaseUrl = String.fromEnvironment('BENCHMARK_BASE_URL');
 const _allowLocalCertificate = bool.fromEnvironment('BENCHMARK_LOCAL_TLS');
+const _collectFrameMetrics = bool.fromEnvironment('BENCHMARK_FRAME_METRICS');
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,6 +23,7 @@ void main() {
     runApp(const VerifiedBenchmarkApp(
       baseUrl: _automatedBaseUrl,
       allowLocalCertificate: _allowLocalCertificate,
+      collectFrameMetrics: _collectFrameMetrics,
     ));
   } else {
     runApp(const MyApp());
