@@ -4,25 +4,34 @@
 
 ## 1. ビルド時エンジン切替（Gradle）
 
-- プロパティ `flutter_turbo_fetch.androidEngine` で `okhttp`（既定）または `cronet` を選択する。未選択側の依存・ソースはコンパイル対象から完全除外し（警告抑止回避は禁止）、不正値は暗黙フォールバックせずビルドを即失敗させる。
+- プロパティ `flutter_turbo_fetch.androidEngine` で `okhttp`（既定）または `cronet` を選択する。未選択側の依存・ソース（エンジン固有の公開 API を含む）はコンパイル対象から完全除外し（警告抑止回避は禁止）、不正値は暗黙フォールバックせずビルドを即失敗させる。
+- 公開 API に露出するエンジン依存はホストアプリへ推移的に公開する（Gradle `api`）。
 - `FlutterTurboFetchPlugin` はエンジン非依存の共通実行インターフェースのみに依存する。
 
 ## 2. OkHttp3 固有仕様（既定）
 
-- **共有クライアントと派生再利用（`OkHttpClientManager`）**: 単一ベースクライアントと接続プールをロック競合なく共有し、HTTP/2 多重化が標準ホスト上限で頭打ちにならないよう同時実行上限を引き上げる。リクエスト固有設定（タイムアウト・リダイレクト・`allowBadCertificates`）は共有プールを維持する派生クライアントで適用し、設定組み合わせごとに有界キャッシュで再利用する（シャットダウン・再生成時に破棄）。
-- **実行・読み出し（`OkHttpTurboHttpExecutor`）**: ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。
+- **クライアントファクトリ公開 API（`FlutterTurboFetchOkHttp` / `OkHttpClientFactory`）**:
+  - OkHttp ビルド限定で、Kotlin / Java 双方から利用可能な静的登録 API（`FlutterTurboFetchOkHttp.setClientFactory` / `OkHttpClientFactory`）を提供する。
+  - 既定の HTTP/2・接続プール・同時実行設定を適用済みの `OkHttpClient.Builder` をファクトリへ渡し、ホスト側で証明書検証等のカスタマイズを行って生成するか、アプリ既存の共有 `OkHttpClient` を返却できる。
+  - 登録は `Application.onCreate()` 等の初回通信前に行う前提とする。クライアント未生成時は `null`（既定復帰）を含む上書き登録を許容し、**一度生成・保持された後に再呼び出しされた場合はフェイルオープン防止のため `IllegalStateException` をスローする**（生成失敗時は未生成のまま、途中入れ替えは非サポート）。
+- **遅延生成とプロセス寿命の単一保持（`OkHttpClientManager`）**:
+  - クライアントは初回リクエスト実行時に同期的に遅延生成し、ベースクライアントおよびリクエスト固有設定（タイムアウト・リダイレクト・非推奨 `allowBadCertificates`）ごとの派生クライアント（有界キャッシュ）を**プロセス寿命の単一インスタンスとして共有保持**する。
+  - Engine デタッチ時にクライアント本体は破棄せず、OkHttp 標準のアイドル自動回収に委ねる（ホスト共有クライアントとの所有権衝突防止）。
+- **実行・読み出し・デタッチ時キャンセル（`OkHttpTurboHttpExecutor`）**:
+  - Engine デタッチ時のシャットダウンでは、その Engine が追跡中の進行中リクエストのみを一括キャンセルする。
+  - ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。
 
 | ネイティブ例外 / 状態 | 共通エラーコード | 判定条件 |
 | :--- | :--- | :--- |
 | `maxResponseBytes` 上限超過 | `maxResponseBytesExceeded` | **最優先**: `Content-Length` または実読み出し量が上限超過 |
-| キャンセル状態 | `cancel` | リクエストキャンセル |
+| キャンセル状態 | `cancel` | リクエストキャンセル / Engine デタッチ時の一括キャンセル |
 | `SocketTimeoutException` | `connectionTimeout` | 接続確立時のタイムアウト |
 | `SocketTimeoutException` / `InterruptedIOException` | `sendTimeout` | リクエストボディ送信中のタイムアウト |
 | `SocketTimeoutException` / `InterruptedIOException` | `receiveTimeout` | 上記以外のタイムアウト |
 | `InterruptedIOException` | `cancel` | タイムアウト以外のスレッド中断 |
 | `SSLException` / `CertificateException` | `badCertificate` | TLS / 証明書検証エラー |
-| `UnknownHostException` / `ConnectException` / `NoRouteToHostException` / `SocketException` / `ProtocolException` / `UnknownServiceException` | `connectionError` | 接続不良・プロトコル違反・不正 URL / ヘッダ |
-| その他 `IOException` / `Throwable` | `unknown` | 予期せぬ実行時例外 |
+| `UnknownHostException` / `ConnectException` / `NoRouteToHostException` / `SocketException` / `ProtocolException` / `UnknownServiceException` | `connectionError` | 接続不良・プロトコル違反・不正 URL / ヘッダ（リクエスト構築エラー） |
+| クライアント生成失敗・その他 `IOException` / `Throwable` | `unknown` | ファクトリ例外・クライアント初期化失敗・予期せぬ実行時例外 |
 
 ## 3. Cronet 固有仕様
 

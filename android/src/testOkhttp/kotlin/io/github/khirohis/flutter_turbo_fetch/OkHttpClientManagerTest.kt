@@ -1,9 +1,17 @@
 package io.github.khirohis.flutter_turbo_fetch
 
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
@@ -33,31 +41,117 @@ internal class OkHttpClientManagerTest {
     }
 
     @Test
-    fun ensureClient_reusesSharedClientWithFixedDispatcherLimits() {
-        val manager = OkHttpClientManager()
+    fun constructor_andEnsureReady_doNotInstantiateClientEagerly() {
+        val factoryCalls = AtomicInteger(0)
+        val manager = OkHttpClientManager(OkHttpClientFactory { defaultBuilder ->
+            factoryCalls.incrementAndGet()
+            defaultBuilder.build()
+        })
 
-        val firstClient = manager.ensureClient()
-        assertEquals(64, firstClient.dispatcher.maxRequests)
-        assertEquals(32, firstClient.dispatcher.maxRequestsPerHost)
+        assertFalse(manager.isInitialized)
+        assertEquals(0, factoryCalls.get())
+        assertEquals(0, manager.derivedClientCacheSize)
 
-        val secondClient = manager.ensureClient()
-        assertSame(firstClient, secondClient)
-        assertEquals(64, secondClient.dispatcher.maxRequests)
-        assertEquals(32, secondClient.dispatcher.maxRequestsPerHost)
+        manager.ensureReady()
+        assertFalse(manager.isInitialized)
+        assertEquals(0, factoryCalls.get())
     }
 
     @Test
-    fun ensureClient_andEnsureReady_recoverAfterShutdown() {
+    fun ensureClient_lazilyCreatesAndReusesSharedClientWithFixedDispatcherLimits() {
         val manager = OkHttpClientManager()
-        val initialClient = manager.ensureClient()
-        manager.shutdown()
-        assertTrue(initialClient.dispatcher.executorService.isShutdown)
+        assertFalse(manager.isInitialized)
 
-        manager.ensureReady()
-        val recoveredClient = manager.ensureClient()
-        assertFalse(recoveredClient.dispatcher.executorService.isShutdown)
-        assertEquals(64, recoveredClient.dispatcher.maxRequests)
-        assertEquals(32, recoveredClient.dispatcher.maxRequestsPerHost)
+        val firstClient = manager.ensureClient()
+        assertTrue(manager.isInitialized)
+        assertEquals(64, firstClient.dispatcher.maxRequests)
+        assertEquals(32, firstClient.dispatcher.maxRequestsPerHost)
+        assertEquals(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1), firstClient.protocols)
+
+        val secondClient = manager.ensureClient()
+        assertSame(firstClient, secondClient)
+    }
+
+    @Test
+    fun ensureClient_concurrentFirstAccess_invokesFactoryExactlyOnceAndRejectsConcurrentSetFactory() {
+        val factoryCalls = AtomicInteger(0)
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val manager = OkHttpClientManager(OkHttpClientFactory { defaultBuilder ->
+            factoryCalls.incrementAndGet()
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            defaultBuilder.build()
+        })
+
+        val readerThreads = 6
+        val concurrentReady = CountDownLatch(readerThreads + 1)
+        val allDone = CountDownLatch(readerThreads + 2)
+        val clients = Collections.synchronizedList(mutableListOf<OkHttpClient>())
+        val setFactoryError = AtomicReference<Throwable?>()
+        val pool = Executors.newFixedThreadPool(readerThreads + 2)
+
+        try {
+            // Thread 1 enters the synchronized factory block and pauses deterministically.
+            pool.execute {
+                try {
+                    clients.add(manager.ensureClient())
+                } finally {
+                    allDone.countDown()
+                }
+            }
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+            // While thread 1 holds the initialization lock, launch concurrent readers and a setter.
+            repeat(readerThreads) {
+                pool.execute {
+                    try {
+                        concurrentReady.countDown()
+                        clients.add(manager.ensureClient())
+                    } finally {
+                        allDone.countDown()
+                    }
+                }
+            }
+            pool.execute {
+                try {
+                    concurrentReady.countDown()
+                    manager.setClientFactory { builder -> builder.build() }
+                } catch (t: Throwable) {
+                    setFactoryError.set(t)
+                } finally {
+                    allDone.countDown()
+                }
+            }
+
+            assertTrue(concurrentReady.await(5, TimeUnit.SECONDS))
+            releaseFactory.countDown()
+            assertTrue(allDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertEquals(1, factoryCalls.get(), "Factory must be called exactly once under concurrent initialization")
+        assertEquals(readerThreads + 1, clients.size)
+        val expected = clients.first()
+        for (client in clients) {
+            assertSame(expected, client)
+        }
+        assertIs<IllegalStateException>(
+            setFactoryError.get(),
+            "setClientFactory() racing with first initialization must fail with IllegalStateException"
+        )
+    }
+
+    @Test
+    fun secondaryConstructor_withBaseClient_reusesProvidedClientLazily() {
+        val customBaseClient = OkHttpClient.Builder().build()
+        val manager = OkHttpClientManager(customBaseClient)
+        assertFalse(manager.isInitialized)
+
+        val client = manager.ensureClient()
+        assertSame(customBaseClient, client)
+        assertFalse(client.dispatcher.executorService.isShutdown)
     }
 
     @Test
@@ -84,18 +178,6 @@ internal class OkHttpClientManagerTest {
         assertSame(derivedClient.sslSocketFactory, secondDerivedClient.sslSocketFactory)
         assertSame(derivedClient.x509TrustManager, secondDerivedClient.x509TrustManager)
         assertSame(derivedClient.hostnameVerifier, secondDerivedClient.hostnameVerifier)
-    }
-
-    @Test
-    fun secondaryConstructor_withBaseClient_sharesManagedDispatcher() {
-        val customBaseClient = OkHttpClient.Builder().build()
-        val manager = OkHttpClientManager(customBaseClient)
-
-        val client = manager.ensureClient()
-        assertFalse(client.dispatcher.executorService.isShutdown)
-
-        manager.shutdown()
-        assertTrue(client.dispatcher.executorService.isShutdown)
     }
 
     @Test
@@ -181,24 +263,6 @@ internal class OkHttpClientManagerTest {
         assertEquals(2500, diffTimeoutClient.connectTimeoutMillis)
         assertFalse(diffRedirectClient.followRedirects)
         assertFalse(diffRedirectClient.followSslRedirects)
-    }
-
-    @Test
-    fun acquireClient_clearsDerivedClientCacheOnShutdownAndRecovery() {
-        val manager = OkHttpClientManager()
-        val request = createRequest(connectTimeoutMs = 1234L)
-
-        val beforeShutdown = manager.acquireClient(request)
-        assertSame(beforeShutdown, manager.acquireClient(request))
-
-        manager.shutdown()
-        assertEquals(0, manager.derivedClientCacheSize)
-        assertTrue(beforeShutdown.dispatcher.executorService.isShutdown)
-
-        val afterRecovery = manager.acquireClient(request)
-        assertNotSame(beforeShutdown, afterRecovery)
-        assertFalse(afterRecovery.dispatcher.executorService.isShutdown)
-        assertEquals(1234, afterRecovery.connectTimeoutMillis)
     }
 
     @Test

@@ -28,14 +28,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 
-internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor = OkHttpTurboHttpExecutor()
+internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
+    OkHttpTurboHttpExecutor(OkHttpClientManager.shared)
 
 /**
  * OkHttp request execution and in-flight call management layer responsible for
  * defensive request building, one-shot response body buffering, and error classification.
  */
 internal open class OkHttpTurboHttpExecutor(
-    private val clientManager: OkHttpClientManager = OkHttpClientManager()
+    private val clientManager: OkHttpClientManager = OkHttpClientManager.shared
 ) : TurboHttpExecutor {
     private val activeCalls = ConcurrentHashMap<String, Call>()
 
@@ -56,7 +57,6 @@ internal open class OkHttpTurboHttpExecutor(
         for (requestId in activeCalls.keys) {
             activeCalls.remove(requestId)?.cancel()
         }
-        clientManager.shutdown()
     }
 
     override fun cancel(requestId: String) {
@@ -71,15 +71,24 @@ internal open class OkHttpTurboHttpExecutor(
         request: TurboHttpRequest,
         onResult: (TurboHttpResponse) -> Unit
     ) {
-        val httpRequest: Request
-        val call = try {
-            httpRequest = buildRequest(request)
-            val requestClient = clientManager.acquireClient(request)
-            requestClient.newCall(httpRequest)
+        val httpRequest = try {
+            buildRequest(request)
         } catch (e: Exception) {
             val errorResponse = TurboHttpResponse(
                 errorCode = "connectionError",
                 errorMessage = e.message ?: "Invalid request URL or parameters"
+            )
+            onResult(errorResponse)
+            return
+        }
+
+        val call = try {
+            val requestClient = clientManager.acquireClient(request)
+            requestClient.newCall(httpRequest)
+        } catch (t: Throwable) {
+            val errorResponse = TurboHttpResponse(
+                errorCode = "unknown",
+                errorMessage = t.message ?: t.javaClass.simpleName
             )
             onResult(errorResponse)
             return
