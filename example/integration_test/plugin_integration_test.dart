@@ -22,6 +22,7 @@ void main() {
     WidgetTester tester,
   ) async {
     final dio = Dio(BaseOptions(baseUrl: baseUrl))
+      // ignore: deprecated_member_use
       ..httpClientAdapter = TurboHttpAdapter(allowBadCertificates: true)
       ..transformer = TurboTransformer();
 

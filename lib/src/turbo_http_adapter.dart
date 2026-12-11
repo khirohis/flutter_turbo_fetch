@@ -26,9 +26,21 @@ class TurboHttpAdapter implements HttpClientAdapter {
   bool _closed = false;
 
   /// Whether to allow self-signed or invalid certificates for local testing (default: false).
+  @Deprecated(
+    'Configure TLS/certificate verification via native client factories '
+    '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android) or OS '
+    'configuration (such as Android Network Security Config). '
+    'This parameter will be removed once all platforms support native client factories.',
+  )
   final bool allowBadCertificates;
 
   TurboHttpAdapter({
+    @Deprecated(
+      'Configure TLS/certificate verification via native client factories '
+      '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android) or OS '
+      'configuration (such as Android Network Security Config). '
+      'This parameter will be removed once all platforms support native client factories.',
+    )
     this.allowBadCertificates = false,
     TurboFetchHostApi? hostApi,
   })  : _hostApi = hostApi ?? TurboFetchHostApi(),
@@ -182,6 +194,7 @@ class TurboHttpAdapter implements HttpClientAdapter {
       receiveTimeoutMs: options.receiveTimeout?.inMilliseconds,
       sendTimeoutMs: options.sendTimeout?.inMilliseconds,
       followRedirects: options.followRedirects,
+      // ignore: deprecated_member_use_from_same_package
       allowBadCertificates: allowBadCertificates,
       maxResponseBytes: maxResponseBytes,
     );

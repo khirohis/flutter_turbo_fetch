@@ -95,7 +95,7 @@ dependencies {
     if (androidEngine == "cronet") {
         implementation("org.chromium.net:cronet-api:143.7445.0")
     } else {
-        implementation("com.squareup.okhttp3:okhttp:4.12.0")
+        api("com.squareup.okhttp3:okhttp:4.12.0")
     }
     testImplementation("org.jetbrains.kotlin:kotlin-test")
     testImplementation("org.mockito:mockito-core:5.14.2")

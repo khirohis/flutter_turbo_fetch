@@ -81,6 +81,7 @@ class BenchmarkRunner {
 
       case BenchmarkPreset.turboFetch:
         rawAdapter = TurboHttpAdapter(
+          // ignore: deprecated_member_use
           allowBadCertificates: allowBadCertificates,
         );
         rawTransformer = TurboTransformer();

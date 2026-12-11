@@ -28,6 +28,7 @@ void main() {
           ),
         );
         final adapter = TurboHttpAdapter(
+          // ignore: deprecated_member_use_from_same_package
           allowBadCertificates: true,
           hostApi: fakeApi,
         );

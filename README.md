@@ -72,6 +72,34 @@ Ensure internet permission is declared in your app's `android/app/src/main/Andro
 
 > **R8 / ProGuard**: Rules for `OkHttp3` are automatically bundled. No manual configuration is required unless using strict R8 full mode.
 
+#### Customizing OkHttp3 (Certificate Pinning / Shared Client)
+
+When using the default `OkHttp3` engine on Android, you can customize the underlying `OkHttpClient` (for example, certificate pinning, custom `TrustManager`, or reusing your app's existing `OkHttpClient`) by registering a factory in `Application.onCreate()` before the first HTTP request:
+
+```kotlin
+import android.app.Application
+import io.github.khirohis.flutter_turbo_fetch.FlutterTurboFetchOkHttp
+import okhttp3.CertificatePinner
+
+class MyApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        FlutterTurboFetchOkHttp.setClientFactory { defaultBuilder ->
+            defaultBuilder
+                .certificatePinner(
+                    CertificatePinner.Builder()
+                        .add("api.example.com", "sha256/...")
+                        .build()
+                )
+                .build()
+        }
+    }
+}
+```
+
+- The client is lazily created on the first request and kept as a process-lifetime singleton (never shut down on Flutter engine detach), so returning an existing app-shared `OkHttpClient` is safe.
+- Calling `setClientFactory()` after the client has already been initialized throws `IllegalStateException` to prevent silent misconfiguration.
+
 #### Optional: Using Cronet on Android
 
 By default, Android uses `OkHttp3`. To switch to `Cronet` at build time—while **completely excluding `OkHttp3`** from your APK/AAB—add the following property to your app's `android/gradle.properties`:
@@ -176,7 +204,7 @@ Configured once on the `Dio` instance to manage transport security:
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `allowBadCertificates` | `bool` | `false` | Allows self-signed certificates for local development and mock servers. (Not supported with Android Cronet; use Android Network Security Config instead.) |
+| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development and mock servers. Configure TLS/certificate verification via native client factories (e.g., `FlutterTurboFetchOkHttp.setClientFactory` on Android) or OS configuration (such as Android Network Security Config) instead. (Not supported with Android Cronet; will be removed once all platforms support native client factories.) |
 
 ### `TurboTransformer`
 

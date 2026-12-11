@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -38,6 +39,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class OkHttpTurboHttpExecutorTest {
+    @AfterTest
+    fun tearDown() {
+        OkHttpClientManager.resetSharedForTesting()
+    }
+
     private fun createDummyCall(canceled: Boolean = false): Call {
         return java.lang.reflect.Proxy.newProxyInstance(
             Call::class.java.classLoader,
@@ -158,8 +164,13 @@ internal class OkHttpTurboHttpExecutorTest {
     }
 
     @Test
-    fun execute_invalidUrl_returnsConnectionError() {
-        val executor = OkHttpTurboHttpExecutor()
+    fun execute_invalidUrl_returnsConnectionErrorWithoutInvokingFactory() {
+        val factoryCalls = AtomicInteger(0)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryCalls.incrementAndGet()
+            builder.build()
+        })
+        val executor = OkHttpTurboHttpExecutor(manager)
         val response = executeSync(
             executor = executor,
             request = createRequest(url = "http://[::1")
@@ -167,6 +178,34 @@ internal class OkHttpTurboHttpExecutorTest {
 
         assertEquals("connectionError", response.errorCode)
         assertNotNull(response.errorMessage)
+        assertEquals(0, factoryCalls.get(), "Client factory must not be invoked for invalid requests")
+    }
+
+    @Test
+    fun execute_factoryThrowsException_returnsUnknownError() {
+        val manager = OkHttpClientManager(OkHttpClientFactory {
+            throw IllegalStateException("Custom TrustManager initialization failed")
+        })
+        val executor = OkHttpTurboHttpExecutor(manager)
+
+        val response = executeSync(executor, createRequest(requestId = "factory-error-req"))
+        assertEquals("unknown", response.errorCode)
+        assertEquals("Custom TrustManager initialization failed", response.errorMessage)
+        assertFalse(manager.isInitialized)
+    }
+
+    @Test
+    fun ensureReady_doesNotTriggerLazyClientCreation() {
+        val factoryCalls = AtomicInteger(0)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryCalls.incrementAndGet()
+            builder.build()
+        })
+        val executor = OkHttpTurboHttpExecutor(manager)
+
+        executor.ensureReady(null)
+        assertEquals(0, factoryCalls.get())
+        assertFalse(manager.isInitialized)
     }
 
     @Test
@@ -269,24 +308,36 @@ internal class OkHttpTurboHttpExecutorTest {
     }
 
     @Test
-    fun shutdown_cancelsInFlightRequestsAndCleansUpActiveCalls() {
+    fun shutdown_cancelsInFlightRequestsWithoutShuttingDownSharedClient() {
         val requestStarted = CountDownLatch(1)
         val allowFinish = CountDownLatch(1)
-
-        val executor = createInterceptedExecutor { chain ->
-            requestStarted.countDown()
-            allowFinish.await(5, TimeUnit.SECONDS)
-            if (chain.call().isCanceled()) {
-                throw IOException("Canceled")
+        val sharedClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                if (chain.request().url.encodedPath == "/after-detach") {
+                    return@addInterceptor Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_2)
+                        .code(200)
+                        .message("OK")
+                        .body("alive".toByteArray().toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+                requestStarted.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    throw IOException("Canceled")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                    .build()
             }
-            Response.Builder()
-                .request(chain.request())
-                .protocol(Protocol.HTTP_2)
-                .code(200)
-                .message("OK")
-                .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
-                .build()
-        }
+            .build()
+        val sharedManager = OkHttpClientManager(sharedClient)
+        val executor = OkHttpTurboHttpExecutor(sharedManager)
 
         val resultLatch = CountDownLatch(1)
         val resultRef = AtomicReference<TurboHttpResponse>()
@@ -302,7 +353,7 @@ internal class OkHttpTurboHttpExecutorTest {
         )
 
         assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
-        // Shutdown cancels all active calls and evicts connection pool
+        // Shutdown cancels active calls on this executor while keeping the shared OkHttpClient alive.
         executor.shutdown()
         allowFinish.countDown()
 
@@ -310,6 +361,15 @@ internal class OkHttpTurboHttpExecutorTest {
         assertEquals("cancel", resultRef.get()?.errorCode)
         assertEquals(1, callCount.get(), "Callback must be invoked exactly once on shutdown cancellation")
         assertEquals(0, executor.activeCallCount)
+        assertFalse(sharedClient.dispatcher.executorService.isShutdown)
+
+        val nextExecutor = OkHttpTurboHttpExecutor(sharedManager)
+        val nextResponse = executeSync(
+            executor = nextExecutor,
+            request = createRequest(requestId = "post-detach", url = "https://example.com/after-detach")
+        )
+        assertNull(nextResponse.errorCode)
+        assertEquals(200L, nextResponse.statusCode)
     }
 
     @Test

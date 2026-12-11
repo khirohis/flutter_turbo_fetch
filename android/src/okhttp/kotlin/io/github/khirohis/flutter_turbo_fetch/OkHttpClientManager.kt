@@ -15,15 +15,14 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * OkHttp client and connection pool manager responsible for maintaining fixed HTTP/2 dispatcher limits,
- * post-shutdown recovery, and bounded caching of per-request derived clients (timeouts, redirects, and TLS).
+ * Lazily initialized, process-lifetime OkHttp client manager responsible for maintaining
+ * fixed HTTP/2 defaults, optional host-provided client factory customization, and bounded caching
+ * of per-request derived clients (timeouts, redirects, and deprecated insecure TLS).
  */
 internal open class OkHttpClientManager(
-    private val clientFactory: (Dispatcher) -> OkHttpClient = ::createDefaultBaseClient
+    private val defaultFactory: OkHttpClientFactory = defaultClientFactory
 ) {
-    constructor(baseClient: OkHttpClient) : this({ targetDispatcher ->
-        baseClient.newBuilder().dispatcher(targetDispatcher).build()
-    })
+    constructor(baseClient: OkHttpClient) : this(OkHttpClientFactory { baseClient })
 
     private data class DerivedClientKey(
         val connectTimeoutMs: Long?,
@@ -58,65 +57,55 @@ internal open class OkHttpClientManager(
                 return created
             }
         }
-
-        fun clear() {
-            synchronized(entries) {
-                entries.clear()
-                insertionOrder.clear()
-            }
-        }
     }
 
     private class ClientState(
         val baseClient: OkHttpClient,
         val derivedClients: DerivedClientCache = DerivedClientCache(MAX_DERIVED_CLIENTS)
-    ) {
-        val isShutdown: Boolean
-            get() = baseClient.dispatcher.executorService.isShutdown
-    }
-
-    @Volatile
-    private var state: ClientState = createState()
-
-    internal val derivedClientCacheSize: Int
-        get() = state.derivedClients.size
-
-    private fun createState(): ClientState = ClientState(
-        baseClient = clientFactory(createDispatcher())
     )
 
-    private fun ensureActiveState(): ClientState {
-        val current = state
-        if (!current.isShutdown) {
-            return current
+    @Volatile
+    private var state: ClientState? = null
+
+    private var customFactory: OkHttpClientFactory? = null
+
+    internal val isInitialized: Boolean
+        get() = state != null
+
+    internal val derivedClientCacheSize: Int
+        get() = state?.derivedClients?.size ?: 0
+
+    @Synchronized
+    fun setClientFactory(factory: OkHttpClientFactory?) {
+        if (state != null) {
+            throw IllegalStateException(
+                "OkHttpClient has already been initialized. " +
+                    "Call FlutterTurboFetchOkHttp.setClientFactory() in Application.onCreate() before the first request."
+            )
         }
+        customFactory = factory
+    }
+
+    private fun ensureState(): ClientState {
+        state?.let { return it }
         synchronized(this) {
-            val latest = state
-            if (!latest.isShutdown) {
-                return latest
-            }
-            val recreated = createState()
-            state = recreated
-            return recreated
+            state?.let { return it }
+            val activeFactory = customFactory ?: defaultFactory
+            val createdClient = activeFactory.create(createDefaultBaseClientBuilder())
+            val createdState = ClientState(baseClient = createdClient)
+            state = createdState
+            return createdState
         }
     }
 
     open fun ensureReady() {
-        ensureActiveState()
+        // Intentionally no-op: client creation is deferred until the first request.
     }
 
-    @Synchronized
-    open fun shutdown() {
-        val current = state
-        current.derivedClients.clear()
-        current.baseClient.dispatcher.executorService.shutdown()
-        current.baseClient.connectionPool.evictAll()
-    }
-
-    internal fun ensureClient(): OkHttpClient = ensureActiveState().baseClient
+    internal fun ensureClient(): OkHttpClient = ensureState().baseClient
 
     open fun acquireClient(request: TurboHttpRequest): OkHttpClient {
-        val currentState = ensureActiveState()
+        val currentState = ensureState()
         val key = DerivedClientKey(
             connectTimeoutMs = request.connectTimeoutMs,
             receiveTimeoutMs = request.receiveTimeoutMs,
@@ -127,6 +116,12 @@ internal open class OkHttpClientManager(
         return currentState.derivedClients.getOrPut(key) {
             buildDerivedClient(currentState.baseClient, request)
         }
+    }
+
+    @Synchronized
+    internal fun resetForTesting() {
+        state = null
+        customFactory = null
     }
 
     private fun buildDerivedClient(
@@ -165,6 +160,16 @@ internal open class OkHttpClientManager(
         private const val DEFAULT_MAX_IDLE_CONNECTIONS = 16
         private const val MAX_DERIVED_CLIENTS = 16
 
+        private val defaultClientFactory = OkHttpClientFactory { defaultBuilder ->
+            defaultBuilder.build()
+        }
+
+        internal val shared: OkHttpClientManager = OkHttpClientManager()
+
+        internal fun resetSharedForTesting() {
+            shared.resetForTesting()
+        }
+
         private val insecureTrustManager: X509TrustManager by lazy {
             object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -188,11 +193,10 @@ internal open class OkHttpClientManager(
             maxRequestsPerHost = DEFAULT_MAX_REQUESTS_PER_HOST
         }
 
-        private fun createDefaultBaseClient(targetDispatcher: Dispatcher): OkHttpClient =
+        private fun createDefaultBaseClientBuilder(): OkHttpClient.Builder =
             OkHttpClient.Builder()
-                .dispatcher(targetDispatcher)
+                .dispatcher(createDispatcher())
                 .connectionPool(ConnectionPool(DEFAULT_MAX_IDLE_CONNECTIONS, 5, TimeUnit.MINUTES))
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-                .build()
     }
 }
