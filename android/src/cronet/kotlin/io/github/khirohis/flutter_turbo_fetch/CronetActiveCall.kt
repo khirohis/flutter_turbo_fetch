@@ -23,7 +23,6 @@ internal class CronetActiveCall(
 ) {
     private val completed = AtomicBoolean(false)
     private val urlRequestRef = AtomicReference<UrlRequest?>()
-    private val engineHandleRef = AtomicReference<CronetClientManager.EngineHandle?>()
     private val leasedBufferRef = AtomicReference<ByteBuffer?>()
     private val lifecycleLock = Any()
     private val timerLock = Any()
@@ -40,10 +39,6 @@ internal class CronetActiveCall(
 
     val isCompleted: Boolean
         get() = completed.get()
-
-    fun attachEngineHandle(handle: CronetClientManager.EngineHandle) {
-        engineHandleRef.set(handle)
-    }
 
     fun start(urlRequest: UrlRequest) {
         synchronized(lifecycleLock) {
@@ -67,7 +62,6 @@ internal class CronetActiveCall(
 
     fun releaseResources() {
         leasedBufferRef.getAndSet(null)?.let { bufferPool.release(it) }
-        engineHandleRef.getAndSet(null)?.release()
     }
 
     fun createUploadProvider(bodyBytes: ByteArray): UploadDataProvider =
@@ -170,6 +164,14 @@ internal class CronetActiveCall(
                 return
             }
             if (request.followRedirects) {
+                if (!CronetRequestValidator.isAllowedHttpUrl(newLocationUrl)) {
+                    failAndCancel(
+                        urlRequest,
+                        "connectionError",
+                        "Disallowed redirect target URL: '$newLocationUrl'."
+                    )
+                    return
+                }
                 urlRequest.followRedirect()
             } else {
                 finish(
@@ -242,16 +244,21 @@ internal class CronetActiveCall(
         }
 
         override fun onSucceeded(urlRequest: UrlRequest, info: UrlResponseInfo) {
-            val bodyBytes = bodyAccumulator.toByteArray()
-            releaseResources()
-            finish(
-                TurboHttpResponse(
-                    statusCode = info.httpStatusCode.toLong(),
-                    statusMessage = info.httpStatusText,
-                    headers = normalizeHeaders(info),
-                    body = bodyBytes
+            try {
+                val bodyBytes = bodyAccumulator.toByteArray()
+                val headers = normalizeHeaders(info)
+                releaseResources()
+                finish(
+                    TurboHttpResponse(
+                        statusCode = info.httpStatusCode.toLong(),
+                        statusMessage = info.httpStatusText,
+                        headers = headers,
+                        body = bodyBytes
+                    )
                 )
-            )
+            } catch (t: Throwable) {
+                failAndRelease("unknown", t.message ?: "Failed to finalize Cronet response.")
+            }
         }
 
         override fun onFailed(

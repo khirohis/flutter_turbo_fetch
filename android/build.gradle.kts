@@ -93,7 +93,7 @@ kotlin {
 
 dependencies {
     if (androidEngine == "cronet") {
-        implementation("org.chromium.net:cronet-api:143.7445.0")
+        api("org.chromium.net:cronet-api:143.7445.0")
     } else {
         api("com.squareup.okhttp3:okhttp:4.12.0")
     }

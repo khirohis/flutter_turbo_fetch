@@ -17,23 +17,9 @@ internal data class ValidatedCronetRequest(
  */
 internal object CronetRequestValidator {
     fun validateAndNormalize(request: TurboHttpRequest): ValidatedCronetRequest {
-        val method = request.method.trim().uppercase(Locale.ROOT)
-        if (method.isEmpty()) {
-            throw IllegalArgumentException("HTTP method must not be blank.")
-        }
-
-        val uri = try {
-            URI(request.url)
-        } catch (e: URISyntaxException) {
-            throw IllegalArgumentException("Malformed request URL: ${e.message}", e)
-        }
-        val scheme = uri.scheme?.lowercase(Locale.ROOT)
-        if (scheme != "http" && scheme != "https") {
-            throw IllegalArgumentException("Unsupported URL scheme: '${uri.scheme}'. Only http and https are supported.")
-        }
-        if (uri.host.isNullOrBlank()) {
-            throw IllegalArgumentException("Request URL must specify a non-empty host.")
-        }
+        val method = request.method.uppercase(Locale.ROOT)
+        validateMethod(method)
+        validateHttpUrl(request.url)
 
         val validatedHeaders = ArrayList<Pair<String, String>>(request.headers.size)
         var hasNonBlankContentType = false
@@ -67,6 +53,48 @@ internal object CronetRequestValidator {
             headers = validatedHeaders,
             body = nonEmptyBody
         )
+    }
+
+    fun isAllowedHttpUrl(url: String): Boolean {
+        return try {
+            validateHttpUrl(url)
+            true
+        } catch (_: IllegalArgumentException) {
+            false
+        }
+    }
+
+    private fun validateHttpUrl(url: String) {
+        val uri = try {
+            URI(url)
+        } catch (e: URISyntaxException) {
+            throw IllegalArgumentException("Malformed request URL: ${e.message}", e)
+        }
+        val scheme = uri.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            throw IllegalArgumentException("Unsupported URL scheme: '${uri.scheme}'. Only http and https are supported.")
+        }
+        if (uri.host.isNullOrBlank()) {
+            throw IllegalArgumentException("Request URL must specify a non-empty host.")
+        }
+    }
+
+    private fun validateMethod(method: String) {
+        if (method.isEmpty()) {
+            throw IllegalArgumentException("HTTP method must not be blank.")
+        }
+        for (ch in method) {
+            if (!isTokenChar(ch)) {
+                throw IllegalArgumentException("Invalid character in HTTP method: '$method'.")
+            }
+        }
+    }
+
+    private fun isTokenChar(ch: Char): Boolean {
+        return (ch in 'A'..'Z') ||
+            (ch in 'a'..'z') ||
+            (ch in '0'..'9') ||
+            ch in "!#$%&'*+-.^_`|~"
     }
 
     private fun validateHeaderName(name: String) {
