@@ -19,7 +19,7 @@ import javax.net.ssl.X509TrustManager
  * fixed HTTP/2 defaults, optional host-provided client factory customization, and bounded caching
  * of per-request derived clients (timeouts, redirects, and deprecated insecure TLS).
  */
-internal open class OkHttpClientManager(
+internal class OkHttpClientManager(
     private val defaultFactory: OkHttpClientFactory = defaultClientFactory
 ) {
     constructor(baseClient: OkHttpClient) : this(OkHttpClientFactory { baseClient })
@@ -98,23 +98,33 @@ internal open class OkHttpClientManager(
         }
     }
 
-    open fun ensureReady() {
+    fun ensureReady() {
         // Intentionally no-op: client creation is deferred until the first request.
     }
 
     internal fun ensureClient(): OkHttpClient = ensureState().baseClient
 
-    open fun acquireClient(request: TurboHttpRequest): OkHttpClient {
+    fun acquireClient(request: TurboHttpRequest): OkHttpClient {
         val currentState = ensureState()
+        val connectTimeoutMs = normalizeTimeoutMs(request.connectTimeoutMs)
+        val receiveTimeoutMs = normalizeTimeoutMs(request.receiveTimeoutMs)
+        val sendTimeoutMs = normalizeTimeoutMs(request.sendTimeoutMs)
         val key = DerivedClientKey(
-            connectTimeoutMs = request.connectTimeoutMs,
-            receiveTimeoutMs = request.receiveTimeoutMs,
-            sendTimeoutMs = request.sendTimeoutMs,
+            connectTimeoutMs = connectTimeoutMs,
+            receiveTimeoutMs = receiveTimeoutMs,
+            sendTimeoutMs = sendTimeoutMs,
             followRedirects = request.followRedirects,
             allowBadCertificates = request.allowBadCertificates
         )
         return currentState.derivedClients.getOrPut(key) {
-            buildDerivedClient(currentState.baseClient, request)
+            buildDerivedClient(
+                sharedClient = currentState.baseClient,
+                connectTimeoutMs = connectTimeoutMs,
+                receiveTimeoutMs = receiveTimeoutMs,
+                sendTimeoutMs = sendTimeoutMs,
+                followRedirects = request.followRedirects,
+                allowBadCertificates = request.allowBadCertificates
+            )
         }
     }
 
@@ -126,23 +136,27 @@ internal open class OkHttpClientManager(
 
     private fun buildDerivedClient(
         sharedClient: OkHttpClient,
-        request: TurboHttpRequest
+        connectTimeoutMs: Long?,
+        receiveTimeoutMs: Long?,
+        sendTimeoutMs: Long?,
+        followRedirects: Boolean,
+        allowBadCertificates: Boolean
     ): OkHttpClient {
         val clientBuilder = sharedClient.newBuilder()
-            .followRedirects(request.followRedirects)
-            .followSslRedirects(request.followRedirects)
+            .followRedirects(followRedirects)
+            .followSslRedirects(followRedirects)
 
-        request.connectTimeoutMs?.let {
+        connectTimeoutMs?.let {
             clientBuilder.connectTimeout(it, TimeUnit.MILLISECONDS)
         }
-        request.receiveTimeoutMs?.let {
+        receiveTimeoutMs?.let {
             clientBuilder.readTimeout(it, TimeUnit.MILLISECONDS)
         }
-        request.sendTimeoutMs?.let {
+        sendTimeoutMs?.let {
             clientBuilder.writeTimeout(it, TimeUnit.MILLISECONDS)
         }
 
-        if (request.allowBadCertificates) {
+        if (allowBadCertificates) {
             configureInsecureTls(clientBuilder)
         }
 
@@ -187,6 +201,9 @@ internal open class OkHttpClientManager(
         private val insecureHostnameVerifier: HostnameVerifier by lazy {
             HostnameVerifier { _, _ -> true }
         }
+
+        private fun normalizeTimeoutMs(timeoutMs: Long?): Long? =
+            timeoutMs?.coerceIn(0L, Int.MAX_VALUE.toLong())
 
         private fun createDispatcher(): Dispatcher = Dispatcher().apply {
             maxRequests = DEFAULT_MAX_REQUESTS

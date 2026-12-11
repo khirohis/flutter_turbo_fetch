@@ -1,6 +1,7 @@
 package io.github.khirohis.flutter_turbo_fetch
 
 import android.content.Context
+import org.chromium.net.CronetEngine
 import org.chromium.net.NetworkException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
@@ -9,14 +10,15 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor = CronetTurboHttpExecutor()
+internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
+    CronetTurboHttpExecutor(CronetClientManager.shared)
 
 /**
  * Cronet-backed [TurboHttpExecutor] orchestrating request validation, asynchronous engine
  * initialization, in-flight call tracking, and bounded callback/buffer resources.
  */
-internal open class CronetTurboHttpExecutor(
-    private val clientManager: CronetClientManager = CronetClientManager(),
+internal class CronetTurboHttpExecutor(
+    private val clientManager: CronetClientManager = CronetClientManager.shared,
     private val callbackExecutor: Executor? = null,
     private val timerScheduler: CronetTimerScheduler = ScheduledCronetTimerScheduler()
 ) : TurboHttpExecutor {
@@ -60,7 +62,6 @@ internal open class CronetTurboHttpExecutor(
     }
 
     override fun shutdown() {
-        clientManager.shutdown()
         var hadActiveCalls = false
         for (requestId in activeCalls.keys) {
             val removed = activeCalls.remove(requestId)
@@ -127,9 +128,9 @@ internal open class CronetTurboHttpExecutor(
         )
         activeCalls[request.requestId] = activeCall
 
-        val fastHandle = clientManager.tryAcquireIfInitialized()
-        if (fastHandle != null) {
-            startRequestWithEngine(activeCall, validatedRequest, fastHandle, executor)
+        val fastEngine = clientManager.tryAcquireIfInitialized()
+        if (fastEngine != null) {
+            startRequestWithEngine(activeCall, validatedRequest, fastEngine, executor)
         } else {
             startWithAsyncEngineInit(activeCall, validatedRequest, executor)
         }
@@ -145,17 +146,16 @@ internal open class CronetTurboHttpExecutor(
                 if (activeCall.isCompleted) {
                     return@execute
                 }
-                val engineHandle = try {
+                val engine = try {
                     clientManager.acquireEngine()
                 } catch (t: Throwable) {
                     activeCall.fail("unknown", t.message ?: "Failed to initialize CronetEngine.")
                     return@execute
                 }
                 if (activeCall.isCompleted) {
-                    engineHandle.release()
                     return@execute
                 }
-                startRequestWithEngine(activeCall, validatedRequest, engineHandle, executor)
+                startRequestWithEngine(activeCall, validatedRequest, engine, executor)
             }
         } catch (t: Throwable) {
             activeCall.fail("unknown", t.message ?: "Failed to schedule Cronet request.")
@@ -165,13 +165,11 @@ internal open class CronetTurboHttpExecutor(
     private fun startRequestWithEngine(
         activeCall: CronetActiveCall,
         validatedRequest: ValidatedCronetRequest,
-        engineHandle: CronetClientManager.EngineHandle,
+        engine: CronetEngine,
         executor: Executor
     ) {
-        activeCall.attachEngineHandle(engineHandle)
-
         val builder = try {
-            engineHandle.engine.newUrlRequestBuilder(
+            engine.newUrlRequestBuilder(
                 validatedRequest.url,
                 activeCall.callback,
                 executor

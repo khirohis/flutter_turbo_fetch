@@ -7,6 +7,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -18,6 +19,11 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 internal class CronetTurboHttpExecutorTest {
+    @AfterTest
+    fun tearDown() {
+        CronetClientManager.resetSharedForTesting()
+    }
+
     private data class Harness(
         val engine: FakeCronetEngine,
         val clientManager: CronetClientManager,
@@ -29,10 +35,7 @@ internal class CronetTurboHttpExecutorTest {
         engineFactory: (Context) -> FakeCronetEngine = { FakeCronetEngine() }
     ): Harness {
         val engine = engineFactory(Mockito.mock(Context::class.java))
-        val clientManager = CronetClientManager(
-            engineFactory = { engine },
-            shutdownRunner = { task -> task() }
-        )
+        val clientManager = createTestCronetClientManager { engine }
         val timerScheduler = ManualTimerScheduler()
         val executor = CronetTurboHttpExecutor(
             clientManager = clientManager,
@@ -240,10 +243,9 @@ internal class CronetTurboHttpExecutorTest {
 
     @Test
     fun execute_whenEngineInitializationFails_returnsUnknownErrorSafely() {
-        val failingManager = CronetClientManager(
-            engineFactory = { throw IllegalStateException("No Cronet provider enabled") },
-            shutdownRunner = { task -> task() }
-        )
+        val failingManager = createTestCronetClientManager {
+            throw IllegalStateException("No Cronet provider enabled")
+        }
         val timerScheduler = ManualTimerScheduler()
         val executor = CronetTurboHttpExecutor(
             clientManager = failingManager,
@@ -257,6 +259,7 @@ internal class CronetTurboHttpExecutorTest {
         assertEquals("unknown", response.errorCode)
         assertNotNull(response.errorMessage)
         assertEquals(0, timerScheduler.pendingCount)
+        assertFalse(failingManager.isInitialized)
     }
 
     @Test
@@ -511,7 +514,7 @@ internal class CronetTurboHttpExecutorTest {
     }
 
     @Test
-    fun shutdown_cancelsAllInFlightRequestsAndDefersEngineShutdown() {
+    fun shutdown_cancelsAllInFlightRequestsWithoutShuttingDownSharedEngine() {
         val harness = createHarness()
 
         harness.engine.onBuildRequest = { req ->
@@ -532,7 +535,27 @@ internal class CronetTurboHttpExecutorTest {
         assertEquals(2, results.size)
         assertTrue(results.all { it.errorCode == "cancel" })
         assertEquals(0, harness.executor.activeCallCount)
-        assertEquals(1, harness.engine.shutdownCount)
+        assertTrue(harness.timerScheduler.shutdownCalled)
+        assertEquals(0, harness.executor.pooledBufferCount)
+        assertEquals(0, harness.engine.shutdownCount, "Shared CronetEngine must not be shut down on engine detach")
+
+        // A subsequent executor sharing the same manager continues to reuse the live CronetEngine.
+        val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+            req.onRead = { _, _ ->
+                req.done = true
+                req.callback.onSucceeded(req, okInfo)
+            }
+        }
+        val nextExecutor = CronetTurboHttpExecutor(
+            clientManager = harness.clientManager,
+            callbackExecutor = DirectExecutor(),
+            timerScheduler = ManualTimerScheduler()
+        )
+        val nextResponse = runAndAssertOnce(nextExecutor, createCronetRequest(requestId = "post-detach"))
+        assertNull(nextResponse.errorCode)
+        assertEquals(200L, nextResponse.statusCode)
     }
 
     @Test
@@ -774,13 +797,10 @@ internal class CronetTurboHttpExecutorTest {
     fun execute_uninitializedEngine_initializesAsynchronouslyAndSupportsEarlyCancel() {
         var factoryCalls = 0
         val fakeEngine = FakeCronetEngine()
-        val clientManager = CronetClientManager(
-            engineFactory = {
-                factoryCalls++
-                fakeEngine
-            },
-            shutdownRunner = { task -> task() }
-        )
+        val clientManager = createTestCronetClientManager {
+            factoryCalls++
+            fakeEngine
+        }
         val deferredExecutor = DeferredExecutor()
         val timerScheduler = ManualTimerScheduler()
         val executor = CronetTurboHttpExecutor(
@@ -846,10 +866,7 @@ internal class CronetTurboHttpExecutorTest {
             }
         }
 
-        val clientManager = CronetClientManager(
-            engineFactory = { fakeEngine },
-            shutdownRunner = { task -> task() }
-        )
+        val clientManager = createTestCronetClientManager { fakeEngine }
         val executor = CronetTurboHttpExecutor(
             clientManager = clientManager,
             timerScheduler = ManualTimerScheduler()
@@ -866,7 +883,7 @@ internal class CronetTurboHttpExecutorTest {
 
         assertTrue(resultLatch.await(5, TimeUnit.SECONDS), "onCanceled must complete without RejectedExecutionException")
         assertEquals("cancel", resultRef.get()?.errorCode)
-        assertEquals(1, fakeEngine.shutdownCount)
+        assertEquals(0, fakeEngine.shutdownCount)
     }
 
     @Test
@@ -959,5 +976,71 @@ internal class CronetTurboHttpExecutorTest {
                 RequestPhase.RECEIVING
             )
         )
+    }
+
+    @Test
+    fun execute_followRedirectsTrue_rejectsNonHttpRedirectSchemeWithConnectionError() {
+        for (disallowedTarget in listOf("file:///etc/passwd", "javascript:alert(1)", "http://")) {
+            val harness = createHarness()
+            val redirectInfo = FakeUrlResponseInfo(
+                statusCode = 302,
+                statusText = "Found",
+                headersList = listOf("Location" to disallowedTarget)
+            )
+            var followCalled = false
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    req.callback.onRedirectReceived(req, redirectInfo, disallowedTarget)
+                }
+                req.onFollowRedirect = {
+                    followCalled = true
+                }
+                req.onCancel = {
+                    req.callback.onCanceled(req, null)
+                }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "bad-redirect-$disallowedTarget", followRedirects = true)
+            )
+            assertEquals("connectionError", response.errorCode, "Expected connectionError for $disallowedTarget")
+            assertFalse(followCalled, "Must fail closed without calling followRedirect() for $disallowedTarget")
+            assertEquals(1, harness.engine.createdRequests.single().cancelCount)
+        }
+    }
+
+    @Test
+    fun execute_invalidMethodCharacters_returnsConnectionErrorWithoutStartingRequest() {
+        val harness = createHarness()
+        for (badMethod in listOf("GET\r\n", "G ET", "POST:BAD")) {
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "bad-method-$badMethod", method = badMethod)
+            )
+            assertEquals("connectionError", response.errorCode, "Expected connectionError for method '$badMethod'")
+        }
+        assertEquals(0, harness.engine.createdRequests.size)
+    }
+
+    @Test
+    fun execute_exceptionDuringOnSucceeded_returnsUnknownErrorAndReleasesBuffer() {
+        val harness = createHarness()
+        val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        val failingInfo = Mockito.mock(org.chromium.net.UrlResponseInfo::class.java)
+        Mockito.`when`(failingInfo.allHeadersAsList).thenThrow(RuntimeException("Corrupted Cronet headers"))
+
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+            req.onRead = { _, _ ->
+                req.done = true
+                req.callback.onSucceeded(req, failingInfo)
+            }
+        }
+
+        val response = runAndAssertOnce(harness.executor, createCronetRequest(requestId = "succeed-throw"))
+        assertEquals("unknown", response.errorCode)
+        assertEquals("Corrupted Cronet headers", response.errorMessage)
+        assertEquals(1, harness.executor.pooledBufferCount, "DirectByteBuffer must be returned to pool on failure")
     }
 }

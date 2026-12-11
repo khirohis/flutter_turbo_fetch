@@ -2,145 +2,99 @@ package io.github.khirohis.flutter_turbo_fetch
 
 import android.content.Context
 import org.chromium.net.CronetEngine
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Manages the shared [CronetEngine] lifecycle with reference-counted deferred shutdown.
+ * Lazily initialized, process-lifetime [CronetEngine] manager supporting optional host-provided
+ * factory customization.
  *
- * `CronetEngine.shutdown()` throws [IllegalStateException] if called while requests are active or
- * from a Cronet network thread. Wrapping each active engine in [ManagedCronetEngine] ensures
- * shutdown is deferred to a background daemon thread once all in-flight handles are released, and a
- * new engine instance is created lazily on subsequent requests after detachment/re-attachment.
+ * The engine is created once on the first request (on a background thread invoked by
+ * [CronetTurboHttpExecutor]) and retained for the lifetime of the process without calling
+ * [CronetEngine.shutdown] on Flutter engine detach, allowing host apps to safely share an existing
+ * [CronetEngine] instance.
  */
 internal class CronetClientManager(
-    private val engineFactory: (Context) -> CronetEngine = ::createDefaultEngine,
-    private val shutdownRunner: (() -> Unit) -> Unit = ::runOnDaemonThread
+    private val defaultRawBuilderProvider: (Context) -> CronetEngine.Builder = ::createRawBuilder
 ) {
-    /**
-     * Scoped lease for the currently active [CronetEngine]. Callers must invoke [release] once
-     * the associated Cronet request reaches a terminal state (`onSucceeded`, `onFailed`,
-     * `onCanceled`, or synchronous startup failure).
-     */
-    class EngineHandle(
-        val engine: CronetEngine,
-        private val onRelease: () -> Unit
-    ) {
-        private val released = AtomicBoolean(false)
-
-        fun release() {
-            if (released.compareAndSet(false, true)) {
-                onRelease()
-            }
-        }
-    }
-
-    private class ManagedCronetEngine(
-        val engine: CronetEngine,
-        private val shutdownRunner: (() -> Unit) -> Unit
-    ) {
-        private var inFlightCount = 0
-        private var shutdownRequested = false
-        private var shutdownDispatched = false
-
-        @Synchronized
-        fun tryAcquire(): EngineHandle? {
-            if (shutdownRequested) {
-                return null
-            }
-            inFlightCount++
-            return EngineHandle(engine) { releaseOne() }
-        }
-
-        private fun releaseOne() {
-            updateAndMaybeShutdown {
-                if (inFlightCount > 0) {
-                    inFlightCount--
-                }
-            }
-        }
-
-        fun requestShutdown() {
-            updateAndMaybeShutdown {
-                shutdownRequested = true
-            }
-        }
-
-        private inline fun updateAndMaybeShutdown(update: () -> Unit) {
-            var shouldDispatchShutdown = false
-            synchronized(this) {
-                update()
-                if (inFlightCount == 0 && shutdownRequested && !shutdownDispatched) {
-                    shutdownDispatched = true
-                    shouldDispatchShutdown = true
-                }
-            }
-            if (shouldDispatchShutdown) {
-                dispatchShutdown()
-            }
-        }
-
-        private fun dispatchShutdown() {
-            shutdownRunner {
-                try {
-                    engine.shutdown()
-                } catch (_: IllegalStateException) {
-                    // Defensive guard if engine was already shut down concurrently.
-                }
-            }
-        }
-    }
-
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
-    private var currentManaged: ManagedCronetEngine? = null
+    private var engine: CronetEngine? = null
 
-    @Synchronized
+    private var customFactory: CronetEngineFactory? = null
+
+    private var rawBuilderProviderOverride: ((Context) -> CronetEngine.Builder)? = null
+
+    internal val isInitialized: Boolean
+        get() = engine != null
+
     fun ensureReady(context: Context?) {
         if (context != null) {
             appContext = context.applicationContext ?: context
         }
     }
 
-    fun tryAcquireIfInitialized(): EngineHandle? = currentManaged?.tryAcquire()
+    @Synchronized
+    fun setEngineFactory(factory: CronetEngineFactory?) {
+        if (engine != null) {
+            throw IllegalStateException(
+                "CronetEngine has already been initialized. " +
+                    "Call FlutterTurboFetchCronet.setEngineFactory() in Application.onCreate() before the first request."
+            )
+        }
+        customFactory = factory
+    }
 
-    fun acquireEngine(): EngineHandle {
-        currentManaged?.tryAcquire()?.let { return it }
+    fun tryAcquireIfInitialized(): CronetEngine? = engine
+
+    fun acquireEngine(): CronetEngine {
+        engine?.let { return it }
 
         synchronized(this) {
-            currentManaged?.tryAcquire()?.let { return it }
+            engine?.let { return it }
 
             val ctx = appContext
                 ?: throw IllegalStateException("CronetClientManager is not initialized with a Context.")
 
-            val created = ManagedCronetEngine(engineFactory(ctx), shutdownRunner)
-            currentManaged = created
-            return checkNotNull(created.tryAcquire())
+            val rawBuilder = (rawBuilderProviderOverride ?: defaultRawBuilderProvider).invoke(ctx)
+            val configuredBuilder = configureDefaultBuilder(rawBuilder)
+            val activeFactory = customFactory ?: defaultEngineFactory
+            val created = activeFactory.create(configuredBuilder)
+            engine = created
+            return created
         }
     }
 
-    fun shutdown() {
-        val target: ManagedCronetEngine?
-        synchronized(this) {
-            target = currentManaged
-            currentManaged = null
-        }
-        target?.requestShutdown()
+    @Synchronized
+    internal fun setRawBuilderProviderForTesting(provider: ((Context) -> CronetEngine.Builder)?) {
+        rawBuilderProviderOverride = provider
+    }
+
+    @Synchronized
+    internal fun resetForTesting() {
+        engine = null
+        customFactory = null
+        appContext = null
+        rawBuilderProviderOverride = null
     }
 
     companion object {
-        private fun createDefaultEngine(context: Context): CronetEngine =
+        private val defaultEngineFactory = CronetEngineFactory { defaultBuilder ->
+            defaultBuilder.build()
+        }
+
+        internal val shared: CronetClientManager = CronetClientManager()
+
+        internal fun resetSharedForTesting() {
+            shared.resetForTesting()
+        }
+
+        private fun createRawBuilder(context: Context): CronetEngine.Builder =
             CronetEngine.Builder(context)
+
+        private fun configureDefaultBuilder(builder: CronetEngine.Builder): CronetEngine.Builder =
+            builder
                 .enableHttp2(true)
                 .enableQuic(false)
-                .build()
-
-        private fun runOnDaemonThread(task: () -> Unit) {
-            Thread(task, "turbo-fetch-cronet-shutdown").apply {
-                isDaemon = true
-                start()
-            }
-        }
     }
 }

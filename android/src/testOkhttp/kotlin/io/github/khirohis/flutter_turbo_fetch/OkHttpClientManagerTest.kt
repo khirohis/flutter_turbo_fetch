@@ -197,6 +197,29 @@ internal class OkHttpClientManagerTest {
     }
 
     @Test
+    fun acquireClient_clampsOutOfRangeTimeoutsAndSharesNormalizedCacheEntry() {
+        val manager = OkHttpClientManager()
+        val outOfRange = createRequest(
+            connectTimeoutMs = -500L,
+            receiveTimeoutMs = Int.MAX_VALUE.toLong() + 10_000L,
+            sendTimeoutMs = -1L
+        )
+        val normalized = createRequest(
+            connectTimeoutMs = 0L,
+            receiveTimeoutMs = Int.MAX_VALUE.toLong(),
+            sendTimeoutMs = 0L
+        )
+
+        val clampedClient = manager.acquireClient(outOfRange)
+        assertEquals(0, clampedClient.connectTimeoutMillis)
+        assertEquals(Int.MAX_VALUE, clampedClient.readTimeoutMillis)
+        assertEquals(0, clampedClient.writeTimeoutMillis)
+
+        // Clamped keys share the same derived client cache entry to avoid wasting cache capacity.
+        assertSame(clampedClient, manager.acquireClient(normalized))
+    }
+
+    @Test
     fun acquireClient_reusesCachedDerivedClientForIdenticalConfig() {
         val manager = OkHttpClientManager()
         val requestA = createRequest(

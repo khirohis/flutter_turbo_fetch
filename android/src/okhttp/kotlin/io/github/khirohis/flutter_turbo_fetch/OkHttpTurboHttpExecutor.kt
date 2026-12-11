@@ -35,7 +35,7 @@ internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
  * OkHttp request execution and in-flight call management layer responsible for
  * defensive request building, one-shot response body buffering, and error classification.
  */
-internal open class OkHttpTurboHttpExecutor(
+internal class OkHttpTurboHttpExecutor(
     private val clientManager: OkHttpClientManager = OkHttpClientManager.shared
 ) : TurboHttpExecutor {
     private val activeCalls = ConcurrentHashMap<String, Call>()

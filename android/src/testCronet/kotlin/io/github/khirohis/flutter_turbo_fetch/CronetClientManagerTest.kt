@@ -1,141 +1,201 @@
 package io.github.khirohis.flutter_turbo_fetch
 
 import android.content.Context
+import org.chromium.net.CronetEngine
 import org.mockito.Mockito
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotSame
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 internal class CronetClientManagerTest {
     @Test
-    fun acquireEngine_reusesSingleSharedEngineInstance() {
-        var factoryCount = 0
+    fun constructor_andEnsureReady_doNotInstantiateEngineEagerly() {
+        val builderCalls = AtomicInteger(0)
+        val manager = CronetClientManager(
+            defaultRawBuilderProvider = {
+                builderCalls.incrementAndGet()
+                createMockCronetBuilder()
+            }
+        )
+
+        assertFalse(manager.isInitialized)
+        assertNull(manager.tryAcquireIfInitialized())
+        assertEquals(0, builderCalls.get())
+
+        manager.ensureReady(Mockito.mock(Context::class.java))
+        assertFalse(manager.isInitialized)
+        assertNull(manager.tryAcquireIfInitialized())
+        assertEquals(0, builderCalls.get())
+    }
+
+    @Test
+    fun acquireEngine_lazilyCreatesAndReusesSingleSharedEngineWithDefaultOptions() {
+        val factoryCalls = AtomicInteger(0)
         val createdEngine = FakeCronetEngine()
+        val capturedContext = AtomicReference<Context?>()
+        val mockBuilder = createMockCronetBuilder {
+            factoryCalls.incrementAndGet()
+            createdEngine
+        }
         val manager = CronetClientManager(
-            engineFactory = {
-                factoryCount++
-                createdEngine
-            },
-            shutdownRunner = { task -> task() }
+            defaultRawBuilderProvider = { ctx ->
+                capturedContext.set(ctx)
+                mockBuilder
+            }
         )
 
-        val mockContext = Mockito.mock(Context::class.java)
-        manager.ensureReady(mockContext)
+        val appContext = Mockito.mock(Context::class.java)
+        val activityContext = Mockito.mock(Context::class.java)
+        Mockito.`when`(activityContext.applicationContext).thenReturn(appContext)
+        manager.ensureReady(activityContext)
 
-        val handle1 = manager.acquireEngine()
-        val handle2 = manager.acquireEngine()
+        val firstEngine = manager.acquireEngine()
+        val secondEngine = manager.acquireEngine()
 
-        assertEquals(1, factoryCount)
-        assertSame(createdEngine, handle1.engine)
-        assertSame(createdEngine, handle2.engine)
-
-        handle1.release()
-        handle2.release()
-        manager.shutdown()
+        assertTrue(manager.isInitialized)
+        assertEquals(1, factoryCalls.get())
+        assertSame(appContext, capturedContext.get(), "Must normalize to applicationContext to avoid leaking Activity")
+        assertSame(createdEngine, firstEngine)
+        assertSame(createdEngine, secondEngine)
+        assertSame(createdEngine, manager.tryAcquireIfInitialized())
+        Mockito.verify(mockBuilder).enableHttp2(true)
+        Mockito.verify(mockBuilder).enableQuic(false)
     }
 
     @Test
-    fun shutdown_withNoInFlightRequests_shutsDownEngineImmediatelyViaRunner() {
-        val fakeEngine = FakeCronetEngine()
-        val scheduledShutdowns = mutableListOf<() -> Unit>()
-        val manager = CronetClientManager(
-            engineFactory = { fakeEngine },
-            shutdownRunner = { task -> scheduledShutdowns.add(task) }
-        )
-
+    fun acquireEngine_concurrentFirstAccess_invokesFactoryExactlyOnceAndRejectsConcurrentSetFactory() {
+        val factoryCalls = AtomicInteger(0)
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val createdEngine = FakeCronetEngine()
+        val manager = createTestCronetClientManager {
+            factoryCalls.incrementAndGet()
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            createdEngine
+        }
         manager.ensureReady(Mockito.mock(Context::class.java))
-        val handle = manager.acquireEngine()
-        handle.release()
 
-        manager.shutdown()
-        assertEquals(1, scheduledShutdowns.size)
-        assertEquals(0, fakeEngine.shutdownCount)
+        val readerThreads = 6
+        val concurrentReady = CountDownLatch(readerThreads + 1)
+        val allDone = CountDownLatch(readerThreads + 2)
+        val engines = Collections.synchronizedList(mutableListOf<CronetEngine>())
+        val setFactoryError = AtomicReference<Throwable?>()
+        val pool = Executors.newFixedThreadPool(readerThreads + 2)
 
-        scheduledShutdowns.single().invoke()
-        assertEquals(1, fakeEngine.shutdownCount)
+        try {
+            // Thread 1 enters the synchronized engine creation block and pauses deterministically.
+            pool.execute {
+                try {
+                    engines.add(manager.acquireEngine())
+                } finally {
+                    allDone.countDown()
+                }
+            }
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+            // While thread 1 holds the initialization lock, launch concurrent readers and a setter.
+            repeat(readerThreads) {
+                pool.execute {
+                    try {
+                        concurrentReady.countDown()
+                        engines.add(manager.acquireEngine())
+                    } finally {
+                        allDone.countDown()
+                    }
+                }
+            }
+            pool.execute {
+                try {
+                    concurrentReady.countDown()
+                    manager.setEngineFactory { builder -> builder.build() }
+                } catch (t: Throwable) {
+                    setFactoryError.set(t)
+                } finally {
+                    allDone.countDown()
+                }
+            }
+
+            assertTrue(concurrentReady.await(5, TimeUnit.SECONDS))
+            releaseFactory.countDown()
+            assertTrue(allDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
+        }
+
+        assertEquals(1, factoryCalls.get(), "Factory must be called exactly once under concurrent initialization")
+        assertEquals(readerThreads + 1, engines.size)
+        for (engine in engines) {
+            assertSame(createdEngine, engine)
+        }
+        assertIs<IllegalStateException>(
+            setFactoryError.get(),
+            "setEngineFactory() racing with first initialization must fail with IllegalStateException"
+        )
     }
 
     @Test
-    fun shutdown_withInFlightRequests_defersEngineShutdownUntilAllReleased() {
-        val fakeEngine = FakeCronetEngine()
-        val manager = CronetClientManager(
-            engineFactory = { fakeEngine },
-            shutdownRunner = { task -> task() }
-        )
-
-        manager.ensureReady(Mockito.mock(Context::class.java))
-        val handle1 = manager.acquireEngine()
-        val handle2 = manager.acquireEngine()
-
-        // Shutdown requested while 2 handles are still active must defer engine.shutdown()
-        manager.shutdown()
-        assertEquals(0, fakeEngine.shutdownCount)
-
-        // First release still has 1 active request remaining
-        handle1.release()
-        assertEquals(0, fakeEngine.shutdownCount)
-
-        // Idempotent duplicate release on handle1 must not decrement twice or trigger shutdown early
-        handle1.release()
-        assertEquals(0, fakeEngine.shutdownCount)
-
-        // Last release triggers deferred engine.shutdown() exactly once
-        handle2.release()
-        assertEquals(1, fakeEngine.shutdownCount)
-
-        // Duplicate release on handle2 must remain idempotent
-        handle2.release()
-        assertEquals(1, fakeEngine.shutdownCount)
-    }
-
-    @Test
-    fun acquireEngine_afterShutdown_createsFreshEngineInstance() {
-        val engines = ArrayDeque(listOf(FakeCronetEngine(), FakeCronetEngine()))
-        val manager = CronetClientManager(
-            engineFactory = { engines.removeFirst() },
-            shutdownRunner = { task -> task() }
-        )
-
-        val mockContext = Mockito.mock(Context::class.java)
-        manager.ensureReady(mockContext)
-
-        val firstHandle = manager.acquireEngine()
-        val firstEngine = firstHandle.engine as FakeCronetEngine
-        firstHandle.release()
-
-        manager.shutdown()
-        assertEquals(1, firstEngine.shutdownCount)
-
-        val recoveredHandle = manager.acquireEngine()
-        val recoveredEngine = recoveredHandle.engine as FakeCronetEngine
-        assertNotSame(firstEngine, recoveredEngine)
-        assertEquals(0, recoveredEngine.shutdownCount)
-
-        recoveredHandle.release()
-        manager.shutdown()
-        assertEquals(1, recoveredEngine.shutdownCount)
-    }
-
-    @Test
-    fun acquireEngine_withoutContextOrWhenFactoryFails_throwsException() {
-        val uninitializedManager = CronetClientManager(
-            engineFactory = { FakeCronetEngine() },
-            shutdownRunner = { task -> task() }
-        )
+    fun acquireEngine_withoutContextOrWhenBuilderFails_throwsAndRemainsUninitialized() {
+        val uninitializedManager = createTestCronetClientManager { FakeCronetEngine() }
         assertFailsWith<IllegalStateException> {
             uninitializedManager.acquireEngine()
         }
+        assertFalse(uninitializedManager.isInitialized)
 
         val failingManager = CronetClientManager(
-            engineFactory = { throw UnsatisfiedLinkError("Cronet provider unavailable") },
-            shutdownRunner = { task -> task() }
+            defaultRawBuilderProvider = {
+                throw UnsatisfiedLinkError("Cronet provider unavailable")
+            }
         )
-        // ensureReady must not crash eagerly even if provider setup is broken
+        // ensureReady must not crash eagerly even if provider setup is broken.
         failingManager.ensureReady(Mockito.mock(Context::class.java))
         assertFailsWith<UnsatisfiedLinkError> {
             failingManager.acquireEngine()
+        }
+        assertFalse(failingManager.isInitialized)
+    }
+
+    @Test
+    fun ensureReady_doesNotBlockWhileEngineIsInitializing() {
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val initDone = CountDownLatch(1)
+        val manager = createTestCronetClientManager {
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            FakeCronetEngine()
+        }
+        manager.ensureReady(Mockito.mock(Context::class.java))
+
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            pool.execute {
+                try {
+                    manager.acquireEngine()
+                } finally {
+                    initDone.countDown()
+                }
+            }
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+            // While acquireEngine() holds the initialization lock, ensureReady() must return immediately.
+            manager.ensureReady(Mockito.mock(Context::class.java))
+
+            releaseFactory.countDown()
+            assertTrue(initDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            pool.shutdownNow()
         }
     }
 }

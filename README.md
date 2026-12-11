@@ -111,7 +111,28 @@ flutter_turbo_fetch.androidEngine=cronet
 1. **Add a Cronet Provider Dependency**: Because `flutter_turbo_fetch` depends only on the Cronet API artifact, add your preferred provider implementation in `android/app/build.gradle(.kts)`:
    - **Google Play Services (minimal APK size)**: `implementation("com.google.android.gms:play-services-cronet:<version>")` (recommended; also call `CronetProviderInstaller.installProvider(context)` on app startup before making requests).
    - **Standalone Embedded (works without GMS, larger APK size)**: `implementation("org.chromium.net:cronet-embedded:<version>")` (or `cronet-bundled` for newer `500.x` artifacts).
-2. **Cronet-Specific Limitations**:
+2. **Optional: Customizing Cronet (`FlutterTurboFetchCronet.setEngineFactory`)**:
+   Register a factory in `Application.onCreate()` before the first HTTP request to customize the default `CronetEngine.Builder` (for example, public key pinning via `addPublicKeyPins(...)`) or return an existing app-shared `CronetEngine`:
+
+   ```kotlin
+   import android.app.Application
+   import io.github.khirohis.flutter_turbo_fetch.FlutterTurboFetchCronet
+
+   class MyApplication : Application() {
+       override fun onCreate() {
+           super.onCreate()
+           FlutterTurboFetchCronet.setEngineFactory { defaultBuilder ->
+               defaultBuilder
+                   .enableQuic(true)
+                   .build()
+           }
+       }
+   }
+   ```
+
+   - The engine is lazily initialized on a background thread on the first request (the factory must not depend on the UI thread) and kept as a process-lifetime singleton (never shut down on Flutter engine detach).
+   - Calling `setEngineFactory()` after the engine has already been initialized throws `IllegalStateException`.
+3. **Cronet-Specific Limitations**:
    - `allowBadCertificates: true` is **not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`; use Android's Network Security Config XML for local self-signed certificates.
    - Non-empty request bodies **must** include a `Content-Type` header; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
    - When `followRedirects: false` is set, 3xx responses return their status code and headers (including `Location`) with an empty response body (`Uint8List(0)`).

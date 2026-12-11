@@ -1,5 +1,6 @@
 package io.github.khirohis.flutter_turbo_fetch
 
+import android.content.Context
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetException
 import org.chromium.net.NetworkException
@@ -7,6 +8,8 @@ import org.chromium.net.UploadDataProvider
 import org.chromium.net.UploadDataSink
 import org.chromium.net.UrlRequest
 import org.chromium.net.UrlResponseInfo
+import org.mockito.ArgumentMatchers.anyBoolean
+import org.mockito.Mockito
 import java.io.ByteArrayOutputStream
 import java.net.URL
 import java.net.URLConnection
@@ -37,6 +40,26 @@ internal class DeferredExecutor : Executor {
             queue.removeFirst().run()
         }
     }
+}
+
+internal fun createMockCronetBuilder(
+    engineProvider: () -> CronetEngine = { FakeCronetEngine() }
+): CronetEngine.Builder {
+    val builder = Mockito.mock(CronetEngine.Builder::class.java)
+    Mockito.`when`(builder.enableHttp2(anyBoolean())).thenReturn(builder)
+    Mockito.`when`(builder.enableQuic(anyBoolean())).thenReturn(builder)
+    Mockito.`when`(builder.build()).thenAnswer { engineProvider() }
+    return builder
+}
+
+internal fun createTestCronetClientManager(
+    engineProvider: (Context) -> CronetEngine = { FakeCronetEngine() }
+): CronetClientManager {
+    return CronetClientManager(
+        defaultRawBuilderProvider = { ctx ->
+            createMockCronetBuilder { engineProvider(ctx) }
+        }
+    )
 }
 
 internal fun createCronetRequest(
