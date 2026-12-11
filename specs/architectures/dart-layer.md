@@ -8,7 +8,7 @@
 - **リクエスト変換**: 複数値ヘッダ（`Iterable`）は `', '` 結合、リクエストボディストリームは単一 `Uint8List` へ集約。リダイレクトは `followRedirects` のみ反映（`maxRedirects` 制限は行わない）。
 - **レスポンス変換**: `stream` を含む全 `ResponseType` をネイティブ一括受信で処理し（フォールバックなし）、単一チャンクの `ResponseBody` として返却。レスポンスヘッダキーは小文字へ正規化する。
 - **設定・キャンセル・ライフサイクル**:
-  - `allowBadCertificates`: ローカル検証用（デフォルト `false`、Android Cronet 非サポート）。
+  - `allowBadCertificates`（`@Deprecated`）: ローカル検証用（デフォルト `false`、Android Cronet 非サポート）。全プラットフォームのネイティブクライアントファクトリ整備後に削除予定のため、ネイティブ側のファクトリまたは OS 標準設定（Android Network Security Config 等）への移行を案内する。
   - リクエストごとに一意な `requestId` を採番し、`cancelFuture` 発火時に `cancelRequest(requestId)` を呼び出す。
   - `close({bool force = false})`: クローズ後の新規 `fetch()` は `StateError`。`force: true` で実行中リクエストを即時キャンセルする。
 - **エラーマッピング**: ネイティブ共通 `errorCode`（[`native-layer.md`](native-layer.md)）を `DioExceptionType` へ変換。HTTP 4xx / 5xx は例外とせず Dio の `validateStatus` に委ねる。Pigeon 自体の例外は `unknown`（キャンセル済みなら `cancel`）。
