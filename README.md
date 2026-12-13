@@ -15,7 +15,7 @@ A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 - **Non-Blocking UI Thread**: Eliminates jank on large payloads (>= 24KiB) through zero-copy `TransferableTypedData` offloading.
 - **In-Worker Model Mapping**: Directly parses and instantiates domain models inside worker Isolates.
 - **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s.
-- **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`) and iOS/macOS (`URLSession`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
+- **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`), iOS/macOS (`URLSession`), and Windows (`WinHTTP`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
 
 ---
 
@@ -141,7 +141,7 @@ sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 | Area | What You Can Customize | Guide |
 | :--- | :--- | :--- |
 | **Dart Layer (`TurboTransformer` / `TurboOptions`)** | Worker Isolate threshold (`isolateThresholdBytes`), concurrency limit (`maxConcurrentIsolates`), payload size guard (`maxResponseBytes`), and in-Isolate `mapper` pipelines | [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md) |
-| **Native Clients (Android / iOS & macOS)** | Android `OkHttp3` / opt-in `Cronet` engines and Darwin `URLSession` (`URLSessionConfiguration` & `URLAuthenticationChallenge`) for certificate pinning, mTLS, proxies, QUIC, or reusing app-shared clients *(replaces deprecated `allowBadCertificates`)* | [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md) |
+| **Native Clients (Android / iOS & macOS / Windows)** | Android `OkHttp3` / opt-in `Cronet` engines, Darwin `URLSession` (`URLSessionConfiguration` & `URLAuthenticationChallenge`), and Windows `WinHTTP` C API session/request configurators for certificate pinning, mTLS, proxies, QUIC, or reusing app-shared clients *(replaces deprecated `allowBadCertificates`)* | [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md) |
 
 ---
 
@@ -167,7 +167,7 @@ For in-depth architecture and design rationale, see the [docs/](https://github.c
 
 - [Design Rationale & Bottleneck Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/design-rationale.md): Technical justifications behind avoiding stream FFI, native JSON parsing, and persistent worker pools.
 - [Benchmark Results & Performance Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md): Cross-platform empirical measurements, split-pipeline analysis, and hardware evaluations on Android, iOS, Windows, and Linux.
-- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`), and debug-only local TLS recipes.
+- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`, Windows `WinHTTP`), and debug-only local TLS recipes.
 - [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md): Architecture overview, configuration parameters, high-end device tuning tips, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations.
 
 For internal development specifications and agent directives (maintained in Japanese), refer to [specs/](https://github.com/khirohis/flutter_turbo_fetch/tree/main/specs).

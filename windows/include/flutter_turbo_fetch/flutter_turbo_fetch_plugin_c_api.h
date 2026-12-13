@@ -2,6 +2,9 @@
 #define FLUTTER_PLUGIN_FLUTTER_TURBO_FETCH_PLUGIN_C_API_H_
 
 #include <flutter_plugin_registrar.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef FLUTTER_PLUGIN_IMPL
 #define FLUTTER_PLUGIN_EXPORT __declspec(dllexport)
@@ -13,8 +16,68 @@
 extern "C" {
 #endif
 
+// Binary-identical alias to WinHTTP's HINTERNET (LPVOID / void*), avoiding
+// WinSDK header inclusion in this public plugin header.
+typedef void* TurboWinHttpHandle;
+
+typedef enum TurboWinHttpStatus {
+  kTurboWinHttpOk = 0,
+  kTurboWinHttpAlreadyInitialized = 1,
+  kTurboWinHttpInvalidArgument = 2,
+} TurboWinHttpStatus;
+
+// Read-only metadata passed to TurboWinHttpRequestConfigurator before sending
+// each request. All string pointers are null-terminated UTF-16 views valid only
+// for the duration of the callback invocation.
+typedef struct TurboWinHttpRequestInfo {
+  size_t struct_size;
+  const wchar_t* host;
+  uint16_t port;
+  bool is_https;
+  const wchar_t* method;
+  const wchar_t* path_and_query;
+} TurboWinHttpRequestInfo;
+
+// Invoked after default synchronous WinHTTP session options are applied.
+// Must be thread-safe and must not close session_handle or throw C++ exceptions.
+// Return true on success, or false to abort session creation with an "unknown"
+// error (keeping the session uninitialized).
+typedef bool (*TurboWinHttpSessionConfigurator)(
+    TurboWinHttpHandle session_handle,
+    void* user_data);
+
+// Invoked for each request handle before WinHttpSendRequest and before plugin
+// per-request constraints (explicit timeouts, followRedirects=false, deprecated
+// allowBadCertificates=true) are applied. Must be thread-safe and must not
+// close request_handle or throw C++ exceptions.
+// Return true on success, or false to abort the request with an "unknown" error.
+typedef bool (*TurboWinHttpRequestConfigurator)(
+    TurboWinHttpHandle request_handle,
+    const TurboWinHttpRequestInfo* request_info,
+    void* user_data);
+
 FLUTTER_PLUGIN_EXPORT void FlutterTurboFetchPluginCApiRegisterWithRegistrar(
     FlutterDesktopPluginRegistrarRef registrar);
+
+// Registers or resets (when configurator == NULL and user_data == NULL) the
+// WinHTTP session configurator. Must be called before the first WinHTTP session
+// is initialized; returns kTurboWinHttpAlreadyInitialized afterward.
+// Passing configurator == NULL with non-NULL user_data returns
+// kTurboWinHttpInvalidArgument.
+FLUTTER_PLUGIN_EXPORT TurboWinHttpStatus
+FlutterTurboFetchWinHttpSetSessionConfigurator(
+    TurboWinHttpSessionConfigurator configurator,
+    void* user_data);
+
+// Registers or resets (when configurator == NULL and user_data == NULL) the
+// WinHTTP per-request configurator. Must be called before the first WinHTTP
+// session is initialized; returns kTurboWinHttpAlreadyInitialized afterward.
+// Passing configurator == NULL with non-NULL user_data returns
+// kTurboWinHttpInvalidArgument.
+FLUTTER_PLUGIN_EXPORT TurboWinHttpStatus
+FlutterTurboFetchWinHttpSetRequestConfigurator(
+    TurboWinHttpRequestConfigurator configurator,
+    void* user_data);
 
 #if defined(__cplusplus)
 }  // extern "C"
