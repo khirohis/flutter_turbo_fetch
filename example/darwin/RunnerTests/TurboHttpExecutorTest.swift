@@ -1014,6 +1014,7 @@ final class TurboHttpExecutorTest: XCTestCase {
     }
     wait(for: [secondStarted], timeout: 5.0)
 
+    releasedFirst = true
     allowFirst.fulfill()
     wait(for: [firstCompleted], timeout: 5.0)
     XCTAssertEqual(Data("first".utf8), firstResponse?.body?.data)
@@ -1022,6 +1023,7 @@ final class TurboHttpExecutorTest: XCTestCase {
     XCTAssertTrue(executor.hasActiveTask(requestId: "shared-id"))
     XCTAssertEqual(1, executor.activeTaskCount)
 
+    releasedSecond = true
     allowSecond.fulfill()
     wait(for: [secondCompleted], timeout: 5.0)
     XCTAssertEqual(Data("second".utf8), secondResponse?.body?.data)

@@ -1235,7 +1235,7 @@ final class TurboSessionManagerTest: XCTestCase {
   }
 }
 
-internal final class StubURLProtectionSpace: URLProtectionSpace {
+internal final class StubURLProtectionSpace: URLProtectionSpace, @unchecked Sendable {
   private let stubServerTrust: SecTrust?
 
   init(

@@ -137,7 +137,9 @@ flutter_turbo_fetch.androidEngine=cronet
    - Non-empty request bodies **must** include a `Content-Type` header; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
    - When `followRedirects: false` is set, 3xx responses return their status code and headers (including `Location`) with an empty response body (`Uint8List(0)`).
 
-### iOS
+### iOS & macOS
+
+#### iOS
 
 No special permissions are needed for HTTPS endpoints. If testing locally with cleartext HTTP or self-signed certificates, configure `NSAppTransportSecurity` in `ios/Runner/Info.plist`:
 
@@ -149,7 +151,7 @@ No special permissions are needed for HTTPS endpoints. If testing locally with c
 </dict>
 ```
 
-### macOS
+#### macOS
 
 For macOS apps running with App Sandbox enabled (the default in Flutter), ensure outgoing network connections are permitted in both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`:
 
@@ -158,7 +160,7 @@ For macOS apps running with App Sandbox enabled (the default in Flutter), ensure
 <true/>
 ```
 
-#### Customizing URLSession on iOS & macOS (Certificate Pinning / mTLS / Configuration)
+#### Customizing URLSession (Certificate Pinning / mTLS / Configuration)
 
 You can customize the shared `URLSessionConfiguration` and handle `URLAuthenticationChallenge` callbacks (for example, certificate pinning, custom CA roots, or mTLS) on both iOS and macOS by registering a `TurboURLSessionFactory` in `AppDelegate` before the first HTTP request:
 
