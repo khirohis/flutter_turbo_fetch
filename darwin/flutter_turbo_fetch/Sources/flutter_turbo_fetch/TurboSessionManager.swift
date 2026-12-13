@@ -1,70 +1,102 @@
 import Foundation
 
-/// Shared URLSession and connection pool manager responsible for post-shutdown recovery,
-/// session generation tracking, and per-task delegate policy management.
+/// Lazily initialized, process-lifetime URLSession manager responsible for maintaining
+/// cacheless/cookieless ephemeral defaults, optional host-provided factory customization,
+/// and per-task delegate policy management.
 internal final class TurboSessionManager {
-  private let lock = TurboUnfairLock()
+  private enum AcquisitionDecision {
+    case existing(URLSession)
+    case create(TurboURLSessionFactory?)
+  }
+
+  internal static let shared = TurboSessionManager()
+
+  private let stateLock = TurboUnfairLock()
+  private let initLock = NSLock()
   private var sharedSession: URLSession?
+  private var customFactory: TurboURLSessionFactory?
+  private var isInitializing = false
   private let sessionDelegate: TurboSessionTaskDelegate
-  private let sessionFactory: (URLSessionTaskDelegate) -> URLSession
   internal let timerScheduler: TurboTimerScheduler
 
   init(
-    sessionFactory: @escaping (URLSessionTaskDelegate) -> URLSession =
-      TurboSessionManager.createDefaultSession,
     timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared
   ) {
-    self.sessionFactory = sessionFactory
     self.timerScheduler = timerScheduler
     self.sessionDelegate = TurboSessionTaskDelegate(timerScheduler: timerScheduler)
   }
 
-  var isShutdown: Bool {
-    return lock.withLock { sharedSession == nil }
+  deinit {
+    sessionDelegate.removeAll()
+    sharedSession?.invalidateAndCancel()
   }
 
-  /// Acquires the shared URLSession configured with cacheless/cookieless ephemeral defaults
-  /// and a bounded concurrent delegate queue. Automatically recreates the session after shutdown.
-  func acquireSession() -> URLSession {
-    return acquireSessionWithGeneration().session
+  var isInitialized: Bool {
+    return stateLock.withLock { sharedSession != nil }
   }
 
-  /// Acquires the shared URLSession together with its current generation token so callers can
-  /// detect an interleaved `shutdown()` before registering or resuming a task.
-  func acquireSessionWithGeneration() -> (session: URLSession, generation: UInt64) {
-    while true {
-      let genBefore = sessionDelegate.currentGeneration
-      let session: URLSession = lock.withLock {
-        if let existing = sharedSession {
-          return existing
-        }
-        let newSession = sessionFactory(sessionDelegate)
-        sharedSession = newSession
-        return newSession
+  /// Registers (or clears with `nil`) the factory used to customize the shared `URLSession`.
+  ///
+  /// Throws `TurboSessionFactoryError.alreadyInitialized` if the session has already been
+  /// initialized or is currently being initialized.
+  func setSessionFactory(_ factory: TurboURLSessionFactory?) throws {
+    try stateLock.withLock {
+      guard sharedSession == nil && !isInitializing else {
+        throw TurboSessionFactoryError.alreadyInitialized
       }
-      if sessionDelegate.isCurrentGeneration(genBefore) {
-        return (session, genBefore)
-      }
+      customFactory = factory
     }
   }
 
-  func isCurrentGeneration(_ expectedGeneration: UInt64) -> Bool {
-    return sessionDelegate.isCurrentGeneration(expectedGeneration)
+  /// Acquires the process-wide shared `URLSession`, creating it lazily on the first request with
+  /// cacheless/cookieless ephemeral defaults, optional factory customization, and a bounded
+  /// concurrent delegate queue.
+  func acquireSession() throws -> URLSession {
+    if let existing = stateLock.withLock({ sharedSession }) {
+      return existing
+    }
+
+    initLock.lock()
+    defer { initLock.unlock() }
+
+    let decision: AcquisitionDecision = stateLock.withLock {
+      if let existing = sharedSession {
+        return .existing(existing)
+      }
+      isInitializing = true
+      return .create(customFactory)
+    }
+
+    switch decision {
+    case .existing(let existing):
+      return existing
+    case .create(let activeFactory):
+      let config = Self.createDefaultConfiguration()
+      do {
+        try activeFactory?.configure(config)
+      } catch {
+        stateLock.withLock {
+          isInitializing = false
+        }
+        throw error
+      }
+
+      sessionDelegate.setSessionFactory(activeFactory)
+      let newSession = Self.createSession(configuration: config, delegate: sessionDelegate)
+      stateLock.withLock {
+        sharedSession = newSession
+        isInitializing = false
+      }
+      return newSession
+    }
   }
 
-  /// Atomically registers a pre-built task context only if `expectedGeneration` still matches the
-  /// active session generation; returns `false` if a `shutdown()` intervened.
-  @discardableResult
+  /// Registers a pre-built task context with the session delegate.
   func registerTask(
     task: URLSessionTask,
-    context: TurboTaskContext,
-    expectedGeneration: UInt64
-  ) -> Bool {
-    return sessionDelegate.registerTask(
-      task: task,
-      context: context,
-      expectedGeneration: expectedGeneration
-    )
+    context: TurboTaskContext
+  ) {
+    sessionDelegate.registerTask(task: task, context: context)
   }
 
   /// Removes the task context, cancels all associated timers, and returns an immutable snapshot.
@@ -73,34 +105,42 @@ internal final class TurboSessionManager {
     return sessionDelegate.removeTask(for: task)
   }
 
-  /// Detaches the shared session, advances the single authoritative generation token, and removes
-  /// all tracked task contexts so concurrent `execute()` calls observe shutdown before resuming.
-  func detachSessionAndAdvanceGeneration() -> URLSession? {
-    let sessionToInvalidate: URLSession? = lock.withLock {
+  /// Test-only helper that clears the factory, cancels tracked task timers, and invalidates
+  /// any initialized session so unit tests remain fully isolated.
+  internal func resetForTesting() {
+    initLock.lock()
+    defer { initLock.unlock() }
+
+    let sessionToInvalidate: URLSession? = stateLock.withLock {
       let current = sharedSession
       sharedSession = nil
+      customFactory = nil
+      isInitializing = false
       return current
     }
 
-    sessionDelegate.removeAll(advanceGeneration: true)
-    return sessionToInvalidate
+    sessionDelegate.resetForTesting()
+    sessionToInvalidate?.invalidateAndCancel()
   }
 
-  /// Cancels all tracked task timers, advances the session generation, and invalidates the shared URLSession.
-  func shutdown() {
-    detachSessionAndAdvanceGeneration()?.invalidateAndCancel()
+  internal static func resetSharedForTesting() {
+    shared.resetForTesting()
   }
 
-  private static func createDefaultSession(
-    delegate: URLSessionTaskDelegate
-  ) -> URLSession {
+  private static func createDefaultConfiguration() -> URLSessionConfiguration {
     let config = URLSessionConfiguration.ephemeral
     config.urlCache = nil
     config.requestCachePolicy = .reloadIgnoringLocalCacheData
     config.httpShouldSetCookies = false
     config.httpCookieStorage = nil
     config.urlCredentialStorage = nil
+    return config
+  }
 
+  private static func createSession(
+    configuration: URLSessionConfiguration,
+    delegate: URLSessionTaskDelegate
+  ) -> URLSession {
     let callbackQueue = OperationQueue()
     callbackQueue.name = "io.github.khirohis.flutter_turbo_fetch.session"
     callbackQueue.qualityOfService = .userInitiated
@@ -110,48 +150,45 @@ internal final class TurboSessionManager {
     )
 
     return URLSession(
-      configuration: config,
+      configuration: configuration,
       delegate: delegate,
       delegateQueue: callbackQueue
     )
   }
 }
 
-/// Task-level delegate for per-request redirect policy, self-signed certificate trust, and timeout phase tracking.
-/// Owns the single authoritative session generation token and uses `ObjectIdentifier(task)` as lookup key.
-/// Does NOT implement URLSessionDataDelegate, preserving CFNetwork one-shot completionHandler buffering.
+/// Task-level delegate for per-request redirect policy, authentication challenge delegation,
+/// deprecated self-signed certificate trust, and timeout phase tracking.
+/// Uses `ObjectIdentifier(task)` as lookup key and does NOT implement `URLSessionDataDelegate`,
+/// preserving CFNetwork one-shot completionHandler buffering.
 internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate {
   private let lock = TurboUnfairLock()
-  private var activeGeneration: UInt64 = 1
   private var contextsByTaskKey: [ObjectIdentifier: TurboTaskContext] = [:]
+  private var sessionFactory: TurboURLSessionFactory?
   internal let timerScheduler: TurboTimerScheduler
 
-  init(timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared) {
+  init(
+    timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared,
+    sessionFactory: TurboURLSessionFactory? = nil
+  ) {
     self.timerScheduler = timerScheduler
+    self.sessionFactory = sessionFactory
     super.init()
   }
 
-  var currentGeneration: UInt64 {
-    return lock.withLock { activeGeneration }
+  func setSessionFactory(_ factory: TurboURLSessionFactory?) {
+    lock.withLock {
+      sessionFactory = factory
+    }
   }
 
-  func isCurrentGeneration(_ expectedGeneration: UInt64) -> Bool {
-    return lock.withLock { activeGeneration == expectedGeneration }
-  }
-
-  @discardableResult
   func registerTask(
     task: URLSessionTask,
-    context: TurboTaskContext,
-    expectedGeneration: UInt64
-  ) -> Bool {
+    context: TurboTaskContext
+  ) {
     let taskKey = ObjectIdentifier(task)
-    return lock.withLock {
-      guard activeGeneration == expectedGeneration else {
-        return false
-      }
+    lock.withLock {
       contextsByTaskKey[taskKey] = context
-      return true
     }
   }
 
@@ -164,11 +201,20 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
     return context?.finishAndSnapshot()
   }
 
-  func removeAll(advanceGeneration: Bool = false) {
+  func removeAll() {
     let allContexts: [TurboTaskContext] = lock.withLock {
-      if advanceGeneration {
-        activeGeneration &+= 1
-      }
+      let values = Array(contextsByTaskKey.values)
+      contextsByTaskKey.removeAll()
+      return values
+    }
+    for ctx in allContexts {
+      ctx.finishAndSnapshot()
+    }
+  }
+
+  internal func resetForTesting() {
+    let allContexts: [TurboTaskContext] = lock.withLock {
+      sessionFactory = nil
       let values = Array(contextsByTaskKey.values)
       contextsByTaskKey.removeAll()
       return values
@@ -225,6 +271,7 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
+    // Deprecated compatibility path: remove once `allowBadCertificates` is deleted across all platforms.
     let allowBadCertificates = context(for: task)?.allowBadCertificates ?? false
     if allowBadCertificates,
        challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -233,6 +280,17 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
       completionHandler(.useCredential, URLCredential(trust: serverTrust))
       return
     }
+
+    let activeFactory: TurboURLSessionFactory? = lock.withLock { sessionFactory }
+    if let activeFactory = activeFactory {
+      activeFactory.handleAuthenticationChallenge(
+        challenge,
+        for: task,
+        completionHandler: completionHandler
+      )
+      return
+    }
+
     completionHandler(.performDefaultHandling, nil)
   }
 }

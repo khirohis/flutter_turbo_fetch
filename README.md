@@ -137,7 +137,9 @@ flutter_turbo_fetch.androidEngine=cronet
    - Non-empty request bodies **must** include a `Content-Type` header; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
    - When `followRedirects: false` is set, 3xx responses return their status code and headers (including `Location`) with an empty response body (`Uint8List(0)`).
 
-### iOS
+### iOS & macOS
+
+#### iOS
 
 No special permissions are needed for HTTPS endpoints. If testing locally with cleartext HTTP or self-signed certificates, configure `NSAppTransportSecurity` in `ios/Runner/Info.plist`:
 
@@ -149,7 +151,7 @@ No special permissions are needed for HTTPS endpoints. If testing locally with c
 </dict>
 ```
 
-### macOS
+#### macOS
 
 For macOS apps running with App Sandbox enabled (the default in Flutter), ensure outgoing network connections are permitted in both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`:
 
@@ -157,6 +159,38 @@ For macOS apps running with App Sandbox enabled (the default in Flutter), ensure
 <key>com.apple.security.network.client</key>
 <true/>
 ```
+
+#### Customizing URLSession (Certificate Pinning / mTLS / Configuration)
+
+You can customize the shared `URLSessionConfiguration` and handle `URLAuthenticationChallenge` callbacks (for example, certificate pinning, custom CA roots, or mTLS) on both iOS and macOS by registering a `TurboURLSessionFactory` in `AppDelegate` before the first HTTP request:
+
+```swift
+import Foundation
+import flutter_turbo_fetch
+
+struct MySessionFactory: TurboURLSessionFactory {
+  func configure(_ configuration: URLSessionConfiguration) throws {
+    configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+  }
+
+  func handleAuthenticationChallenge(
+    _ challenge: URLAuthenticationChallenge,
+    for task: URLSessionTask,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
+    // Perform custom server trust / client certificate evaluation here.
+    completionHandler(.performDefaultHandling, nil)
+  }
+}
+
+// Register once on app startup (e.g., in AppDelegate) before issuing requests:
+try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
+```
+
+- Both methods have default implementations via protocol extension, so you only need to implement the hook(s) you use.
+- `handleAuthenticationChallenge(_:for:completionHandler:)` may be invoked concurrently on background threads; implementations must be thread-safe and always invoke `completionHandler` exactly once.
+- The shared `URLSession` is lazily created on the first request and retained as a process-lifetime singleton (never invalidated on Flutter engine detach). Do not hold strong references to UI objects (such as view controllers or windows) inside your factory implementation.
+- Calling `setSessionFactory(_:)` after the session has already been initialized throws `TurboSessionFactoryError.alreadyInitialized` to prevent silent misconfiguration.
 
 ### Windows
 
@@ -225,7 +259,7 @@ Configured once on the `Dio` instance to manage transport security:
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development and mock servers. Configure TLS/certificate verification via native client factories (e.g., `FlutterTurboFetchOkHttp.setClientFactory` on Android) or OS configuration (such as Android Network Security Config) instead. (Not supported with Android Cronet; will be removed once all platforms support native client factories.) |
+| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development and mock servers. Configure TLS/certificate verification via native client factories (e.g., `FlutterTurboFetchOkHttp.setClientFactory` on Android, `FlutterTurboFetchPlugin.setSessionFactory` on iOS/macOS) or OS configuration (such as Android Network Security Config) instead. (Not supported with Android Cronet; will be removed once all platforms support native client factories.) |
 
 ### `TurboTransformer`
 
