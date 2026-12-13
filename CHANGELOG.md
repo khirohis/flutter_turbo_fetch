@@ -1,3 +1,10 @@
+## 0.1.5
+
+* **Android Native Client Factories (`OkHttp3` & `Cronet`)**: Added `FlutterTurboFetchOkHttp.setClientFactory` (`OkHttpClientFactory`) and `FlutterTurboFetchCronet.setEngineFactory` (`CronetEngineFactory`) with Gradle `api` transitive dependencies and lazy process-lifetime singletons, enabling certificate pinning, mTLS, proxies, HTTP protocol selection (including QUIC on Cronet), and reusing app-shared clients. Also clamped per-request OkHttp timeouts safely.
+* **iOS & macOS `URLSession` Factory**: Added `FlutterTurboFetchPlugin.setSessionFactory` (`TurboURLSessionFactory` / `TurboSessionFactoryError`) with a lazy process-lifetime singleton, allowing in-place `URLSessionConfiguration` customization and `URLAuthenticationChallenge` handling across both iOS and macOS.
+* **Deprecated `allowBadCertificates`**: Annotated `TurboHttpAdapter(allowBadCertificates: ...)` as `@Deprecated` in favor of native client factories or OS configuration (such as Android Network Security Config); retained backward compatibility until Windows and Linux native factories are available.
+* **Documentation Updates**: Added the Native Client Customization Guide (`docs/native-client-customization.md`), consolidated `TurboTransformer` tuning parameters into `docs/turbo-transformer.md`, streamlined `README.md`, and aligned `docs/design-rationale.md`.
+
 ## 0.1.4
 
 * **Dart Layer `dart:developer` Timeline Tracing**: Added zero-overhead-in-release (`dart.vm.product`-guarded) `Timeline` spans (`TurboFetch.nativeFetch`, `TurboFetch.transform`, `TurboFetch.semaphoreWait`, `TurboFetch.offload`, and `TurboFetch.isolateDecode`) for Flutter DevTools and Perfetto profiling without logging sensitive request data.
