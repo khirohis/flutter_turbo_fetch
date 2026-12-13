@@ -1,6 +1,6 @@
 # TurboTransformer & TurboOptions: Architecture & Usage Guide (`turbo-transformer.md`)
 
-This document provides architectural highlights, JSON usage examples, and conceptual sketches for `TurboTransformer` and `TurboOptions`, as specified in [`specs/architectures/dart-layer.md`](../specs/architectures/dart-layer.md).
+This document provides architectural highlights, JSON usage examples, configuration and tuning parameters, and conceptual sketches for `TurboTransformer` and `TurboOptions`, as specified in [`specs/architectures/dart-layer.md`](../specs/architectures/dart-layer.md).
 
 ---
 
@@ -77,12 +77,34 @@ final UserModel user = response.data!;
 
 ---
 
-## 3. Core Mechanics (Conceptual Sketches)
+## 3. Configuration Parameters & Performance Tuning
+
+### 3.1 `TurboTransformer` Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. |
+| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore (must be >= 1). |
+
+### 3.2 Tuning for High-End Devices (Apple Silicon / Flagship Android)
+
+> [!TIP]
+> The default `24KiB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KiB–256KiB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while preserving UI frame safety. See [Benchmark Results & Tuning Analysis](benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
+
+```dart
+dio.transformer = TurboTransformer(
+  isolateThresholdBytes: 128 * 1024, // 128KiB–256KiB sweet spot on flagship devices
+);
+```
+
+---
+
+## 4. Core Mechanics (Conceptual Sketches)
 
 > [!NOTE]
 > The code snippets below are simplified conceptual sketches intended to illustrate the core pipeline mechanics—they are **not** runnable or verbatim copies of the production code, and do not need to track minor implementation edits. For the authoritative implementation, refer directly to [`lib/src/turbo_options.dart`](../lib/src/turbo_options.dart) and [`lib/src/turbo_transformer.dart`](../lib/src/turbo_transformer.dart).
 
-### 3.1 Options Propagation (`TurboOptions` -> `RequestOptions.extra`)
+### 4.1 Options Propagation (`TurboOptions` -> `RequestOptions.extra`)
 
 `TurboOptions` stores `mapper` and `maxResponseBytes` in `Options.extra`, with typed factories (`.json`, `.bytes`, `.plain`) narrowing the callback type at compile time:
 
@@ -108,7 +130,7 @@ class TurboOptions<T> extends Options {
 }
 ```
 
-### 3.2 `ResponseType` Dispatch & 24KiB Hybrid Offloading
+### 4.2 `ResponseType` Dispatch & 24KiB Hybrid Offloading
 
 Single-chunk extraction via `BytesBuilder(copy: false)` and threshold-based dispatch by `ResponseType`:
 
@@ -141,7 +163,7 @@ class TurboTransformer extends BackgroundTransformer {
 }
 ```
 
-### 3.3 Bidirectional $O(1)$ Zero-Copy Offload
+### 4.3 Bidirectional $O(1)$ Zero-Copy Offload
 
 Conceptual sketch of the bidirectional zero-copy handoff described in §1.3:
 
@@ -157,7 +179,7 @@ Future<R> _offload<R>(Uint8List bytes, R Function(Uint8List) action) {
 }
 ```
 
-### 3.4 Semaphore Concurrency Governance
+### 4.4 Semaphore Concurrency Governance
 
 Async semaphore bounding concurrent `Isolate.run` calls (defaulting to `max(2, Platform.numberOfProcessors - 2)`):
 

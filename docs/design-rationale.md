@@ -42,13 +42,13 @@ Parsing JSON in native code (Kotlin / Swift / C++) cannot directly allocate Dart
 
 ### 3.2 Why `OkHttp3` as Default and `Cronet` as Build-Time Opt-In on Android?
 
-`OkHttp3` is the default Android engine because it requires zero extra app setup or Google Play Services (GMS) dependency, supports `allowBadCertificates: true` for local development, defaults its HTTP/2 initial window size to an expanded **16MiB**, and assembles responses directly into a single `ByteArray` via bounded streaming reads with two-stage `maxResponseBytes` early abort—eliminating unnecessary intermediate buffering while keeping peak memory predictable.
+`OkHttp3` is the default Android engine because it requires zero extra app setup or Google Play Services (GMS) dependency, defaults its HTTP/2 initial window size to an expanded **16MiB**, and assembles responses directly into a single `ByteArray` via bounded streaming reads with two-stage `maxResponseBytes` early abort—eliminating unnecessary intermediate buffering while keeping peak memory predictable.
 
-For applications that need maximum native C++ HTTP/2 throughput (and a path to future HTTP/3 / QUIC support—currently configured with HTTP/2 enabled and QUIC disabled by default), `flutter_turbo_fetch` also provides **build-time `Cronet` selection** (`flutter_turbo_fetch.androidEngine=cronet`). Selecting Cronet excludes `OkHttp3` completely from the APK/AAB and lets the app choose its preferred provider (`play-services-cronet` or `cronet-embedded`), while still buffering chunks natively in Kotlin/JVM before a single-trip Pigeon return—avoiding the per-chunk Dart FFI ping-pong of `cronet_http`.
+For applications that need maximum native C++ HTTP/2 throughput (and HTTP/3 / QUIC support—disabled by default, configurable via the Cronet engine factory; see §3.7), `flutter_turbo_fetch` also provides **build-time `Cronet` selection** (`flutter_turbo_fetch.androidEngine=cronet`). Selecting Cronet excludes `OkHttp3` completely from the APK/AAB and lets the app choose its preferred provider (`play-services-cronet` or `cronet-embedded`), while still buffering chunks natively in Kotlin/JVM before a single-trip Pigeon return—avoiding the per-chunk Dart FFI ping-pong of `cronet_http`.
 
 ### 3.3 Why avoid `URLSessionDataDelegate` on iOS / macOS?
 
-Streaming via `URLSessionDataDelegate` incurs cross-thread, cross-language signaling overhead for every `didReceiveResponse:` and `didReceiveData:` invocation. By deliberately omitting `URLSessionDataDelegate` and adopting `dataTask(with:completionHandler:)` across the shared Darwin (`iOS` / `macOS`) implementation, header negotiation through chunk concatenation stays entirely within Apple's native CFNetwork pipeline (C/C++ background engine). The shared `URLSession` disables HTTP disk cache, implicit cookie persistence, and credential storage to avoid duplicate body retention and stay consistent with other platforms, while executing delegate callbacks on a bounded concurrent queue to prevent Head-of-Line blocking under HTTP/2 bursts. `URLSessionTaskDelegate` (`TurboSessionTaskDelegate`) is used strictly for per-task redirect policy, self-signed certificate trust, and timeout phase tracking alongside direct cancellation via `URLSessionDataTask`.
+Streaming via `URLSessionDataDelegate` incurs cross-thread, cross-language signaling overhead for every `didReceiveResponse:` and `didReceiveData:` invocation. By deliberately omitting `URLSessionDataDelegate` and adopting `dataTask(with:completionHandler:)` across the shared Darwin (`iOS` / `macOS`) implementation, header negotiation through chunk concatenation stays entirely within Apple's native CFNetwork pipeline (C/C++ background engine). The shared `URLSession` disables HTTP disk cache, implicit cookie persistence, and credential storage by default (see §3.7 for host customization and singleton lifetime) to avoid duplicate body retention and stay consistent with other platforms, while executing delegate callbacks on a bounded concurrent queue to prevent Head-of-Line blocking under HTTP/2 bursts. `URLSessionTaskDelegate` is used strictly for per-task redirect policy, authentication challenge delegation (including deprecated `allowBadCertificates` compatibility), and timeout phase tracking alongside direct cancellation via `URLSessionDataTask`.
 
 ### 3.4 Why `WinHTTP` (`winhttp.dll`) with OS Thread Pool on Windows?
 
@@ -61,6 +61,15 @@ On Linux, `libcurl` is the de facto system networking library, linking against O
 ### 3.6 Why semaphore-governed `Isolate.run` instead of persistent worker pools (`SendPort.send`)?
 
 Persistent worker pools require returning results via `SendPort.send(result)`, which performs a deep copy (**Transitive Copy**) of the entire decoded object graph across isolated heaps (consuming 25% to 40% of total parsing time). In contrast, `Isolate.run` leverages `Isolate.exit` upon worker termination, transferring memory ownership of the object graph to the Main Isolate in **$O(1)$ zero-copy (a few microseconds)**.
+
+### 3.7 Why platform-specific native client factories and OS-specific client lifetimes?
+
+TLS trust policies, certificate pinning, mTLS identities, and shared native clients are inherently platform-native concerns that cannot be expressed safely or portably across a Dart/Pigeon schema without leaking security knobs or duplicating native state. Exposing small, platform-native static factories that receive a **pre-configured** builder/configuration (`OkHttpClient.Builder`, `CronetEngine.Builder`, or in-place `URLSessionConfiguration`) preserves the plugin's HTTP/2, connection-pooling, and redirect safety invariants while letting apps integrate cleanly with native networking stacks.
+
+Client lifetimes deliberately follow OS conventions:
+
+- **Android (`OkHttp3` / `Cronet`) & Darwin (`URLSession`)**: Lazily initialized as **process-lifetime singletons**. Engine detach cancels only that engine's in-flight requests without shutting down the underlying client/session, preventing ownership conflicts when apps return an existing shared client and preserving warm HTTP/2 connection pools across engine re-attach.
+- **Windows (`WinHTTP`) & Linux (`libcurl`)**: Owned exclusively by the plugin instance and **fully released on plugin teardown** alongside worker/event-loop thread shutdown, matching desktop plugin lifecycle expectations and ensuring clean resource reclamation.
 
 ---
 
