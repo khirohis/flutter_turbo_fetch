@@ -11,14 +11,14 @@
 | **Android (`OkHttp3`, default)** | Supported | `FlutterTurboFetchOkHttp.setClientFactory` (`OkHttpClientFactory`) | Process-lifetime singleton |
 | **Android (`Cronet`, opt-in)** | Supported | `FlutterTurboFetchCronet.setEngineFactory` (`CronetEngineFactory`) | Process-lifetime singleton |
 | **iOS & macOS (`URLSession`)** | Supported | `FlutterTurboFetchPlugin.setSessionFactory` (`TurboURLSessionFactory`) | Process-lifetime singleton |
-| **Windows (`WinHTTP`)** | Planned | Planned (C API hook) | Released on plugin teardown |
+| **Windows (`WinHTTP`)** | Supported | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `FlutterTurboFetchWinHttpSetRequestConfigurator` | Released on plugin teardown |
 | **Linux (`libcurl`)** | Planned | Planned (C API hook) | Released on plugin teardown |
 
-### Shared Lifecycle & Safety Contracts (Android & Darwin)
+### Shared Lifecycle & Safety Contracts
 
-- **Lazy initialization & startup registration**: Register once on startup before the first request (`Application.onCreate()` on Android; `AppDelegate.application(_:didFinishLaunchingWithOptions:)` before `super` on iOS; `MainFlutterWindow.awakeFromNib()` before creating `FlutterViewController` / registering plugins—or `AppDelegate.init()`—on macOS). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
-- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory or reset it to defaults by passing `null` / `nil`. Calling the setter **after** initialization throws (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin; runtime hot-swapping is not supported). If your factory throws during creation, the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
-- **Process-lifetime singleton**: Detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the shared client/engine/session, keeping app-shared clients and engine re-attach safe.
+- **Lazy initialization & startup registration**: Register once on app startup before the first HTTP request (see each platform section below for the recommended startup hook). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
+- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
+- **Client lifetime**: On Android and Darwin, detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the process-lifetime shared client/engine/session. On Windows, plugin teardown waits for in-flight workers and releases the WinHTTP handles, while keeping the registered configurators and one-way initialization lock for the process lifetime so recreated sessions automatically re-apply your configuration.
 
 ---
 
@@ -103,7 +103,7 @@ class MyApplication : Application() {
 
 ### 3.3 Cronet-Specific Limitations
 
-- **`allowBadCertificates: true` is not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`. Use Android's Network Security Config XML for local self-signed certificates (see [Section 5](#5-local-development-self-signed-certificates)).
+- **`allowBadCertificates: true` is not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`. Use Android's Network Security Config XML for local self-signed certificates (see [Section 6](#6-local-development-self-signed-certificates)).
 - **Non-empty request bodies must include a `Content-Type` header**; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
 - **Non-followed redirects (`followRedirects: false`)**: 3xx responses return their status code and headers (including `Location`) with an empty body (`Uint8List(0)`).
 
@@ -156,10 +156,63 @@ do {
 
 ---
 
-## 5. Local Development (Self-Signed Certificates)
+## 5. Windows — `WinHTTP` (C API)
+
+On Windows (`Windows 10 1809+`), `flutter_turbo_fetch` exports two independent C API functions from `<flutter_turbo_fetch/flutter_turbo_fetch_plugin_c_api.h>` and links `winhttp` transitively via CMake `PUBLIC` (no `runner/CMakeLists.txt` changes required). `TurboWinHttpHandle` (`void*`) is identical to WinHTTP's `HINTERNET`, so include `<winhttp.h>` in your runner source file and pass handles directly to `WinHttpSetOption` without casting.
+
+- **`FlutterTurboFetchWinHttpSetSessionConfigurator(configurator, user_data)`**: Runs on the pre-configured synchronous WinHTTP session (OS auto-proxy, HTTP/2, gzip/deflate). Use for session-scoped options such as `WINHTTP_OPTION_SECURE_PROTOCOLS`, `WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL`, `WINHTTP_OPTION_PROXY`, `WINHTTP_OPTION_MAX_CONNS_PER_SERVER`, or default timeouts.
+- **`FlutterTurboFetchWinHttpSetRequestConfigurator(configurator, user_data)`**: Runs per request before `WinHttpSendRequest` with read-only `TurboWinHttpRequestInfo` (`host`, `port`, `is_https`, `method`, `path_and_query`). Use for request-scoped options such as `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` (mTLS) or debug-only `WINHTTP_OPTION_SECURITY_FLAGS`.
+
+### 5.1 Customizing WinHTTP Session & Request Handles (C++)
+
+```cpp
+#include <flutter_turbo_fetch/flutter_turbo_fetch_plugin_c_api.h>
+#include <windows.h>
+#include <wincrypt.h>
+#include <winhttp.h>
+
+namespace {
+
+bool ConfigureWinHttpSession(TurboWinHttpHandle session_handle,
+                             void* /*user_data*/) {
+  DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
+                    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+  return WinHttpSetOption(session_handle, WINHTTP_OPTION_SECURE_PROTOCOLS,
+                          &protocols, sizeof(protocols)) != FALSE;
+}
+
+bool ConfigureWinHttpRequest(TurboWinHttpHandle request_handle,
+                             const TurboWinHttpRequestInfo* info,
+                             void* user_data) {
+  if (info->is_https && user_data != nullptr) {
+    return WinHttpSetOption(request_handle, WINHTTP_OPTION_CLIENT_CERT_CONTEXT,
+                            user_data, sizeof(CERT_CONTEXT)) != FALSE;
+  }
+  return true;
+}
+
+}  // namespace
+
+// Call once before the first HTTP request (e.g., in wWinMain or
+// FlutterWindow::OnCreate before RegisterPlugins):
+const TurboWinHttpStatus s1 = FlutterTurboFetchWinHttpSetSessionConfigurator(
+    &ConfigureWinHttpSession, nullptr);
+const TurboWinHttpStatus s2 = FlutterTurboFetchWinHttpSetRequestConfigurator(
+    &ConfigureWinHttpRequest, my_process_lifetime_cert_context);
+```
+
+### 5.2 Important Windows Contracts
+
+- **Independent slots & status codes (`TurboWinHttpStatus`)**: Both setters accept independent `user_data` pointers in any order, return `kTurboWinHttpInvalidArgument` for `(nullptr, non_null)`, and lock together once the first session initialization starts or succeeds.
+- **Thread safety, ownership, & no exceptions**: Callbacks run on worker threads and **must be thread-safe**, **must not close the provided handle**, **must not throw C++ exceptions across the C ABI boundary**, and must keep `user_data` alive for the process lifetime.
+- **Per-request constraint precedence**: `TurboWinHttpRequestConfigurator` runs before plugin per-request constraints. Explicit Dio timeout phases override only those phases via `WINHTTP_OPTION_*_TIMEOUT` (unset phases inherit session defaults), `followRedirects: false` applies `WINHTTP_DISABLE_REDIRECTS`, and deprecated `allowBadCertificates: true` on HTTPS applies `WINHTTP_OPTION_SECURITY_FLAGS` afterward.
+
+---
+
+## 6. Local Development (Self-Signed Certificates)
 
 > [!NOTE]
-> `TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed once all platforms (including Windows and Linux) support native client factories. Migrate local development setups to the OS configuration or debug-only native factory recipes below.
+> `TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed once all platforms (including Linux) support native client factories. Migrate local development setups to the OS configuration or debug-only native factory recipes below.
 
 TLS trust overrides for local development should be scoped strictly to debug builds so insecure verification can never leak into production releases:
 
@@ -199,6 +252,29 @@ TLS trust overrides for local development should be scoped strictly to debug bui
       }
       completionHandler(.performDefaultHandling, nil)
     }
+  }
+  #endif
+  ```
+
+- **Windows (Debug-only localhost override)**:
+  Guard local self-signed trust inside `#ifdef _DEBUG` and restrict it strictly to `localhost` / `127.0.0.1` via `FlutterTurboFetchWinHttpSetRequestConfigurator`:
+
+  ```cpp
+  #ifdef _DEBUG
+  bool ConfigureLocalDevWinHttpRequest(TurboWinHttpHandle request_handle,
+                                       const TurboWinHttpRequestInfo* info,
+                                       void* /*user_data*/) {
+    if (info->is_https &&
+        (wcscmp(info->host, L"localhost") == 0 ||
+         wcscmp(info->host, L"127.0.0.1") == 0)) {
+      DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                    SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                    SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                    SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+      return WinHttpSetOption(request_handle, WINHTTP_OPTION_SECURITY_FLAGS,
+                              &flags, sizeof(flags)) != FALSE;
+    }
+    return true;
   }
   #endif
   ```

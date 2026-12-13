@@ -29,7 +29,9 @@ class TurboHttpAdapter implements HttpClientAdapter {
   @Deprecated(
     'Configure TLS/certificate verification via native client factories '
     '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
-    'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS) or OS '
+    'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS, '
+    'FlutterTurboFetchWinHttpSetSessionConfigurator / '
+    'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows) or OS '
     'configuration (such as Android Network Security Config). '
     'This parameter will be removed once all platforms support native client factories.',
   )
@@ -39,7 +41,9 @@ class TurboHttpAdapter implements HttpClientAdapter {
     @Deprecated(
       'Configure TLS/certificate verification via native client factories '
       '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
-      'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS) or OS '
+      'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS, '
+      'FlutterTurboFetchWinHttpSetSessionConfigurator / '
+      'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows) or OS '
       'configuration (such as Android Network Security Config). '
       'This parameter will be removed once all platforms support native client factories.',
     )

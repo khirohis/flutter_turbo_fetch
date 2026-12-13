@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <climits>
+#include <exception>
 #include <limits>
 #include <string_view>
 #include <utility>
+
+#include "winhttp_configurator_registry.h"
 
 namespace flutter_turbo_fetch {
 
@@ -29,18 +32,27 @@ LPCWSTR ResolveMethodWide(std::string_view method,
   return custom_storage->c_str();
 }
 
-int ClampTimeoutMs(std::optional<int64_t> timeout_opt, int default_ms) {
-  if (!timeout_opt.has_value()) {
-    return default_ms;
-  }
-  int64_t val = *timeout_opt;
+DWORD ClampTimeoutMsToDword(int64_t val) {
   if (val <= 0) {
     return 0;
   }
   if (val > static_cast<int64_t>(INT_MAX)) {
-    return INT_MAX;
+    return static_cast<DWORD>(INT_MAX);
   }
-  return static_cast<int>(val);
+  return static_cast<DWORD>(val);
+}
+
+bool SetRequestDwordOption(HINTERNET raw_request,
+                           DWORD option,
+                           DWORD value,
+                           const char* api_label,
+                           ConfigureRequestOutcome* outcome) {
+  if (!WinHttpSetOption(raw_request, option, &value, sizeof(value))) {
+    outcome->failed_api = api_label;
+    outcome->win32_error = GetLastError();
+    return false;
+  }
+  return true;
 }
 
 std::wstring_view TrimTrailingNulls(const wchar_t* data,
@@ -128,44 +140,107 @@ size_t ComputeNextBufferSize(size_t current,
 }  // namespace
 
 // static
-bool WinHttpTransport::ConfigureRequestOptions(
+ConfigureRequestOutcome WinHttpTransport::PrepareRequestHandle(
     HINTERNET raw_request,
     const ValidatedWinHttpRequest& request,
-    const char** out_failed_api,
-    DWORD* out_win32_error) {
-  const int connect_ms = ClampTimeoutMs(request.connect_timeout_ms, 60000);
-  const int send_ms = ClampTimeoutMs(request.send_timeout_ms, 30000);
-  const int receive_ms = ClampTimeoutMs(request.receive_timeout_ms, 30000);
-  if (!WinHttpSetTimeouts(raw_request, connect_ms, connect_ms, send_ms,
-                          receive_ms)) {
-    *out_failed_api = "WinHttpSetTimeouts";
-    *out_win32_error = GetLastError();
-    return false;
+    LPCWSTR method_w) {
+  ConfigureRequestOutcome outcome;
+
+  // 1. Run registered per-request configurator before enforcing mandatory
+  //    plugin per-request constraints.
+  const auto req_entry = WinHttpConfiguratorRegistry::GetRequestConfigurator();
+  if (req_entry.fn != nullptr) {
+    TurboWinHttpRequestInfo info{};
+    info.struct_size = sizeof(TurboWinHttpRequestInfo);
+    info.host = request.parsed_url.host.c_str();
+    info.port = request.parsed_url.port;
+    info.is_https = request.parsed_url.is_https;
+    info.method = method_w;
+    info.path_and_query = request.parsed_url.path_and_query.c_str();
+
+    bool hook_ok = false;
+    try {
+      hook_ok = req_entry.fn(raw_request, &info, req_entry.user_data);
+      if (!hook_ok) {
+        outcome.error_message =
+            "WinHTTP request configurator returned false before sending "
+            "request.";
+      }
+    } catch (const std::exception& e) {
+      hook_ok = false;
+      outcome.error_message =
+          std::string("WinHTTP request configurator threw an exception: ") +
+          e.what();
+    } catch (...) {
+      hook_ok = false;
+      outcome.error_message =
+          "WinHTTP request configurator threw an unknown exception.";
+    }
+
+    if (!hook_ok) {
+      outcome.configurator_failed = true;
+      return outcome;
+    }
+  }
+
+  // 2. Override only timeout phases explicitly specified on the Dio request
+  //    so unset phases inherit session-level defaults.
+  if (request.connect_timeout_ms.has_value()) {
+    const DWORD connect_ms =
+        ClampTimeoutMsToDword(*request.connect_timeout_ms);
+    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_RESOLVE_TIMEOUT,
+                               connect_ms,
+                               "WinHttpSetOption (resolve timeout)",
+                               &outcome) ||
+        !SetRequestDwordOption(raw_request, WINHTTP_OPTION_CONNECT_TIMEOUT,
+                               connect_ms,
+                               "WinHttpSetOption (connect timeout)",
+                               &outcome)) {
+      return outcome;
+    }
+  }
+  if (request.send_timeout_ms.has_value()) {
+    const DWORD send_ms = ClampTimeoutMsToDword(*request.send_timeout_ms);
+    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_SEND_TIMEOUT,
+                               send_ms, "WinHttpSetOption (send timeout)",
+                               &outcome)) {
+      return outcome;
+    }
+  }
+  if (request.receive_timeout_ms.has_value()) {
+    const DWORD receive_ms =
+        ClampTimeoutMsToDword(*request.receive_timeout_ms);
+    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_RECEIVE_TIMEOUT,
+                               receive_ms,
+                               "WinHttpSetOption (receive timeout)",
+                               &outcome)) {
+      return outcome;
+    }
   }
 
   if (!request.follow_redirects) {
-    DWORD disable_flag = WINHTTP_DISABLE_REDIRECTS;
-    if (!WinHttpSetOption(raw_request, WINHTTP_OPTION_DISABLE_FEATURE,
-                          &disable_flag, sizeof(disable_flag))) {
-      *out_failed_api = "WinHttpSetOption (disable redirects)";
-      *out_win32_error = GetLastError();
-      return false;
+    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_DISABLE_FEATURE,
+                               WINHTTP_DISABLE_REDIRECTS,
+                               "WinHttpSetOption (disable redirects)",
+                               &outcome)) {
+      return outcome;
     }
   }
 
   if (request.allow_bad_certificates && request.parsed_url.is_https) {
-    DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                      SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                      SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                      SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-    if (!WinHttpSetOption(raw_request, WINHTTP_OPTION_SECURITY_FLAGS,
-                          &sec_flags, sizeof(sec_flags))) {
-      *out_failed_api = "WinHttpSetOption (security flags)";
-      *out_win32_error = GetLastError();
-      return false;
+    const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                            SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                            SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                            SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_SECURITY_FLAGS,
+                               sec_flags, "WinHttpSetOption (security flags)",
+                               &outcome)) {
+      return outcome;
     }
   }
-  return true;
+
+  outcome.ok = true;
+  return outcome;
 }
 
 void WinHttpTransport::Shutdown() { session_manager_.Shutdown(); }
@@ -173,9 +248,14 @@ void WinHttpTransport::Shutdown() { session_manager_.Shutdown(); }
 TurboHttpResponse WinHttpTransport::Execute(
     const ValidatedWinHttpRequest& request,
     RequestContext& ctx) {
-  auto h_connect = session_manager_.AcquireConnection(request.parsed_url.host,
-                                                      request.parsed_url.port);
+  std::string session_configurator_error;
+  auto h_connect = session_manager_.AcquireConnection(
+      request.parsed_url.host, request.parsed_url.port,
+      &session_configurator_error);
   if (h_connect == nullptr || h_connect->handle == nullptr) {
+    if (!session_configurator_error.empty()) {
+      return MakeErrorResponse("unknown", session_configurator_error);
+    }
     return MakeWinHttpError(ctx, RequestPhase::kConnecting, "WinHttpConnect",
                             GetLastError());
   }
@@ -192,16 +272,27 @@ TurboHttpResponse WinHttpTransport::Execute(
                             "WinHttpOpenRequest", GetLastError());
   }
 
-  if (!ctx.SetRequestHandle(raw_request)) {
+  if (ctx.is_cancelled.load()) {
+    WinHttpCloseHandle(raw_request);
     return MakeCancelResponse();
   }
 
-  const char* failed_opt_api = nullptr;
-  DWORD opt_err = ERROR_SUCCESS;
-  if (!ConfigureRequestOptions(raw_request, request, &failed_opt_api,
-                               &opt_err)) {
-    return MakeWinHttpError(ctx, RequestPhase::kConnecting, failed_opt_api,
-                            opt_err);
+  // Configure request handle (including user request configurator) BEFORE
+  // registering it on RequestContext so concurrent Cancel() cannot close
+  // raw_request out from under the callback.
+  const ConfigureRequestOutcome prep =
+      PrepareRequestHandle(raw_request, request, method_w);
+  if (!prep.ok) {
+    WinHttpCloseHandle(raw_request);
+    if (prep.configurator_failed) {
+      return MakeErrorResponse("unknown", prep.error_message);
+    }
+    return MakeWinHttpError(ctx, RequestPhase::kConnecting, prep.failed_api,
+                            prep.win32_error);
+  }
+
+  if (!ctx.SetRequestHandle(raw_request)) {
+    return MakeCancelResponse();
   }
 
   const DWORD total_body_len =

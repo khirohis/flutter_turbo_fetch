@@ -12,6 +12,8 @@ list(APPEND PLUGIN_SOURCES
   "turbo_http_executor.h"
   "turbo_session_manager.cpp"
   "turbo_session_manager.h"
+  "winhttp_configurator_registry.cpp"
+  "winhttp_configurator_registry.h"
   "winhttp_helpers.cpp"
   "winhttp_helpers.h"
   "winhttp_transport.cpp"
@@ -48,6 +50,8 @@ if(TARGET flutter_wrapper_plugin)
   target_link_libraries(${PLUGIN_NAME} PRIVATE
     flutter
     flutter_wrapper_plugin
+  )
+  target_link_libraries(${PLUGIN_NAME} PUBLIC
     winhttp
   )
 
@@ -84,6 +88,8 @@ if(BUILD_TESTING)
     "test/turbo_session_manager_test.cpp"
     "test/turbo_http_executor_test.cpp"
     "test/flutter_turbo_fetch_plugin_test.cpp"
+    "test/winhttp_configurator_test.cpp"
+    "flutter_turbo_fetch_plugin_c_api.cpp"
     ${PLUGIN_SOURCES}
     "${WRAPPER_ROOT}/core_implementations.cc"
     "${WRAPPER_ROOT}/plugin_registrar.cc"
@@ -92,6 +98,7 @@ if(BUILD_TESTING)
 
   target_compile_features(${TEST_BINARY_NAME} PRIVATE cxx_std_17)
   target_compile_definitions(${TEST_BINARY_NAME} PRIVATE
+    FLUTTER_PLUGIN_IMPL
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     _HAS_EXCEPTIONS=1

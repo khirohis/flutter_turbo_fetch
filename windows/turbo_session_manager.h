@@ -40,14 +40,17 @@ class TurboSessionManager {
   // Acquires the shared synchronous WinHTTP session handle configured with
   // HTTP/2 multiplexing and OS default connection limits.
   // Automatically recreates the session if previously shut down.
-  HINTERNET AcquireSession();
+  // If the registered session configurator fails, populates
+  // out_configurator_error (when non-null) and returns nullptr.
+  HINTERNET AcquireSession(std::string* out_configurator_error = nullptr);
 
   // Acquires a cached WinHttpConnect handle for the given (host, port) origin,
   // creating and caching a new one if absent. Returns nullptr on failure
-  // (preserving GetLastError()).
+  // (preserving GetLastError() unless out_configurator_error is populated).
   std::shared_ptr<ScopedWinHttpHandle> AcquireConnection(
       std::wstring_view host,
-      INTERNET_PORT port);
+      INTERNET_PORT port,
+      std::string* out_configurator_error = nullptr);
 
   // Closes cached connection handles and the shared WinHTTP session handle.
   void Shutdown();
@@ -90,7 +93,7 @@ class TurboSessionManager {
     }
   };
 
-  HINTERNET EnsureSessionLocked();
+  HINTERNET EnsureSessionLocked(std::string* out_configurator_error);
 
   mutable std::mutex mutex_;
   HINTERNET session_handle_ = nullptr;

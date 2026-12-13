@@ -56,6 +56,14 @@ struct ReadBodyResult {
   std::string error_message;
 };
 
+struct ConfigureRequestOutcome {
+  bool ok = false;
+  bool configurator_failed = false;
+  const char* failed_api = nullptr;
+  DWORD win32_error = ERROR_SUCCESS;
+  std::string error_message;
+};
+
 class WinHttpTransport {
  public:
   using WriteDataFn =
@@ -91,12 +99,16 @@ class WinHttpTransport {
       const RequestContext& ctx,
       const ReadDataFn& read_fn);
 
- private:
-  static bool ConfigureRequestOptions(HINTERNET raw_request,
-                                      const ValidatedWinHttpRequest& request,
-                                      const char** out_failed_api,
-                                      DWORD* out_win32_error);
+  // Applies the registered request configurator followed by mandatory plugin
+  // request constraints (explicit per-phase timeouts, followRedirects=false,
+  // deprecated allowBadCertificates=true) to raw_request before handle
+  // registration and sending.
+  static ConfigureRequestOutcome PrepareRequestHandle(
+      HINTERNET raw_request,
+      const ValidatedWinHttpRequest& request,
+      LPCWSTR method_w);
 
+ private:
   TurboSessionManager session_manager_;
 };
 

@@ -14,6 +14,6 @@ For internal specifications and agent instructions (maintained in Japanese), ref
 - **[Benchmark Results & Analysis (`benchmark-results.md`)](benchmark-results.md)**:
   Cross-platform executive summary and common evaluation methodology, accompanied by platform-specific empirical benchmark reports under [`docs/benchmarks/`](benchmarks/README.md) (Android, iOS, Windows, and Linux).
 - **[Native Client Customization Guide (`native-client-customization.md`)](native-client-customization.md)**:
-  Platform-specific native client factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`), and debug-only local TLS recipes.
+  Platform-specific native client factory/configurator APIs, lifecycle contracts, customization examples (pinning, mTLS, proxies, QUIC, shared clients), and debug-only local TLS recipes.
 - **[TurboTransformer & TurboOptions Guide (`turbo-transformer.md`)](turbo-transformer.md)**:
   Architecture overview, configuration parameters, high-end device tuning tips, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations and semaphore governance.
