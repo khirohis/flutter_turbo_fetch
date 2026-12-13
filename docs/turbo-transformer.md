@@ -1,6 +1,6 @@
 # TurboTransformer & TurboOptions: Architecture & Usage Guide (`turbo-transformer.md`)
 
-This document provides architectural highlights, JSON usage examples, and conceptual sketches for `TurboTransformer` and `TurboOptions`, as specified in [`specs/architectures/dart-layer.md`](../specs/architectures/dart-layer.md).
+This document provides architectural highlights, JSON usage examples, configuration and tuning parameters, and conceptual sketches for `TurboTransformer` and `TurboOptions`, as specified in [`specs/architectures/dart-layer.md`](../specs/architectures/dart-layer.md).
 
 ---
 
@@ -83,17 +83,17 @@ final UserModel user = response.data!;
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `isolateThresholdBytes` | `int` | `24 * 1024` (24KB) | Payloads below this threshold are decoded synchronously on the Main Isolate (< 0.5 ms). Payloads at or above this threshold are dispatched to Worker Isolates via zero-copy `TransferableTypedData`. |
-| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore, preventing CPU thread starvation during 10–20x burst requests. |
+| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. |
+| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore (must be >= 1). |
 
 ### 3.2 Tuning for High-End Devices (Apple Silicon / Flagship Android)
 
 > [!TIP]
-> The default `24KB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KB–256KB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while preserving UI frame safety. See [Benchmark Results & Tuning Analysis](benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
+> The default `24KiB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KiB–256KiB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while preserving UI frame safety. See [Benchmark Results & Tuning Analysis](benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
 
 ```dart
 dio.transformer = TurboTransformer(
-  isolateThresholdBytes: 128 * 1024, // 128KB–256KB sweet spot on flagship devices
+  isolateThresholdBytes: 128 * 1024, // 128KiB–256KiB sweet spot on flagship devices
 );
 ```
 
