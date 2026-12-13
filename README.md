@@ -167,7 +167,7 @@ For in-depth architecture and design rationale, see the [docs/](https://github.c
 
 - [Design Rationale & Bottleneck Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/design-rationale.md): Technical justifications behind avoiding stream FFI, native JSON parsing, and persistent worker pools.
 - [Benchmark Results & Performance Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md): Cross-platform empirical measurements, split-pipeline analysis, and hardware evaluations on Android, iOS, Windows, and Linux.
-- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`, Windows `WinHTTP`), and debug-only local TLS recipes.
+- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific native client factory/configurator APIs, lifecycle contracts, and debug-only local TLS recipes.
 - [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md): Architecture overview, configuration parameters, high-end device tuning tips, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations.
 
 For internal development specifications and agent directives (maintained in Japanese), refer to [specs/](https://github.com/khirohis/flutter_turbo_fetch/tree/main/specs).

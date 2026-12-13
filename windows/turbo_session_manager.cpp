@@ -44,6 +44,11 @@ HINTERNET TurboSessionManager::EnsureSessionLocked(
       WinHttpSetOption(candidate, WINHTTP_OPTION_DECOMPRESSION,
                        &decompress_flags, sizeof(decompress_flags));
 
+      // Apply legacy default timeouts (60s resolve/connect, 30s send/receive)
+      // before invoking the session configurator so unset per-request timeouts
+      // preserve backward-compatible defaults while remaining overridable.
+      WinHttpSetTimeouts(candidate, 60000, 60000, 30000, 30000);
+
       const auto& entry = init_scope.entry();
       bool hook_ok = true;
       std::string hook_error;

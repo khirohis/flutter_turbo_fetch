@@ -16,7 +16,7 @@
 
 ### Shared Lifecycle & Safety Contracts
 
-- **Lazy initialization & startup registration**: Register once on startup before the first request (`Application.onCreate()` on Android; `AppDelegate.application(_:didFinishLaunchingWithOptions:)` before `super` on iOS; `MainFlutterWindow.awakeFromNib()` before creating `FlutterViewController` / registering plugins—or `AppDelegate.init()`—on macOS; `wWinMain()` or `FlutterWindow::OnCreate()` before `RegisterPlugins(...)` on Windows). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
+- **Lazy initialization & startup registration**: Register once on app startup before the first HTTP request (see each platform section below for the recommended startup hook). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
 - **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
 - **Client lifetime**: On Android and Darwin, detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the process-lifetime shared client/engine/session. On Windows, plugin teardown waits for in-flight workers and releases the WinHTTP handles, while keeping the registered configurators and one-way initialization lock for the process lifetime so recreated sessions automatically re-apply your configuration.
 
@@ -203,7 +203,7 @@ const TurboWinHttpStatus s2 = FlutterTurboFetchWinHttpSetRequestConfigurator(
 
 ### 5.2 Important Windows Contracts
 
-- **Independent slots & status codes (`TurboWinHttpStatus`)**: Both setters accept independent `user_data` pointers in any order, return `kTurboWinHttpInvalidArgument` for `(nullptr, non_null)`, and lock together as `kTurboWinHttpAlreadyInitialized` once the first session initialization starts or succeeds.
+- **Independent slots & status codes (`TurboWinHttpStatus`)**: Both setters accept independent `user_data` pointers in any order, return `kTurboWinHttpInvalidArgument` for `(nullptr, non_null)`, and lock together once the first session initialization starts or succeeds.
 - **Thread safety, ownership, & no exceptions**: Callbacks run on worker threads and **must be thread-safe**, **must not close the provided handle**, **must not throw C++ exceptions across the C ABI boundary**, and must keep `user_data` alive for the process lifetime.
 - **Per-request constraint precedence**: `TurboWinHttpRequestConfigurator` runs before plugin per-request constraints. Explicit Dio timeout phases override only those phases via `WINHTTP_OPTION_*_TIMEOUT` (unset phases inherit session defaults), `followRedirects: false` applies `WINHTTP_DISABLE_REDIRECTS`, and deprecated `allowBadCertificates: true` on HTTPS applies `WINHTTP_OPTION_SECURITY_FLAGS` afterward.
 

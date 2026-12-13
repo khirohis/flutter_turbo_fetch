@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <cwchar>
 #include <mutex>
@@ -102,69 +103,201 @@ bool QueryDwordOption(HINTERNET handle, DWORD option, DWORD* out_value) {
 
 TURBO_TEST(
     WinHttpConfigurator_SetBeforeInit_SupportsOverwriteAndIndependentNullReset) {
-  ScopedConfiguratorReset guard;
+  // Subcase A: Overwrite both slots, reset session slot to nullptr ->
+  // session hook is cleared while overwritten request hook still runs.
+  {
+    ScopedConfiguratorReset guard;
 
-  int session_ctx_1 = 1;
-  int session_ctx_2 = 2;
-  int request_ctx_1 = 10;
-  int request_ctx_2 = 20;
+    struct CallLog {
+      int session_calls = 0;
+      int request_calls = 0;
+      int last_request_tag = 0;
+    } log;
 
-  // Registration order is independent (request first, then session).
-  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
-                                 &NoOpRequestConfigurator, &request_ctx_1));
-  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
-                                 &NoOpSessionConfigurator, &session_ctx_1));
+    auto session_hook = [](TurboWinHttpHandle /*session_handle*/,
+                           void* user_data) -> bool {
+      ++static_cast<CallLog*>(user_data)->session_calls;
+      return true;
+    };
 
-  // Overwriting before first session creation is allowed.
-  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
-                                 &NoOpSessionConfigurator, &session_ctx_2));
-  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
-                                 &NoOpRequestConfigurator, &request_ctx_2));
+    struct TaggedRequestCtx {
+      CallLog* log = nullptr;
+      int tag = 0;
+    };
+    TaggedRequestCtx req_ctx_1{&log, 10};
+    TaggedRequestCtx req_ctx_2{&log, 20};
 
-  // Resetting one slot to nullptr does not affect the other slot.
-  ASSERT_EQ(kTurboWinHttpOk,
-            FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, nullptr));
+    auto request_hook = [](TurboWinHttpHandle /*request_handle*/,
+                           const TurboWinHttpRequestInfo* /*info*/,
+                           void* user_data) -> bool {
+      auto* ctx = static_cast<TaggedRequestCtx*>(user_data);
+      ++ctx->log->request_calls;
+      ctx->log->last_request_tag = ctx->tag;
+      return true;
+    };
 
-  auto req_entry = WinHttpConfiguratorRegistry::GetRequestConfigurator();
-  ASSERT_EQ(&NoOpRequestConfigurator, req_entry.fn);
-  ASSERT_EQ(static_cast<void*>(&request_ctx_2), req_entry.user_data);
+    // Registration order is independent (request first, then session).
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                   +request_hook, &req_ctx_1));
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +session_hook, &log));
 
-  // Resetting request slot independently leaves both unset.
-  ASSERT_EQ(kTurboWinHttpOk,
-            FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, nullptr));
-  req_entry = WinHttpConfiguratorRegistry::GetRequestConfigurator();
-  ASSERT_EQ(nullptr, req_entry.fn);
-  ASSERT_EQ(nullptr, req_entry.user_data);
+    // Overwriting before first session creation is allowed.
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                   +request_hook, &req_ctx_2));
+
+    // Resetting session slot independently leaves request slot intact.
+    ASSERT_EQ(kTurboWinHttpOk,
+              FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, nullptr));
+
+    TurboSessionManager manager;
+    auto conn = manager.AcquireConnection(L"example.com", 443);
+    ASSERT_NE(nullptr, conn);
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-subcase-a", "https://example.com/", "GET"),
+        &validated, &err_msg));
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_EQ(0, log.session_calls);
+    ASSERT_EQ(1, log.request_calls);
+    ASSERT_EQ(20, log.last_request_tag);
+    manager.Shutdown();
+  }
+
+  // Subcase B: Overwrite session slot, reset request slot to nullptr ->
+  // request hook is cleared while overwritten session hook still runs.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct CallLog {
+      int session_calls = 0;
+      int last_session_tag = 0;
+      int request_calls = 0;
+    } log;
+
+    struct TaggedSessionCtx {
+      CallLog* log = nullptr;
+      int tag = 0;
+    };
+    TaggedSessionCtx sess_ctx_1{&log, 1};
+    TaggedSessionCtx sess_ctx_2{&log, 2};
+
+    auto session_hook = [](TurboWinHttpHandle /*session_handle*/,
+                           void* user_data) -> bool {
+      auto* ctx = static_cast<TaggedSessionCtx*>(user_data);
+      ++ctx->log->session_calls;
+      ctx->log->last_session_tag = ctx->tag;
+      return true;
+    };
+    auto request_hook = [](TurboWinHttpHandle /*request_handle*/,
+                           const TurboWinHttpRequestInfo* /*info*/,
+                           void* user_data) -> bool {
+      ++static_cast<CallLog*>(user_data)->request_calls;
+      return true;
+    };
+
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +session_hook, &sess_ctx_1));
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                   +request_hook, &log));
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +session_hook, &sess_ctx_2));
+
+    // Resetting request slot independently leaves session slot intact.
+    ASSERT_EQ(kTurboWinHttpOk,
+              FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, nullptr));
+
+    TurboSessionManager manager;
+    auto conn = manager.AcquireConnection(L"example.com", 443);
+    ASSERT_NE(nullptr, conn);
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-subcase-b", "https://example.com/", "GET"),
+        &validated, &err_msg));
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_EQ(1, log.session_calls);
+    ASSERT_EQ(2, log.last_session_tag);
+    ASSERT_EQ(0, log.request_calls);
+    manager.Shutdown();
+  }
 }
 
 TURBO_TEST(
     WinHttpConfigurator_NullConfiguratorWithNonNullUserData_ReturnsInvalidArgument) {
   ScopedConfiguratorReset guard;
 
-  int dummy_ctx = 42;
+  struct CallCounts {
+    int session_calls = 0;
+    int request_calls = 0;
+  } counts;
+
+  auto session_hook = [](TurboWinHttpHandle /*session_handle*/,
+                         void* user_data) -> bool {
+    ++static_cast<CallCounts*>(user_data)->session_calls;
+    return true;
+  };
+  auto request_hook = [](TurboWinHttpHandle /*request_handle*/,
+                         const TurboWinHttpRequestInfo* /*info*/,
+                         void* user_data) -> bool {
+    ++static_cast<CallCounts*>(user_data)->request_calls;
+    return true;
+  };
+
   ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
-                                 &NoOpSessionConfigurator, &dummy_ctx));
+                                 +session_hook, &counts));
   ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
-                                 &NoOpRequestConfigurator, &dummy_ctx));
+                                 +request_hook, &counts));
 
   // Before initialization: nullptr configurator with non-null user_data must fail
-  // without clobbering existing registrations.
+  // without clobbering either existing registration.
   ASSERT_EQ(kTurboWinHttpInvalidArgument,
-            FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, &dummy_ctx));
+            FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, &counts));
   ASSERT_EQ(kTurboWinHttpInvalidArgument,
-            FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, &dummy_ctx));
+            FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, &counts));
 
-  auto req_entry = WinHttpConfiguratorRegistry::GetRequestConfigurator();
-  ASSERT_EQ(&NoOpRequestConfigurator, req_entry.fn);
-  ASSERT_EQ(static_cast<void*>(&dummy_ctx), req_entry.user_data);
+  // Verify both existing registrations remain active via real invocation.
+  TurboSessionManager manager;
+  auto conn = manager.AcquireConnection(L"example.com", 443);
+  ASSERT_NE(nullptr, conn);
+  HINTERNET raw_req = WinHttpOpenRequest(
+      conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+  ASSERT_NE(nullptr, raw_req);
+  ScopedWinHttpHandle req_guard(raw_req);
+
+  ValidatedWinHttpRequest validated;
+  std::string err_msg;
+  ASSERT_TRUE(ValidateWinHttpRequest(
+      MakeTestRequest("req-invalid-arg", "https://example.com/", "GET"),
+      &validated, &err_msg));
+  ASSERT_TRUE(
+      WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET").ok);
+  ASSERT_EQ(1, counts.session_calls);
+  ASSERT_EQ(1, counts.request_calls);
 
   // After initialization: invalid argument check still takes precedence.
-  TurboSessionManager manager;
-  ASSERT_NE(nullptr, manager.AcquireSession());
   ASSERT_EQ(kTurboWinHttpInvalidArgument,
-            FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, &dummy_ctx));
+            FlutterTurboFetchWinHttpSetSessionConfigurator(nullptr, &counts));
   ASSERT_EQ(kTurboWinHttpInvalidArgument,
-            FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, &dummy_ctx));
+            FlutterTurboFetchWinHttpSetRequestConfigurator(nullptr, &counts));
 
   manager.Shutdown();
 }
@@ -262,6 +395,19 @@ TURBO_TEST(
       QueryDwordOption(session2, WINHTTP_OPTION_CONNECT_TIMEOUT, &queried_timeout));
   ASSERT_EQ(static_cast<DWORD>(12345), queried_timeout);
 
+  // A separate TurboSessionManager instance (e.g., multi-window / re-attached
+  // plugin) must also receive the registered session configurator.
+  TurboSessionManager second_manager;
+  HINTERNET second_session = second_manager.AcquireSession();
+  ASSERT_NE(nullptr, second_session);
+  ASSERT_EQ(3, state.call_count.load());
+
+  queried_timeout = 0;
+  ASSERT_TRUE(QueryDwordOption(second_session, WINHTTP_OPTION_CONNECT_TIMEOUT,
+                               &queried_timeout));
+  ASSERT_EQ(static_cast<DWORD>(12345), queried_timeout);
+
+  second_manager.Shutdown();
   manager.Shutdown();
 }
 
@@ -379,9 +525,12 @@ TURBO_TEST(
     c->path_and_query =
         info->path_and_query != nullptr ? info->path_and_query : L"";
 
-    DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
-    return WinHttpSetOption(request_handle, WINHTTP_OPTION_SECURITY_FLAGS,
-                            &sec_flags, sizeof(sec_flags)) != FALSE;
+    if (info->is_https) {
+      DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+      return WinHttpSetOption(request_handle, WINHTTP_OPTION_SECURITY_FLAGS,
+                              &sec_flags, sizeof(sec_flags)) != FALSE;
+    }
+    return true;
   };
 
   ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
@@ -391,43 +540,105 @@ TURBO_TEST(
   auto conn = manager.AcquireConnection(L"example.com", 8443);
   ASSERT_NE(nullptr, conn);
 
-  HINTERNET raw_req =
-      WinHttpOpenRequest(conn->handle, L"POST", L"/v1/items?a=1", nullptr,
-                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                         WINHTTP_FLAG_SECURE);
-  ASSERT_NE(nullptr, raw_req);
-  ScopedWinHttpHandle req_guard(raw_req);
+  // Case 1: HTTPS standard method with explicit port and query string.
+  {
+    HINTERNET raw_req =
+        WinHttpOpenRequest(conn->handle, L"POST", L"/v1/items?a=1", nullptr,
+                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                           WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
 
-  ValidatedWinHttpRequest validated;
-  std::string err_msg;
-  ASSERT_TRUE(ValidateWinHttpRequest(
-      MakeTestRequest("req-info", "https://example.com:8443/v1/items?a=1",
-                      "POST", /*follow_redirects=*/true,
-                      /*allow_bad_certificates=*/false),
-      &validated, &err_msg));
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-info", "https://example.com:8443/v1/items?a=1",
+                        "POST", /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/false),
+        &validated, &err_msg));
 
-  auto outcome =
-      WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"POST");
-  ASSERT_TRUE(outcome.ok);
-  ASSERT_EQ(1, captured.call_count);
-  ASSERT_EQ(sizeof(TurboWinHttpRequestInfo), captured.struct_size);
-  ASSERT_TRUE(captured.host == L"example.com");
-  ASSERT_EQ(static_cast<uint16_t>(8443), captured.port);
-  ASSERT_TRUE(captured.is_https);
-  ASSERT_TRUE(captured.method == L"POST");
-  ASSERT_TRUE(captured.path_and_query == L"/v1/items?a=1");
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"POST");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_EQ(1, captured.call_count);
+    ASSERT_EQ(sizeof(TurboWinHttpRequestInfo), captured.struct_size);
+    ASSERT_TRUE(captured.host == L"example.com");
+    ASSERT_EQ(static_cast<uint16_t>(8443), captured.port);
+    ASSERT_TRUE(captured.is_https);
+    ASSERT_TRUE(captured.method == L"POST");
+    ASSERT_TRUE(captured.path_and_query == L"/v1/items?a=1");
 
-  // With allow_bad_certificates == false, hook's security flags must be preserved.
-  DWORD queried_sec_flags = 0;
-  ASSERT_TRUE(QueryDwordOption(raw_req, WINHTTP_OPTION_SECURITY_FLAGS,
-                               &queried_sec_flags));
-  ASSERT_TRUE((queried_sec_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA) != 0);
+    // With allow_bad_certificates == false, hook's security flags must be preserved.
+    DWORD queried_sec_flags = 0;
+    ASSERT_TRUE(QueryDwordOption(raw_req, WINHTTP_OPTION_SECURITY_FLAGS,
+                                 &queried_sec_flags));
+    ASSERT_TRUE((queried_sec_flags & SECURITY_FLAG_IGNORE_UNKNOWN_CA) != 0);
+  }
+
+  // Case 2: Plain HTTP with default port 80, custom HTTP method (heap-allocated
+  // wide string), and allow_bad_certificates == true (must safely ignore TLS
+  // security flags on non-HTTPS handles).
+  {
+    auto http_conn = manager.AcquireConnection(L"plain.example.com", 80);
+    ASSERT_NE(nullptr, http_conn);
+    HINTERNET raw_req = WinHttpOpenRequest(
+        http_conn->handle, L"M-SEARCH", L"/discover", nullptr,
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-http-custom", "http://plain.example.com/discover",
+                        "M-SEARCH", /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/true),
+        &validated, &err_msg));
+
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"M-SEARCH");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_EQ(2, captured.call_count);
+    ASSERT_EQ(sizeof(TurboWinHttpRequestInfo), captured.struct_size);
+    ASSERT_TRUE(captured.host == L"plain.example.com");
+    ASSERT_EQ(static_cast<uint16_t>(80), captured.port);
+    ASSERT_FALSE(captured.is_https);
+    ASSERT_TRUE(captured.method == L"M-SEARCH");
+    ASSERT_TRUE(captured.path_and_query == L"/discover");
+  }
 
   manager.Shutdown();
 }
 
 TURBO_TEST(
     WinHttpConfigurator_PrepareRequestHandle_RespectsSessionTimeoutsAndEnforcesPluginConstraints) {
+  // Case 0: Without any configurator, session applies backward-compatible
+  // default timeouts (60s resolve/connect, 30s send/receive).
+  {
+    ScopedConfiguratorReset guard;
+    TurboSessionManager default_manager;
+    HINTERNET default_session = default_manager.AcquireSession();
+    ASSERT_NE(nullptr, default_session);
+
+    DWORD resolve_ms = 0;
+    DWORD connect_ms = 0;
+    DWORD send_ms = 0;
+    DWORD receive_ms = 0;
+    ASSERT_TRUE(QueryDwordOption(default_session,
+                                 WINHTTP_OPTION_RESOLVE_TIMEOUT, &resolve_ms));
+    ASSERT_TRUE(QueryDwordOption(default_session,
+                                 WINHTTP_OPTION_CONNECT_TIMEOUT, &connect_ms));
+    ASSERT_TRUE(QueryDwordOption(default_session, WINHTTP_OPTION_SEND_TIMEOUT,
+                                 &send_ms));
+    ASSERT_TRUE(QueryDwordOption(default_session,
+                                 WINHTTP_OPTION_RECEIVE_TIMEOUT, &receive_ms));
+    ASSERT_EQ(static_cast<DWORD>(60000), resolve_ms);
+    ASSERT_EQ(static_cast<DWORD>(60000), connect_ms);
+    ASSERT_EQ(static_cast<DWORD>(30000), send_ms);
+    ASSERT_EQ(static_cast<DWORD>(30000), receive_ms);
+    default_manager.Shutdown();
+  }
+
   ScopedConfiguratorReset guard;
 
   // Configure session-level default timeouts.
@@ -552,6 +763,86 @@ TURBO_TEST(
     ASSERT_EQ(static_cast<DWORD>(33333), receive_ms);
   }
 
+  // Case 3: Only send_timeout_ms & receive_timeout_ms specified -> override
+  // those phases while leaving connect timeout untouched.
+  {
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-send-recv-timeout", "https://example.com/", "GET",
+                        /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/false,
+                        /*connect_timeout_ms=*/std::nullopt,
+                        /*send_timeout_ms=*/5555,
+                        /*receive_timeout_ms=*/6666),
+        &validated, &err_msg));
+
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+
+    DWORD connect_ms = 0;
+    DWORD send_ms = 0;
+    DWORD receive_ms = 0;
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_CONNECT_TIMEOUT, &connect_ms));
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_SEND_TIMEOUT, &send_ms));
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &receive_ms));
+    ASSERT_EQ(static_cast<DWORD>(9999), connect_ms);
+    ASSERT_EQ(static_cast<DWORD>(5555), send_ms);
+    ASSERT_EQ(static_cast<DWORD>(6666), receive_ms);
+  }
+
+  // Case 4: Clamping boundaries (negative/zero -> 0, > INT_MAX -> INT_MAX).
+  {
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-clamp-timeout", "https://example.com/", "GET",
+                        /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/false,
+                        /*connect_timeout_ms=*/-100,
+                        /*send_timeout_ms=*/0,
+                        /*receive_timeout_ms=*/static_cast<int64_t>(INT_MAX) +
+                            5000),
+        &validated, &err_msg));
+
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+
+    DWORD resolve_ms = 99;
+    DWORD connect_ms = 99;
+    DWORD send_ms = 99;
+    DWORD receive_ms = 0;
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_RESOLVE_TIMEOUT, &resolve_ms));
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_CONNECT_TIMEOUT, &connect_ms));
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_SEND_TIMEOUT, &send_ms));
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &receive_ms));
+    ASSERT_EQ(static_cast<DWORD>(0), resolve_ms);
+    ASSERT_EQ(static_cast<DWORD>(0), connect_ms);
+    ASSERT_EQ(static_cast<DWORD>(0), send_ms);
+    ASSERT_EQ(static_cast<DWORD>(INT_MAX), receive_ms);
+  }
+
   manager.Shutdown();
 }
 
@@ -594,6 +885,37 @@ TURBO_TEST(
     ASSERT_NE(nullptr, response.error_message());
     ASSERT_TRUE(WinHttpConfiguratorRegistry::IsInitialized());
   }
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_PreCancelledRequestContext_SkipsRequestConfiguratorAndReturnsCancel) {
+  ScopedConfiguratorReset guard;
+
+  std::atomic<int> req_hook_calls{0};
+  auto req_hook = [](TurboWinHttpHandle /*request_handle*/,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return true;
+  };
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &req_hook_calls));
+
+  ValidatedWinHttpRequest validated;
+  std::string err_msg;
+  ASSERT_TRUE(ValidateWinHttpRequest(
+      MakeTestRequest("req-precancel", "https://example.com/", "GET"),
+      &validated, &err_msg));
+
+  RequestContext ctx;
+  ctx.is_cancelled = true;
+
+  WinHttpTransport transport;
+  TurboHttpResponse response = transport.Execute(validated, ctx);
+  ASSERT_NE(nullptr, response.error_code());
+  ASSERT_EQ(std::string("cancel"), *response.error_code());
+  ASSERT_EQ(0, req_hook_calls.load());
+  transport.Shutdown();
 }
 
 }  // namespace test
