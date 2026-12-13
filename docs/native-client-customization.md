@@ -173,11 +173,12 @@ try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
 
 ---
 
-## 5. Migrating Off `allowBadCertificates` (Deprecated)
+## 5. Local Development (Self-Signed Certificates)
 
-`TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed once all platforms (including Windows and Linux) support native client factories. TLS trust and certificate verification belong in OS configuration or native client factories so insecure trust overrides can never leak into production builds.
+> [!NOTE]
+> `TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed once all platforms (including Windows and Linux) support native client factories. Migrate local development setups to the OS configuration or debug-only native factory recipes below.
 
-### Recommended Debug-Only Local Development Patterns
+TLS trust overrides for local development should be scoped strictly to debug builds so insecure verification can never leak into production releases:
 
 - **Android (works for both `OkHttp3` and `Cronet`)**:
   Configure Android's [Network Security Configuration](https://developer.android.com/privacy-and-security/security-config) with `<debug-overrides>` in `android/app/src/main/res/xml/network_security_config.xml` (referenced from `AndroidManifest.xml`):

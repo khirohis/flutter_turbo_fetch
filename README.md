@@ -115,13 +115,11 @@ Ensure internet permission is declared in `android/app/src/main/AndroidManifest.
 ```
 
 - **R8 / ProGuard**: Rules for `OkHttp3` are bundled automatically.
-- **Customizing OkHttp3 / Switching to Cronet**: Register `FlutterTurboFetchOkHttp.setClientFactory` (default `OkHttp3`), or opt in to `Cronet` at build time (`flutter_turbo_fetch.androidEngine=cronet` + `FlutterTurboFetchCronet.setEngineFactory`). See the [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md).
 
 ### iOS & macOS
 
 - **iOS**: No extra permissions are required for HTTPS. For local HTTP/self-signed testing, configure `NSAppTransportSecurity` (`NSAllowsLocalNetworking: true`) in `ios/Runner/Info.plist`.
 - **macOS**: When App Sandbox is enabled, add `<key>com.apple.security.network.client</key><true/>` to both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`.
-- **Customizing URLSession**: Register a `TurboURLSessionFactory` via `FlutterTurboFetchPlugin.setSessionFactory(_:)` in `AppDelegate` for certificate pinning, mTLS, proxies, or `URLSessionConfiguration` tuning. See the [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md).
 
 ### Windows
 
@@ -137,35 +135,12 @@ sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 
 ---
 
-## 🔧 Configuration & Tuning Parameters
+## 🔧 Configuration & Customization
 
-### `TurboHttpAdapter`
-
-Configured once on the `Dio` instance to manage transport security:
-
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development. Migrate to native client factories or OS configuration (see [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md)). Not supported with Android Cronet; will be removed once all platforms support native client factories. |
-
-### `TurboTransformer`
-
-Controls Isolate dispatching and thread concurrency:
-
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `isolateThresholdBytes` | `int` | `24 * 1024` (24KB) | Payloads below this threshold are decoded synchronously on the Main Isolate (< 0.5ms). Payloads at or above this threshold are dispatched to Worker Isolates via zero-copy `TransferableTypedData`. |
-| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent worker Isolates permitted by the internal semaphore, preventing CPU thread starvation during 10-20x burst requests. |
-
-> [!TIP]
-> **Performance Tuning for High-End Devices (Apple Silicon / Flagship Android)**:
->
-> The default `24KB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KB–256KB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while preserving UI frame safety. See [Benchmark Results & Tuning Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
->
-> ```dart
-> dio.transformer = TurboTransformer(
->   isolateThresholdBytes: 128 * 1024, // 128KB–256KB sweet spot on flagship devices
-> );
-> ```
+| Area | What You Can Customize | Guide |
+| :--- | :--- | :--- |
+| **Dart Layer (`TurboTransformer` / `TurboOptions`)** | Worker Isolate threshold (`isolateThresholdBytes`), concurrency limit (`maxConcurrentIsolates`), payload size guard (`maxResponseBytes`), and in-Isolate `mapper` pipelines | [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md) |
+| **Native Clients (Android / iOS & macOS)** | Android `OkHttp3` / opt-in `Cronet` engines and Darwin `URLSession` (`URLSessionConfiguration` & `URLAuthenticationChallenge`) for certificate pinning, mTLS, proxies, QUIC, or reusing app-shared clients *(replaces deprecated `allowBadCertificates`)* | [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md) |
 
 ---
 
@@ -191,8 +166,8 @@ For in-depth architecture and design rationale, see the [docs/](https://github.c
 
 - [Design Rationale & Bottleneck Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/design-rationale.md): Technical justifications behind avoiding stream FFI, native JSON parsing, and persistent worker pools.
 - [Benchmark Results & Performance Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md): Cross-platform empirical measurements, split-pipeline analysis, and hardware evaluations on Android, iOS, Windows, and Linux.
-- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`), and migration off `allowBadCertificates`.
-- [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md): Architecture overview, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations and semaphore governance.
+- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`), and debug-only local TLS recipes.
+- [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md): Architecture overview, configuration parameters, high-end device tuning tips, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations.
 
 For internal development specifications and agent directives (maintained in Japanese), refer to [specs/](https://github.com/khirohis/flutter_turbo_fetch/tree/main/specs).
 
