@@ -16,7 +16,7 @@
 
 ### Shared Lifecycle & Safety Contracts (Android & Darwin)
 
-- **Lazy initialization & startup registration**: Register once on startup (`Application.onCreate()` on Android, `AppDelegate` on iOS/macOS). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
+- **Lazy initialization & startup registration**: Register once on startup before the first request (`Application.onCreate()` on Android; `AppDelegate.application(_:didFinishLaunchingWithOptions:)` before `super` on iOS; `MainFlutterWindow.awakeFromNib()` before creating `FlutterViewController` / registering plugins—or `AppDelegate.init()`—on macOS). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
 - **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory or reset it to defaults by passing `null` / `nil`. Calling the setter **after** initialization throws (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin; runtime hot-swapping is not supported). If your factory throws during creation, the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
 - **Process-lifetime singleton**: Detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the shared client/engine/session, keeping app-shared clients and engine re-attach safe.
 
@@ -26,7 +26,7 @@
 
 When using the default `OkHttp3` engine, `flutter_turbo_fetch` exposes `OkHttpClient` transitively via Gradle `api` and passes a pre-configured `OkHttpClient.Builder` (HTTP/2 + HTTP/1.1, `ConnectionPool(16, 5 min)`, `Dispatcher(maxRequests = 64, maxRequestsPerHost = 32)`) to your factory, where you can also adjust supported HTTP protocol versions (HTTP/1.1 / HTTP/2).
 
-Per-request timeouts, redirect policy, and the deprecated `allowBadCertificates` flag are derived via `OkHttpClient.newBuilder()` (using a bounded cache), so derived clients inherit your TLS/pinning configuration and share the same `ConnectionPool` and `Dispatcher`.
+Per-request timeouts, redirect policy, and the deprecated `allowBadCertificates` flag are derived via `OkHttpClient.newBuilder()` (using a bounded cache), so derived clients inherit your TLS/pinning configuration and share the same `ConnectionPool` and `Dispatcher`. Note that Dio's `options.followRedirects` (default `true`) always overrides the factory client's redirect setting per request, whereas timeout values override only the phases explicitly set on the Dio request (falling back to the factory client's defaults when unset).
 
 ### 2.1 Customizing or Sharing `OkHttpClient`
 
@@ -71,11 +71,11 @@ flutter_turbo_fetch.androidEngine=cronet
 
 `flutter_turbo_fetch` depends only on the Cronet API artifact (`org.chromium.net:cronet-api`, exposed transitively via Gradle `api`). Add your chosen provider in `android/app/build.gradle(.kts)`:
 
-- **Google Play Services (minimal APK size, recommended)**:
+- **Google Play Services (minimal APK size, recommended for GMS devices)**:
   - `implementation("com.google.android.gms:play-services-cronet:<version>")`
-  - Call `CronetProviderInstaller.installProvider(context)` on app startup before making requests.
+  - Call `CronetProviderInstaller.installProvider(context)` on app startup and wait for its asynchronous `Task` to complete before issuing requests (requires Google Play Services).
 - **Standalone Embedded (works without GMS, larger APK size)**:
-  - `implementation("org.chromium.net:cronet-embedded:<version>")` (or `cronet-bundled` for newer `500.x` artifacts).
+  - `implementation("org.chromium.net:cronet-embedded:<version>")` (or `cronet-bundled` for newer `500.x` artifacts). Use this if your app targets devices without Google Play Services.
 
 ### 3.2 Customizing `CronetEngine` (`FlutterTurboFetchCronet.setEngineFactory`)
 
@@ -137,7 +137,10 @@ struct MySessionFactory: TurboURLSessionFactory {
   }
 }
 
-// Call once in AppDelegate (before the first HTTP request):
+// Call once before the first HTTP request:
+// - iOS: AppDelegate.application(_:didFinishLaunchingWithOptions:) (before calling super)
+// - macOS: MainFlutterWindow.awakeFromNib() (before FlutterViewController / RegisterGeneratedPlugins)
+//          or AppDelegate.init()
 do {
   try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
 } catch {

@@ -12,7 +12,7 @@ A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 ## ✨ Features
 
 - **Native HTTP/2 Batch Reception**: Zero per-chunk FFI overhead via OS-level buffering (OkHttp3 / Cronet, URLSession, WinHTTP, & libcurl).
-- **Non-Blocking UI Thread**: Eliminates jank on large payloads (>= 24KB) through zero-copy `TransferableTypedData` offloading.
+- **Non-Blocking UI Thread**: Eliminates jank on large payloads (>= 24KiB) through zero-copy `TransferableTypedData` offloading.
 - **In-Worker Model Mapping**: Directly parses and instantiates domain models inside worker Isolates.
 - **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s.
 - **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`) and iOS/macOS (`URLSession`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
@@ -63,7 +63,7 @@ dependencies:
 
 Configure a single `Dio` instance once at application startup.
 
-`TurboOptions` inherits Dio's standard `responseType = ResponseType.json` default. By passing `mapper`, JSON decoding and domain model instantiation (`.fromJson`) execute **entirely inside a Worker Isolate** for payloads >= 24KB, returning typed objects to the UI thread in `O(1)`:
+`TurboOptions` inherits Dio's standard `responseType = ResponseType.json` default. By passing `mapper`, JSON decoding and domain model instantiation (`.fromJson`) execute **entirely inside a Worker Isolate** for payloads >= 24KiB, returning typed objects to the UI thread in `O(1)`:
 
 ```dart
 import 'package:dio/dio.dart';
@@ -99,8 +99,9 @@ print('User: ${user.name}');
 >
 > - **In-Isolate Mapper**: To run inside worker Isolates, `mapper` should be a top-level function, `static` method, or pure closure without capturing external mutable state.
 > - **Typed Factories**: Use `TurboOptions.json`, `TurboOptions.bytes`, or `TurboOptions.plain` to automatically bind `responseType` and type `mapper` parameters (e.g. `Uint8List` for Protobuf/FlatBuffers).
-> - **Defensive Payload Guard**: Terminate oversized responses early with `TurboOptions(maxResponseBytes: 10 * 1024 * 1024)`.
-> - **Standard Dio Features**: Fully supports Dio's `CancelToken`, `sendTimeout`, and `receiveTimeout`.
+> - **Defensive Payload Guard**: Terminate oversized responses early with `TurboOptions(maxResponseBytes: 10 * 1024 * 1024)` (throws `DioExceptionType.unknown` when exceeded).
+> - **Standard Dio Features**: Supports Dio's `CancelToken`, `connectTimeout`, `sendTimeout`, `receiveTimeout`, and `followRedirects`.
+> - **When Not to Use**: Because responses are buffered natively in full before returning (even for `ResponseType.stream`), use a separate `Dio` instance with standard `IOHttpClientAdapter` for SSE / infinite streams or very large file downloads requiring incremental `onReceiveProgress`.
 
 ---
 
@@ -114,7 +115,7 @@ Ensure internet permission is declared in `android/app/src/main/AndroidManifest.
 <uses-permission android:name="android.permission.INTERNET" />
 ```
 
-- **R8 / ProGuard**: Rules for `OkHttp3` are bundled automatically.
+- **R8 / ProGuard**: Rules for `OkHttp3` (and Cronet providers) are bundled automatically.
 
 ### iOS & macOS
 
@@ -156,7 +157,7 @@ To view full empirical metrics or run benchmarks locally:
 
 - **Cross-Platform Summary**: See [Benchmark Results & Performance Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md) for side-by-side results across [Android (`OkHttp3` & `Cronet`)](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmarks/android.md), [iOS](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmarks/ios.md), [Windows](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmarks/windows.md), and [Linux](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmarks/linux.md).
 - **Microbenchmarks**: Run `flutter test test/turbo_benchmark_test.dart`
-- **End-to-End Suite**: Uses a local Node.js HTTP/2 TLS mock server (`allowBadCertificates: true`, or Android Network Security Config for Cronet). See [`example/`](https://github.com/khirohis/flutter_turbo_fetch/tree/main/example) for server and app setup.
+- **End-to-End Suite**: Uses a local Node.js HTTP/2 TLS mock server (`allowBadCertificates: true`, or Android Network Security Config for Cronet). See [`example/server/README.md`](https://github.com/khirohis/flutter_turbo_fetch/blob/main/example/server/README.md) for mock server setup and [`example/`](https://github.com/khirohis/flutter_turbo_fetch/tree/main/example) for sample app integration.
 
 ---
 
