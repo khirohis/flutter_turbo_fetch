@@ -5,12 +5,13 @@ import XCTest
 @testable import flutter_turbo_fetch
 
 final class TurboSessionManagerTest: XCTestCase {
-  func testAcquireSession_reusesSingleSharedSessionWithCachelessConfigAndConcurrentQueue() {
+  func testAcquireSession_reusesSingleSharedSessionWithCachelessConfigAndConcurrentQueue() throws {
     let manager = TurboSessionManager()
-    defer { manager.shutdown() }
+    defer { manager.resetForTesting() }
 
-    let session1 = manager.acquireSession()
-    XCTAssertFalse(manager.isShutdown)
+    XCTAssertFalse(manager.isInitialized)
+    let session1 = try manager.acquireSession()
+    XCTAssertTrue(manager.isInitialized)
     XCTAssertEqual(
       URLSessionConfiguration.default.httpMaximumConnectionsPerHost,
       session1.configuration.httpMaximumConnectionsPerHost
@@ -35,7 +36,7 @@ final class TurboSessionManagerTest: XCTestCase {
     )
 
     // Repeated acquisition reuses the same URLSession instance
-    let session2 = manager.acquireSession()
+    let session2 = try manager.acquireSession()
     XCTAssertTrue(session1 === session2)
   }
 
@@ -142,76 +143,265 @@ final class TurboSessionManagerTest: XCTestCase {
     XCTAssertEqual(750, snap2?.timedOutTimeoutMs)
   }
 
-  func testAcquireSession_recoversAfterShutdown() {
+  func testSetSessionFactory_customizesDefaultEphemeralConfigurationInPlace() throws {
+    final class CustomizingFactory: TurboURLSessionFactory {
+      var receivedUrlCacheWasNil = false
+      var receivedCachePolicy: URLRequest.CachePolicy?
+      var receivedShouldSetCookies = true
+      var receivedCookieStorageWasNil = false
+      var receivedCredentialStorageWasNil = false
+
+      func configure(_ configuration: URLSessionConfiguration) {
+        receivedUrlCacheWasNil = (configuration.urlCache == nil)
+        receivedCachePolicy = configuration.requestCachePolicy
+        receivedShouldSetCookies = configuration.httpShouldSetCookies
+        receivedCookieStorageWasNil = (configuration.httpCookieStorage == nil)
+        receivedCredentialStorageWasNil = (configuration.urlCredentialStorage == nil)
+
+        configuration.httpAdditionalHeaders = ["X-Custom-Agent": "turbo-test"]
+        configuration.httpMaximumConnectionsPerHost = 12
+      }
+    }
+
     let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
 
-    let initialSession = manager.acquireSession()
-    XCTAssertFalse(manager.isShutdown)
+    let factory = CustomizingFactory()
+    try manager.setSessionFactory(factory)
+    XCTAssertFalse(manager.isInitialized)
 
-    manager.shutdown()
-    XCTAssertTrue(manager.isShutdown)
+    let session = try manager.acquireSession()
+    XCTAssertTrue(manager.isInitialized)
+    XCTAssertTrue(factory.receivedUrlCacheWasNil)
+    XCTAssertEqual(.reloadIgnoringLocalCacheData, factory.receivedCachePolicy)
+    XCTAssertFalse(factory.receivedShouldSetCookies)
+    XCTAssertTrue(factory.receivedCookieStorageWasNil)
+    XCTAssertTrue(factory.receivedCredentialStorageWasNil)
 
-    // Re-acquiring after shutdown creates a fresh URLSession instance
-    let recoveredSession = manager.acquireSession()
-    XCTAssertFalse(initialSession === recoveredSession)
-    XCTAssertFalse(manager.isShutdown)
-
-    manager.shutdown()
+    // Customized fields are reflected while untouched defaults remain intact
+    XCTAssertEqual(
+      "turbo-test",
+      session.configuration.httpAdditionalHeaders?["X-Custom-Agent"] as? String
+    )
+    XCTAssertEqual(12, session.configuration.httpMaximumConnectionsPerHost)
+    XCTAssertNil(session.configuration.urlCache)
+    XCTAssertFalse(session.configuration.httpShouldSetCookies)
   }
 
-  func testRegisterTask_withStaleGenerationAfterShutdown_isRejected() {
+  func testAcquireSession_whenConfigureThrows_keepsUninitializedAndAllowsRecovery() throws {
+    enum TestFactoryError: Error, Equatable {
+      case certificateLoadFailed
+    }
+
+    struct FailingFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) throws {
+        throw TestFactoryError.certificateLoadFailed
+      }
+    }
+
+    struct SucceedingFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.httpAdditionalHeaders = ["X-Recovered": "yes"]
+      }
+    }
+
     let manager = TurboSessionManager()
-    defer { manager.shutdown() }
+    defer { manager.resetForTesting() }
 
-    let (session1, gen1) = manager.acquireSessionWithGeneration()
-    let staleTask = session1.dataTask(with: URL(string: "https://example.com/stale")!)
-
-    // Shutdown advances generation and invalidates session1
-    manager.shutdown()
-
-    let staleContext = TurboTaskContext(
-      followRedirects: true,
-      allowBadCertificates: false,
-      hasRequestBody: false
-    )
+    try manager.setSessionFactory(FailingFactory())
+    XCTAssertThrowsError(try manager.acquireSession()) { error in
+      XCTAssertEqual(TestFactoryError.certificateLoadFailed, error as? TestFactoryError)
+    }
     XCTAssertFalse(
-      manager.registerTask(task: staleTask, context: staleContext, expectedGeneration: gen1),
-      "Registering a task from a pre-shutdown generation must be rejected"
+      manager.isInitialized,
+      "Failed configure(_:) must leave the session uninitialized"
     )
-    XCTAssertNil(manager.removeTask(for: staleTask))
-    staleTask.cancel()
 
-    // New session generation accepts registration normally
-    let (session2, gen2) = manager.acquireSessionWithGeneration()
-    XCTAssertNotEqual(gen1, gen2)
-    let freshTask = session2.dataTask(with: URL(string: "https://example.com/fresh")!)
-    let freshContext = TurboTaskContext(
-      followRedirects: true,
-      allowBadCertificates: false,
-      hasRequestBody: false
+    // Re-registering a working factory after a failed initialization must succeed
+    try manager.setSessionFactory(SucceedingFactory())
+    let session = try manager.acquireSession()
+    XCTAssertTrue(manager.isInitialized)
+    XCTAssertEqual("yes", session.configuration.httpAdditionalHeaders?["X-Recovered"] as? String)
+  }
+
+  func testAcquireSession_reentrantSetSessionFactoryInsideConfigure_throwsAlreadyInitializedWithoutDeadlock() throws {
+    final class ReentrantFactory: TurboURLSessionFactory {
+      unowned let manager: TurboSessionManager
+      var reentrantError: Error?
+
+      init(manager: TurboSessionManager) {
+        self.manager = manager
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) {
+        do {
+          try manager.setSessionFactory(nil)
+        } catch {
+          reentrantError = error
+        }
+      }
+    }
+
+    let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
+
+    let factory = ReentrantFactory(manager: manager)
+    try manager.setSessionFactory(factory)
+
+    _ = try manager.acquireSession()
+    XCTAssertEqual(
+      TurboSessionFactoryError.alreadyInitialized,
+      factory.reentrantError as? TurboSessionFactoryError
     )
-    XCTAssertTrue(
-      manager.registerTask(task: freshTask, context: freshContext, expectedGeneration: gen2)
+  }
+
+  func testAcquireSession_concurrentFirstAccess_invokesConfigureExactlyOnce() throws {
+    final class CountingFactory: TurboURLSessionFactory {
+      private let lock = NSLock()
+      private var _count = 0
+
+      var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _count
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) {
+        lock.lock()
+        _count += 1
+        lock.unlock()
+      }
+    }
+
+    let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
+
+    let factory = CountingFactory()
+    try manager.setSessionFactory(factory)
+
+    let workerCount = 8
+    let concurrentQueue = DispatchQueue(
+      label: "test.flutter_turbo_fetch.concurrent_init",
+      attributes: .concurrent
     )
-    XCTAssertNotNil(manager.removeTask(for: freshTask))
-    freshTask.cancel()
+    let readySemaphore = DispatchSemaphore(value: 0)
+    let startGate = DispatchSemaphore(value: 0)
+    let doneGroup = DispatchGroup()
+
+    let sessionsLock = NSLock()
+    var acquiredSessions: [URLSession] = []
+    var releasedWorkers = 0
+    defer {
+      while releasedWorkers < workerCount {
+        startGate.signal()
+        releasedWorkers += 1
+      }
+    }
+
+    for _ in 0..<workerCount {
+      doneGroup.enter()
+      concurrentQueue.async {
+        readySemaphore.signal()
+        startGate.wait()
+        if let session = try? manager.acquireSession() {
+          sessionsLock.lock()
+          acquiredSessions.append(session)
+          sessionsLock.unlock()
+        }
+        doneGroup.leave()
+      }
+    }
+
+    for _ in 0..<workerCount {
+      XCTAssertEqual(.success, readySemaphore.wait(timeout: .now() + 5.0))
+    }
+    while releasedWorkers < workerCount {
+      startGate.signal()
+      releasedWorkers += 1
+    }
+    XCTAssertEqual(.success, doneGroup.wait(timeout: .now() + 5.0))
+
+    XCTAssertEqual(1, factory.count, "configure(_:) must run strictly once under concurrent first access")
+    XCTAssertEqual(workerCount, acquiredSessions.count)
+    let first = try XCTUnwrap(acquiredSessions.first)
+    for session in acquiredSessions {
+      XCTAssertTrue(first === session, "All callers must receive the single shared URLSession")
+    }
+  }
+
+  func testAcquireSession_wiresRegisteredFactoryToSessionDelegateForAuthChallenges() throws {
+    final class WiredChallengeFactory: TurboURLSessionFactory {
+      var challengeCount = 0
+
+      func handleAuthenticationChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        for task: URLSessionTask,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+      ) {
+        challengeCount += 1
+        completionHandler(.cancelAuthenticationChallenge, nil)
+      }
+    }
+
+    let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
+
+    let factory = WiredChallengeFactory()
+    try manager.setSessionFactory(factory)
+
+    let session = try manager.acquireSession()
+    let taskDelegate = try XCTUnwrap(session.delegate as? URLSessionTaskDelegate)
+
+    let url = URL(string: "https://test.example.local/wired")!
+    let task = session.dataTask(with: url)
+    defer { task.cancel() }
+
+    let serverTrust = try createTestServerTrust(host: "test.example.local")
+    let protectionSpace = StubURLProtectionSpace(
+      host: "test.example.local",
+      port: 443,
+      protocol: NSURLProtectionSpaceHTTPS,
+      realm: nil,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      serverTrust: serverTrust
+    )
+    let challenge = URLAuthenticationChallenge(
+      protectionSpace: protectionSpace,
+      proposedCredential: nil,
+      previousFailureCount: 0,
+      failureResponse: nil,
+      error: nil,
+      sender: StubAuthenticationChallengeSender()
+    )
+
+    let exp = expectation(description: "Wired session delegate handles challenge via factory")
+    var capturedDisposition: URLSession.AuthChallengeDisposition?
+    taskDelegate.urlSession?(session, task: task, didReceive: challenge) { disposition, _ in
+      capturedDisposition = disposition
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 1.0)
+
+    XCTAssertEqual(1, factory.challengeCount)
+    XCTAssertEqual(.cancelAuthenticationChallenge, capturedDisposition)
   }
 
   func testTaskContext_usesObjectIdentifierToPreventCrossSessionTaskIdCollision() {
-    let manager = TurboSessionManager()
-    defer { manager.shutdown() }
+    let delegate = TurboSessionTaskDelegate()
+    let sessionA = URLSession(configuration: .ephemeral)
+    let sessionB = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      sessionA.invalidateAndCancel()
+      sessionB.invalidateAndCancel()
+    }
 
     let url = URL(string: "https://example.com/test")!
-    let sessionA = manager.acquireSession()
     let taskA = sessionA.dataTask(with: url)
-
-    // Recreating URLSession after shutdown yields a new session whose first task also gets taskIdentifier == 1
-    manager.shutdown()
-    let sessionB = manager.acquireSession()
     let taskB = sessionB.dataTask(with: url)
     XCTAssertEqual(taskA.taskIdentifier, taskB.taskIdentifier)
 
-    manager.registerTask(
+    delegate.registerTask(
       task: taskA,
       followRedirects: false,
       allowBadCertificates: false,
@@ -220,7 +410,7 @@ final class TurboSessionManagerTest: XCTestCase {
       sendTimeoutMs: nil,
       receiveTimeoutMs: nil
     )
-    manager.registerTask(
+    delegate.registerTask(
       task: taskB,
       followRedirects: true,
       allowBadCertificates: true,
@@ -230,8 +420,8 @@ final class TurboSessionManagerTest: XCTestCase {
       receiveTimeoutMs: nil
     )
 
-    let contextA = manager.removeTask(for: taskA)
-    let contextB = manager.removeTask(for: taskB)
+    let contextA = delegate.removeTask(for: taskA)
+    let contextB = delegate.removeTask(for: taskB)
 
     XCTAssertNotNil(contextA)
     XCTAssertNotNil(contextB)
@@ -505,6 +695,175 @@ final class TurboSessionManagerTest: XCTestCase {
 
     allowTask.cancel()
     strictTask.cancel()
+    unregisteredTask.cancel()
+  }
+
+  func testDelegate_didReceiveChallenge_delegatesToCustomFactoryAndPrioritizesDeprecatedAllowBadCertificates() throws {
+    final class CustomChallengeFactory: TurboURLSessionFactory {
+      var callCount = 0
+      var lastMethod: String?
+      var lastTask: URLSessionTask?
+      var dispositionToReturn: URLSession.AuthChallengeDisposition = .cancelAuthenticationChallenge
+      var credentialToReturn: URLCredential?
+
+      func handleAuthenticationChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        for task: URLSessionTask,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+      ) {
+        callCount += 1
+        lastMethod = challenge.protectionSpace.authenticationMethod
+        lastTask = task
+        completionHandler(dispositionToReturn, credentialToReturn)
+      }
+    }
+
+    let factory = CustomChallengeFactory()
+    let delegate = TurboSessionTaskDelegate(sessionFactory: factory)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let url = URL(string: "https://test.example.local/pinning")!
+    let serverTrust = try createTestServerTrust(host: "test.example.local")
+    let challengeSender = StubAuthenticationChallengeSender()
+
+    func evaluateChallenge(
+      on targetDelegate: TurboSessionTaskDelegate,
+      task: URLSessionTask,
+      authenticationMethod: String,
+      trust: SecTrust?
+    ) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+      let protectionSpace = StubURLProtectionSpace(
+        host: "test.example.local",
+        port: 443,
+        protocol: NSURLProtectionSpaceHTTPS,
+        realm: nil,
+        authenticationMethod: authenticationMethod,
+        serverTrust: trust
+      )
+      let challenge = URLAuthenticationChallenge(
+        protectionSpace: protectionSpace,
+        proposedCredential: nil,
+        previousFailureCount: 0,
+        failureResponse: nil,
+        error: nil,
+        sender: challengeSender
+      )
+      let exp = expectation(description: "Custom auth challenge completion invoked")
+      var capturedDisposition: URLSession.AuthChallengeDisposition?
+      var capturedCredential: URLCredential?
+      var completions = 0
+      targetDelegate.urlSession(session, task: task, didReceive: challenge) { disposition, credential in
+        completions += 1
+        capturedDisposition = disposition
+        capturedCredential = credential
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 1.0)
+      XCTAssertEqual(1, completions, "Challenge completion handler must be called once")
+      return (capturedDisposition!, capturedCredential)
+    }
+
+    // 1. allowBadCertificates = false + ServerTrust -> delegates to factory
+    let strictTask = session.dataTask(with: url)
+    delegate.registerTask(
+      task: strictTask,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false,
+      connectTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: nil
+    )
+    let strictResult = evaluateChallenge(
+      on: delegate,
+      task: strictTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: serverTrust
+    )
+    XCTAssertEqual(.cancelAuthenticationChallenge, strictResult.0)
+    XCTAssertNil(strictResult.1)
+    XCTAssertEqual(1, factory.callCount)
+    XCTAssertEqual(NSURLAuthenticationMethodServerTrust, factory.lastMethod)
+    XCTAssertTrue(factory.lastTask === strictTask)
+
+    // 2. Deprecated allowBadCertificates = true + ServerTrust + non-nil SecTrust -> prioritizes .useCredential
+    let allowTask = session.dataTask(with: url)
+    delegate.registerTask(
+      task: allowTask,
+      followRedirects: true,
+      allowBadCertificates: true,
+      hasRequestBody: false,
+      connectTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: nil
+    )
+    let allowResult = evaluateChallenge(
+      on: delegate,
+      task: allowTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: serverTrust
+    )
+    XCTAssertEqual(.useCredential, allowResult.0)
+    XCTAssertNotNil(allowResult.1)
+    XCTAssertEqual(1, factory.callCount, "Deprecated allowBadCertificates must bypass factory for ServerTrust")
+
+    // 3. allowBadCertificates = true + non-ServerTrust method -> delegates to factory
+    let basicCredential = URLCredential(user: "user", password: "secret", persistence: .none)
+    factory.dispositionToReturn = .useCredential
+    factory.credentialToReturn = basicCredential
+    let basicResult = evaluateChallenge(
+      on: delegate,
+      task: allowTask,
+      authenticationMethod: NSURLAuthenticationMethodHTTPBasic,
+      trust: nil
+    )
+    XCTAssertEqual(.useCredential, basicResult.0)
+    XCTAssertEqual(basicCredential, basicResult.1)
+    XCTAssertEqual(2, factory.callCount)
+    XCTAssertEqual(NSURLAuthenticationMethodHTTPBasic, factory.lastMethod)
+
+    // 4. allowBadCertificates = true + ServerTrust + nil SecTrust -> delegates to factory
+    factory.dispositionToReturn = .rejectProtectionSpace
+    factory.credentialToReturn = nil
+    let nilTrustResult = evaluateChallenge(
+      on: delegate,
+      task: allowTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: nil
+    )
+    XCTAssertEqual(.rejectProtectionSpace, nilTrustResult.0)
+    XCTAssertEqual(3, factory.callCount)
+
+    // 5. Unregistered task -> delegates to factory
+    factory.dispositionToReturn = .cancelAuthenticationChallenge
+    let unregisteredTask = session.dataTask(with: url)
+    let unregisteredResult = evaluateChallenge(
+      on: delegate,
+      task: unregisteredTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: serverTrust
+    )
+    XCTAssertEqual(.cancelAuthenticationChallenge, unregisteredResult.0)
+    XCTAssertEqual(4, factory.callCount)
+
+    // 6. Factory relying on default protocol extension -> .performDefaultHandling
+    struct DefaultChallengeFactory: TurboURLSessionFactory {}
+    let defaultFactoryDelegate = TurboSessionTaskDelegate(sessionFactory: DefaultChallengeFactory())
+    let defaultResult = evaluateChallenge(
+      on: defaultFactoryDelegate,
+      task: strictTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: serverTrust
+    )
+    XCTAssertEqual(.performDefaultHandling, defaultResult.0)
+    XCTAssertNil(defaultResult.1)
+
+    strictTask.cancel()
+    allowTask.cancel()
     unregisteredTask.cancel()
   }
 
@@ -876,7 +1235,7 @@ final class TurboSessionManagerTest: XCTestCase {
   }
 }
 
-private final class StubURLProtectionSpace: URLProtectionSpace {
+internal final class StubURLProtectionSpace: URLProtectionSpace {
   private let stubServerTrust: SecTrust?
 
   init(
@@ -910,7 +1269,7 @@ private final class StubURLProtectionSpace: URLProtectionSpace {
   }
 }
 
-private final class StubAuthenticationChallengeSender: NSObject, URLAuthenticationChallengeSender {
+internal final class StubAuthenticationChallengeSender: NSObject, URLAuthenticationChallengeSender {
   func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
   func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
   func cancel(_ challenge: URLAuthenticationChallenge) {}
@@ -987,32 +1346,6 @@ internal final class FakeTurboTimerScheduler: TurboTimerScheduler {
   }
 }
 
-private extension TurboSessionManager {
-  @discardableResult
-  func registerTask(
-    task: URLSessionTask,
-    followRedirects: Bool,
-    allowBadCertificates: Bool,
-    hasRequestBody: Bool,
-    connectTimeoutMs: Int64?,
-    sendTimeoutMs: Int64?,
-    receiveTimeoutMs: Int64?
-  ) -> TurboTaskContext {
-    let (_, generation) = acquireSessionWithGeneration()
-    let context = TurboTaskContext(
-      followRedirects: followRedirects,
-      allowBadCertificates: allowBadCertificates,
-      hasRequestBody: hasRequestBody,
-      connectTimeoutMs: connectTimeoutMs,
-      sendTimeoutMs: sendTimeoutMs,
-      receiveTimeoutMs: receiveTimeoutMs,
-      timerScheduler: timerScheduler
-    )
-    _ = registerTask(task: task, context: context, expectedGeneration: generation)
-    return context
-  }
-}
-
 private extension TurboSessionTaskDelegate {
   @discardableResult
   func registerTask(
@@ -1033,7 +1366,7 @@ private extension TurboSessionTaskDelegate {
       receiveTimeoutMs: receiveTimeoutMs,
       timerScheduler: timerScheduler
     )
-    _ = registerTask(task: task, context: context, expectedGeneration: currentGeneration)
+    registerTask(task: task, context: context)
     return context
   }
 }

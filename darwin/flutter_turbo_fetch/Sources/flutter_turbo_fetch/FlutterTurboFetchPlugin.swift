@@ -20,6 +20,16 @@ public class FlutterTurboFetchPlugin: NSObject, FlutterPlugin, TurboFetchHostApi
     super.init()
   }
 
+  /// Registers (or clears with `nil`) the factory used to customize the process-wide `URLSession`.
+  ///
+  /// Must be called before the shared `URLSession` is lazily initialized on the first request.
+  ///
+  /// - Throws: `TurboSessionFactoryError.alreadyInitialized` if the shared `URLSession` has
+  ///   already been initialized.
+  public static func setSessionFactory(_ factory: TurboURLSessionFactory?) throws {
+    try TurboSessionManager.shared.setSessionFactory(factory)
+  }
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let instance = FlutterTurboFetchPlugin()
     TurboFetchHostApiSetup.setUp(binaryMessenger: messenger(from: registrar), api: instance)

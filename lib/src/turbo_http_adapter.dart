@@ -28,7 +28,8 @@ class TurboHttpAdapter implements HttpClientAdapter {
   /// Whether to allow self-signed or invalid certificates for local testing (default: false).
   @Deprecated(
     'Configure TLS/certificate verification via native client factories '
-    '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android) or OS '
+    '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
+    'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS) or OS '
     'configuration (such as Android Network Security Config). '
     'This parameter will be removed once all platforms support native client factories.',
   )
@@ -37,7 +38,8 @@ class TurboHttpAdapter implements HttpClientAdapter {
   TurboHttpAdapter({
     @Deprecated(
       'Configure TLS/certificate verification via native client factories '
-      '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android) or OS '
+      '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
+      'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS) or OS '
       'configuration (such as Android Network Security Config). '
       'This parameter will be removed once all platforms support native client factories.',
     )

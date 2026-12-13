@@ -9,8 +9,27 @@ import XCTest
 @testable import flutter_turbo_fetch
 
 final class TurboHttpExecutorTest: XCTestCase {
+  private struct MockProtocolSessionFactory: TurboURLSessionFactory {
+    func configure(_ configuration: URLSessionConfiguration) {
+      configuration.protocolClasses = [MockURLProtocol.self]
+    }
+  }
+
+  private var createdSessionManagers: [TurboSessionManager] = []
+
+  override func setUp() {
+    super.setUp()
+    MockURLProtocol.setHandler(nil)
+    TurboSessionManager.resetSharedForTesting()
+  }
+
   override func tearDown() {
     MockURLProtocol.setHandler(nil)
+    for manager in createdSessionManagers {
+      manager.resetForTesting()
+    }
+    createdSessionManagers.removeAll()
+    TurboSessionManager.resetSharedForTesting()
     super.tearDown()
   }
 
@@ -45,17 +64,9 @@ final class TurboHttpExecutorTest: XCTestCase {
     handler: @escaping (URLRequest) throws -> (URLResponse, Data?)
   ) -> TurboHttpExecutor {
     MockURLProtocol.setHandler(handler)
-    let sessionManager = TurboSessionManager(
-      sessionFactory: { delegate in
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [MockURLProtocol.self]
-        let callbackQueue = OperationQueue()
-        callbackQueue.name = "test.flutter_turbo_fetch.mock_session"
-        callbackQueue.maxConcurrentOperationCount = 4
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: callbackQueue)
-      },
-      timerScheduler: timerScheduler
-    )
+    let sessionManager = TurboSessionManager(timerScheduler: timerScheduler)
+    try! sessionManager.setSessionFactory(MockProtocolSessionFactory())
+    createdSessionManagers.append(sessionManager)
     return TurboHttpExecutor(sessionManager: sessionManager)
   }
 
@@ -461,6 +472,10 @@ final class TurboHttpExecutorTest: XCTestCase {
       request: createRequest(url: "https://")
     )
     XCTAssertEqual("connectionError", emptyHostResponse.errorCode)
+    XCTAssertFalse(
+      TurboSessionManager.shared.isInitialized,
+      "Pre-validation URL failures must not lazily initialize the shared URLSession"
+    )
   }
 
   func testExecute_invalidHeaderCharacters_returnsConnectionErrorSafelyWithoutCrash() {
@@ -484,6 +499,10 @@ final class TurboHttpExecutorTest: XCTestCase {
       request: createRequest(headers: emptyKeyHeaders)
     )
     XCTAssertEqual("connectionError", emptyKeyResponse.errorCode)
+    XCTAssertFalse(
+      TurboSessionManager.shared.isInitialized,
+      "Pre-validation header failures must not lazily initialize the shared URLSession"
+    )
   }
 
   func testCancel_cancelsInFlightRequest() {
@@ -964,9 +983,17 @@ final class TurboHttpExecutorTest: XCTestCase {
       }
     }
     defer { executor.shutdown() }
+    var releasedFirst = false
+    var releasedSecond = false
     defer {
-      allowFirst.fulfill()
-      allowSecond.fulfill()
+      if !releasedFirst {
+        releasedFirst = true
+        allowFirst.fulfill()
+      }
+      if !releasedSecond {
+        releasedSecond = true
+        allowSecond.fulfill()
+      }
     }
 
     var firstResponse: TurboHttpResponse?
@@ -1021,12 +1048,9 @@ final class TurboHttpExecutorTest: XCTestCase {
     defer { allowFinish.fulfill() }
 
     weak var weakExecutor: TurboHttpExecutor?
-    let sessionManager = TurboSessionManager { delegate in
-      let config = URLSessionConfiguration.ephemeral
-      config.protocolClasses = [MockURLProtocol.self]
-      return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-    }
-    defer { sessionManager.shutdown() }
+    let sessionManager = TurboSessionManager()
+    try! sessionManager.setSessionFactory(MockProtocolSessionFactory())
+    defer { sessionManager.resetForTesting() }
     var capturedResponse: TurboHttpResponse?
     var callCount = 0
 
@@ -1141,9 +1165,153 @@ final class TurboHttpExecutorTest: XCTestCase {
     }
     XCTAssertEqual(0, executor.activeTaskCount)
   }
+
+  func testShutdown_cancelsOnlyOwnActiveTasksWithoutInvalidatingSharedSessionOrOtherExecutor() throws {
+    let firstStarted = expectation(description: "Executor A request started")
+    let secondStarted = expectation(description: "Executor B request started")
+    let allowFirst = XCTestExpectation(description: "Release Executor A mock handler")
+    let allowSecond = XCTestExpectation(description: "Release Executor B mock handler")
+    let firstCompleted = expectation(description: "Executor A request completed")
+    let secondCompleted = expectation(description: "Executor B request completed")
+
+    MockURLProtocol.setHandler { request in
+      if request.url?.path == "/engine-a" {
+        firstStarted.fulfill()
+        _ = XCTWaiter.wait(for: [allowFirst], timeout: 5.0)
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        return (response, Data("a".utf8))
+      } else if request.url?.path == "/engine-b" {
+        secondStarted.fulfill()
+        _ = XCTWaiter.wait(for: [allowSecond], timeout: 5.0)
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        return (response, Data("b".utf8))
+      } else {
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        return (response, Data("c".utf8))
+      }
+    }
+    var releasedFirst = false
+    var releasedSecond = false
+    defer {
+      if !releasedFirst {
+        releasedFirst = true
+        allowFirst.fulfill()
+      }
+      if !releasedSecond {
+        releasedSecond = true
+        allowSecond.fulfill()
+      }
+    }
+
+    let sharedManager = TurboSessionManager()
+    try sharedManager.setSessionFactory(MockProtocolSessionFactory())
+    createdSessionManagers.append(sharedManager)
+
+    let executorA = TurboHttpExecutor(sessionManager: sharedManager)
+    let executorB = TurboHttpExecutor(sessionManager: sharedManager)
+
+    var responseA: TurboHttpResponse?
+    var callCountA = 0
+    executorA.execute(
+      request: createRequest(requestId: "req-a", url: "https://example.com/engine-a")
+    ) { response in
+      callCountA += 1
+      responseA = response
+      firstCompleted.fulfill()
+    }
+
+    var responseB: TurboHttpResponse?
+    var callCountB = 0
+    executorB.execute(
+      request: createRequest(requestId: "req-b", url: "https://example.com/engine-b")
+    ) { response in
+      callCountB += 1
+      responseB = response
+      secondCompleted.fulfill()
+    }
+
+    wait(for: [firstStarted, secondStarted], timeout: 5.0)
+    let sessionBeforeShutdown = try sharedManager.acquireSession()
+
+    // Shutting down executorA must cancel only executorA's tasks without invalidating the shared session
+    executorA.shutdown()
+    wait(for: [firstCompleted], timeout: 5.0)
+
+    XCTAssertEqual(1, callCountA)
+    XCTAssertEqual("cancel", responseA?.errorCode)
+    XCTAssertEqual(0, executorA.activeTaskCount)
+    XCTAssertTrue(sharedManager.isInitialized)
+    XCTAssertEqual(1, executorB.activeTaskCount, "Other executor's active tasks must remain untouched")
+
+    // Executor B completes normally on the still-alive shared URLSession
+    releasedSecond = true
+    allowSecond.fulfill()
+    wait(for: [secondCompleted], timeout: 5.0)
+    XCTAssertEqual(1, callCountB)
+    XCTAssertNil(responseB?.errorCode)
+    XCTAssertEqual(Data("b".utf8), responseB?.body?.data)
+    XCTAssertEqual(0, executorB.activeTaskCount)
+
+    // A new executor (simulating re-attached engine) continues using the exact same URLSession
+    let executorC = TurboHttpExecutor(sessionManager: sharedManager)
+    let responseC = executeSync(
+      executor: executorC,
+      request: createRequest(requestId: "req-c", url: "https://example.com/engine-c")
+    )
+    XCTAssertNil(responseC.errorCode)
+    XCTAssertEqual(Data("c".utf8), responseC.body?.data)
+    let sessionAfterShutdown = try sharedManager.acquireSession()
+    XCTAssertTrue(sessionBeforeShutdown === sessionAfterShutdown)
+  }
+
+  func testExecute_whenSessionFactoryConfigureThrows_returnsUnknownErrorWithoutLeakingActiveTasks() throws {
+    enum CustomConfigError: Error, LocalizedError {
+      case invalidCertificate
+
+      var errorDescription: String? {
+        return "Failed to load pinned certificate"
+      }
+    }
+
+    struct FailingConfigFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) throws {
+        throw CustomConfigError.invalidCertificate
+      }
+    }
+
+    let manager = TurboSessionManager()
+    try manager.setSessionFactory(FailingConfigFactory())
+    createdSessionManagers.append(manager)
+
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    let response = executeSync(
+      executor: executor,
+      request: createRequest(requestId: "factory-fail-req")
+    )
+
+    XCTAssertEqual("unknown", response.errorCode)
+    XCTAssertTrue(response.errorMessage?.contains("Failed to load pinned certificate") ?? false)
+    XCTAssertFalse(manager.isInitialized, "Failed session creation must leave manager uninitialized")
+    XCTAssertEqual(0, executor.activeTaskCount)
+  }
 }
 
-private final class MockURLProtocol: URLProtocol {
+internal final class MockURLProtocol: URLProtocol {
   private static let handlerLock = NSLock()
   private static var _requestHandler: ((URLRequest) throws -> (URLResponse, Data?))?
 
