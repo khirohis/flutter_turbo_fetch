@@ -15,6 +15,7 @@ A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 - **Non-Blocking UI Thread**: Eliminates jank on large payloads (>= 24KB) through zero-copy `TransferableTypedData` offloading.
 - **In-Worker Model Mapping**: Directly parses and instantiates domain models inside worker Isolates.
 - **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s.
+- **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`) and iOS/macOS (`URLSession`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
 
 ---
 
@@ -54,154 +55,6 @@ Or add them directly to your `pubspec.yaml`:
 dependencies:
   dio: ^5.4.0
   flutter_turbo_fetch: ^0.1.4
-```
-
----
-
-## ⚙️ Platform Setup
-
-### Android
-
-Ensure internet permission is declared in your app's `android/app/src/main/AndroidManifest.xml`:
-
-```xml
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="android.permission.INTERNET" />
-</manifest>
-```
-
-> **R8 / ProGuard**: Rules for `OkHttp3` are automatically bundled. No manual configuration is required unless using strict R8 full mode.
-
-#### Customizing OkHttp3 (Certificate Pinning / Shared Client)
-
-When using the default `OkHttp3` engine on Android, you can customize the underlying `OkHttpClient` (for example, certificate pinning, custom `TrustManager`, or reusing your app's existing `OkHttpClient`) by registering a factory in `Application.onCreate()` before the first HTTP request:
-
-```kotlin
-import android.app.Application
-import io.github.khirohis.flutter_turbo_fetch.FlutterTurboFetchOkHttp
-import okhttp3.CertificatePinner
-
-class MyApplication : Application() {
-    override fun onCreate() {
-        super.onCreate()
-        FlutterTurboFetchOkHttp.setClientFactory { defaultBuilder ->
-            defaultBuilder
-                .certificatePinner(
-                    CertificatePinner.Builder()
-                        .add("api.example.com", "sha256/...")
-                        .build()
-                )
-                .build()
-        }
-    }
-}
-```
-
-- The client is lazily created on the first request and kept as a process-lifetime singleton (never shut down on Flutter engine detach), so returning an existing app-shared `OkHttpClient` is safe.
-- Calling `setClientFactory()` after the client has already been initialized throws `IllegalStateException` to prevent silent misconfiguration.
-
-#### Optional: Using Cronet on Android
-
-By default, Android uses `OkHttp3`. To switch to `Cronet` at build time—while **completely excluding `OkHttp3`** from your APK/AAB—add the following property to your app's `android/gradle.properties`:
-
-```properties
-flutter_turbo_fetch.androidEngine=cronet
-```
-
-1. **Add a Cronet Provider Dependency**: Because `flutter_turbo_fetch` depends only on the Cronet API artifact, add your preferred provider implementation in `android/app/build.gradle(.kts)`:
-   - **Google Play Services (minimal APK size)**: `implementation("com.google.android.gms:play-services-cronet:<version>")` (recommended; also call `CronetProviderInstaller.installProvider(context)` on app startup before making requests).
-   - **Standalone Embedded (works without GMS, larger APK size)**: `implementation("org.chromium.net:cronet-embedded:<version>")` (or `cronet-bundled` for newer `500.x` artifacts).
-2. **Optional: Customizing Cronet (`FlutterTurboFetchCronet.setEngineFactory`)**:
-   Register a factory in `Application.onCreate()` before the first HTTP request to customize the default `CronetEngine.Builder` (for example, public key pinning via `addPublicKeyPins(...)`) or return an existing app-shared `CronetEngine`:
-
-   ```kotlin
-   import android.app.Application
-   import io.github.khirohis.flutter_turbo_fetch.FlutterTurboFetchCronet
-
-   class MyApplication : Application() {
-       override fun onCreate() {
-           super.onCreate()
-           FlutterTurboFetchCronet.setEngineFactory { defaultBuilder ->
-               defaultBuilder
-                   .enableQuic(true)
-                   .build()
-           }
-       }
-   }
-   ```
-
-   - The engine is lazily initialized on a background thread on the first request (the factory must not depend on the UI thread) and kept as a process-lifetime singleton (never shut down on Flutter engine detach).
-   - Calling `setEngineFactory()` after the engine has already been initialized throws `IllegalStateException`.
-3. **Cronet-Specific Limitations**:
-   - `allowBadCertificates: true` is **not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`; use Android's Network Security Config XML for local self-signed certificates.
-   - Non-empty request bodies **must** include a `Content-Type` header; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
-   - When `followRedirects: false` is set, 3xx responses return their status code and headers (including `Location`) with an empty response body (`Uint8List(0)`).
-
-### iOS & macOS
-
-#### iOS
-
-No special permissions are needed for HTTPS endpoints. If testing locally with cleartext HTTP or self-signed certificates, configure `NSAppTransportSecurity` in `ios/Runner/Info.plist`:
-
-```xml
-<key>NSAppTransportSecurity</key>
-<dict>
-    <key>NSAllowsLocalNetworking</key>
-    <true/>
-</dict>
-```
-
-#### macOS
-
-For macOS apps running with App Sandbox enabled (the default in Flutter), ensure outgoing network connections are permitted in both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`:
-
-```xml
-<key>com.apple.security.network.client</key>
-<true/>
-```
-
-#### Customizing URLSession (Certificate Pinning / mTLS / Configuration)
-
-You can customize the shared `URLSessionConfiguration` and handle `URLAuthenticationChallenge` callbacks (for example, certificate pinning, custom CA roots, or mTLS) on both iOS and macOS by registering a `TurboURLSessionFactory` in `AppDelegate` before the first HTTP request:
-
-```swift
-import Foundation
-import flutter_turbo_fetch
-
-struct MySessionFactory: TurboURLSessionFactory {
-  func configure(_ configuration: URLSessionConfiguration) throws {
-    configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
-  }
-
-  func handleAuthenticationChallenge(
-    _ challenge: URLAuthenticationChallenge,
-    for task: URLSessionTask,
-    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-  ) {
-    // Perform custom server trust / client certificate evaluation here.
-    completionHandler(.performDefaultHandling, nil)
-  }
-}
-
-// Register once on app startup (e.g., in AppDelegate) before issuing requests:
-try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
-```
-
-- Both methods have default implementations via protocol extension, so you only need to implement the hook(s) you use.
-- `handleAuthenticationChallenge(_:for:completionHandler:)` may be invoked concurrently on background threads; implementations must be thread-safe and always invoke `completionHandler` exactly once.
-- The shared `URLSession` is lazily created on the first request and retained as a process-lifetime singleton (never invalidated on Flutter engine detach). Do not hold strong references to UI objects (such as view controllers or windows) inside your factory implementation.
-- Calling `setSessionFactory(_:)` after the session has already been initialized throws `TurboSessionFactoryError.alreadyInitialized` to prevent silent misconfiguration.
-
-### Windows
-
-No additional setup or external libraries are required. The plugin links directly against the Windows OS system component `winhttp.dll`.
-
-### Linux
-
-Ensure `libcurl` and OpenSSL development headers are installed on your build machine:
-
-```bash
-sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 ```
 
 ---
@@ -251,6 +104,39 @@ print('User: ${user.name}');
 
 ---
 
+## ⚙️ Platform Setup
+
+### Android
+
+Ensure internet permission is declared in `android/app/src/main/AndroidManifest.xml`:
+
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
+```
+
+- **R8 / ProGuard**: Rules for `OkHttp3` are bundled automatically.
+- **Customizing OkHttp3 / Switching to Cronet**: Register `FlutterTurboFetchOkHttp.setClientFactory` (default `OkHttp3`), or opt in to `Cronet` at build time (`flutter_turbo_fetch.androidEngine=cronet` + `FlutterTurboFetchCronet.setEngineFactory`). See the [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md).
+
+### iOS & macOS
+
+- **iOS**: No extra permissions are required for HTTPS. For local HTTP/self-signed testing, configure `NSAppTransportSecurity` (`NSAllowsLocalNetworking: true`) in `ios/Runner/Info.plist`.
+- **macOS**: When App Sandbox is enabled, add `<key>com.apple.security.network.client</key><true/>` to both `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`.
+- **Customizing URLSession**: Register a `TurboURLSessionFactory` via `FlutterTurboFetchPlugin.setSessionFactory(_:)` in `AppDelegate` for certificate pinning, mTLS, proxies, or `URLSessionConfiguration` tuning. See the [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md).
+
+### Windows
+
+No additional setup is required. The plugin links directly against the Windows OS system component `winhttp.dll`.
+
+### Linux
+
+Install `libcurl` and OpenSSL development headers on your build machine:
+
+```bash
+sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+```
+
+---
+
 ## 🔧 Configuration & Tuning Parameters
 
 ### `TurboHttpAdapter`
@@ -259,7 +145,7 @@ Configured once on the `Dio` instance to manage transport security:
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development and mock servers. Configure TLS/certificate verification via native client factories (e.g., `FlutterTurboFetchOkHttp.setClientFactory` on Android, `FlutterTurboFetchPlugin.setSessionFactory` on iOS/macOS) or OS configuration (such as Android Network Security Config) instead. (Not supported with Android Cronet; will be removed once all platforms support native client factories.) |
+| `allowBadCertificates` | `bool` | `false` | **Deprecated.** Allows self-signed certificates for local development. Migrate to native client factories or OS configuration (see [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md)). Not supported with Android Cronet; will be removed once all platforms support native client factories. |
 
 ### `TurboTransformer`
 
@@ -305,6 +191,7 @@ For in-depth architecture and design rationale, see the [docs/](https://github.c
 
 - [Design Rationale & Bottleneck Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/design-rationale.md): Technical justifications behind avoiding stream FFI, native JSON parsing, and persistent worker pools.
 - [Benchmark Results & Performance Analysis](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/benchmark-results.md): Cross-platform empirical measurements, split-pipeline analysis, and hardware evaluations on Android, iOS, Windows, and Linux.
+- [Native Client Customization Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/native-client-customization.md): Platform-specific factory APIs, lifecycle contracts, certificate pinning / mTLS / shared-client examples (Android `OkHttp3` & `Cronet`, iOS / macOS `URLSession`), and migration off `allowBadCertificates`.
 - [TurboTransformer & TurboOptions Guide](https://github.com/khirohis/flutter_turbo_fetch/blob/main/docs/turbo-transformer.md): Architecture overview, JSON usage examples, and conceptual sketches of zero-copy Isolate transformations and semaphore governance.
 
 For internal development specifications and agent directives (maintained in Japanese), refer to [specs/](https://github.com/khirohis/flutter_turbo_fetch/tree/main/specs).
