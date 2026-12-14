@@ -12,13 +12,13 @@
 | **Android (`Cronet`, opt-in)** | Supported | `FlutterTurboFetchCronet.setEngineFactory` (`CronetEngineFactory`) | Process-lifetime singleton |
 | **iOS & macOS (`URLSession`)** | Supported | `FlutterTurboFetchPlugin.setSessionFactory` (`TurboURLSessionFactory`) | Process-lifetime singleton |
 | **Windows (`WinHTTP`)** | Supported | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `FlutterTurboFetchWinHttpSetRequestConfigurator` | Released on plugin teardown |
-| **Linux (`libcurl`)** | Planned | Planned (C API hook) | Released on plugin teardown |
+| **Linux (`libcurl`)** | Supported | `flutter_turbo_fetch_curl_set_request_configurator` | Released on plugin teardown |
 
 ### Shared Lifecycle & Safety Contracts
 
 - **Lazy initialization & startup registration**: Register once on app startup before the first HTTP request (see each platform section below for the recommended startup hook). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
-- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
-- **Client lifetime**: On Android and Darwin, detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the process-lifetime shared client/engine/session. On Windows, plugin teardown waits for in-flight workers and releases the WinHTTP handles, while keeping the registered configurators and one-way initialization lock for the process lifetime so recreated sessions automatically re-apply your configuration.
+- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows, `kTurboCurlAlreadyInitialized` on Linux; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
+- **Client lifetime**: On Android and Darwin, detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the process-lifetime shared client/engine/session. On Windows and Linux, plugin teardown waits for in-flight workers / the event loop and releases the `WinHTTP` / `CURLM*` handles, while keeping the registered configurators and one-way initialization lock for the process lifetime so recreated sessions automatically re-apply your configuration.
 
 ---
 
@@ -103,7 +103,7 @@ class MyApplication : Application() {
 
 ### 3.3 Cronet-Specific Limitations
 
-- **`allowBadCertificates: true` is not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`. Use Android's Network Security Config XML for local self-signed certificates (see [Section 6](#6-local-development-self-signed-certificates)).
+- **`allowBadCertificates: true` is not supported** by Cronet's standard API and fails immediately with `DioExceptionType.unknown`. Use Android's Network Security Config XML for local self-signed certificates (see [Section 7](#7-local-development-self-signed-certificates)).
 - **Non-empty request bodies must include a `Content-Type` header**; requests with a non-empty body and no `Content-Type` fail with `DioExceptionType.connectionError`.
 - **Non-followed redirects (`followRedirects: false`)**: 3xx responses return their status code and headers (including `Location`) with an empty body (`Uint8List(0)`).
 
@@ -209,10 +209,58 @@ const TurboWinHttpStatus s2 = FlutterTurboFetchWinHttpSetRequestConfigurator(
 
 ---
 
-## 6. Local Development (Self-Signed Certificates)
+## 6. Linux — `libcurl` (C API)
+
+On Linux (`Ubuntu 20.04+ / Debian 11+`), `flutter_turbo_fetch` exports a single C API function from `<flutter_turbo_fetch/flutter_turbo_fetch_plugin.h>` and propagates `libcurl` headers and libraries transitively via CMake `PUBLIC` (no `linux/CMakeLists.txt` changes required). The public plugin header does not pull in `<curl/curl.h>`; `TurboCurlHandle` (`void*`) is binary-identical to libcurl's `CURL*`, so include `<curl/curl.h>` in your runner source file and pass handles directly to `curl_easy_setopt` without casting.
+
+The internal multi handle (`CURLM*`) is deliberately not exposed so the plugin's single-threaded `curl_multi` event-loop and HTTP/2 multiplexing invariants remain intact.
+
+### 6.1 Customizing `libcurl` Easy Handles (C / C++)
+
+```cpp
+#include <curl/curl.h>
+#include <flutter_turbo_fetch/flutter_turbo_fetch_plugin.h>
+
+namespace {
+
+bool ConfigureCurlRequest(TurboCurlHandle easy_handle,
+                          const TurboCurlRequestInfo* info,
+                          void* user_data) {
+  if (info->is_https && user_data != nullptr) {
+    const char* ca_bundle_path = static_cast<const char*>(user_data);
+    if (curl_easy_setopt(easy_handle, CURLOPT_CAINFO, ca_bundle_path) !=
+        CURLE_OK) {
+      return false;
+    }
+  }
+  // Optional: configure CURLOPT_PINNEDPUBLICKEY, mTLS (CURLOPT_SSLCERT /
+  // CURLOPT_SSLKEY), CURLOPT_PROXY, CURLOPT_HTTP_VERSION, or default timeouts.
+  return true;
+}
+
+}  // namespace
+
+// Call once before the first HTTP request (e.g., in linux/runner/main.cc or
+// my_application_activate before fl_register_plugins):
+static const char kCustomCaBundle[] = "/etc/ssl/certs/my-ca-bundle.pem";
+const TurboCurlStatus status = flutter_turbo_fetch_curl_set_request_configurator(
+    &ConfigureCurlRequest, const_cast<char*>(kCustomCaBundle));
+```
+
+### 6.2 Important Linux Contracts
+
+- **Registration & status codes (`TurboCurlStatus`)**: Passing `(NULL, non_null)` always returns `kTurboCurlInvalidArgument`. Before the first `CURLM*` handle is initialized, you may overwrite the configurator or reset it with `(NULL, NULL)` (`kTurboCurlOk`). Once the first `CURLM*` handle succeeds, registration locks irreversibly for the process lifetime and subsequent calls (including reentrant calls from inside the callback) return `kTurboCurlAlreadyInitialized`.
+- **Read-only metadata (`TurboCurlRequestInfo`)**: Provides `struct_size`, `url`, `host` (IPv6 literals keep brackets, e.g., `[::1]`), `port`, `is_https`, `method`, and `path_and_query` (fragments stripped; leading `"/"` added when the path is empty). All string pointers are null-terminated UTF-8 views valid only for the duration of the callback.
+- **Thread safety, ownership, & no exceptions**: The callback executes on the background `curl_multi` event-loop thread and must be thread-safe across plugin instances, **must not** call `curl_easy_cleanup` or `curl_easy_reset` on `easy_handle`, **must not** throw C++ exceptions across the C ABI boundary, and must keep `user_data` alive for the process lifetime. Returning `false` (or throwing) aborts the request before sending with `DioExceptionType.unknown` and discards the easy handle without returning it to the reuse pool.
+- **Option precedence & mandatory invariants**: The plugin applies default options first (URL, HTTP/2, `CURLOPT_PIPEWAIT`, receive buffer, `CURLOPT_MAXREDIRS` when `followRedirects: true`, transparent decompression when `Accept-Encoding` is unset, strict TLS verification, method/body/headers), then invokes `TurboCurlRequestConfigurator`, and finally enforces mandatory invariants (`http`/`https` protocol & redirect scheme restrictions, `CURLOPT_FOLLOWLOCATION`, `CURLOPT_NOSIGNAL`, `CURLOPT_CONNECTTIMEOUT_MS` only when explicitly specified on the Dio request, deprecated `allowBadCertificates: true` override, and internal `HEADER`/`WRITE`/`XFERINFO` callbacks and `CURLOPT_NOPROGRESS`).
+- **Process-lifetime `curl_global_init`**: `curl_global_init(CURL_GLOBAL_ALL)` runs lazily once on the first `CURLM*` initialization, and `curl_global_cleanup()` is intentionally never called on plugin teardown to avoid undefined behavior in multi-threaded host processes.
+
+---
+
+## 7. Local Development (Self-Signed Certificates)
 
 > [!NOTE]
-> `TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed once all platforms (including Linux) support native client factories. Migrate local development setups to the OS configuration or debug-only native factory recipes below.
+> `TurboHttpAdapter(allowBadCertificates: true)` is **deprecated** and will be removed in an upcoming release now that all platforms support native client customization. Migrate local development setups to the OS configuration or debug-only native factory recipes below.
 
 TLS trust overrides for local development should be scoped strictly to debug builds so insecure verification can never leak into production releases:
 
@@ -273,6 +321,31 @@ TLS trust overrides for local development should be scoped strictly to debug bui
                     SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
       return WinHttpSetOption(request_handle, WINHTTP_OPTION_SECURITY_FLAGS,
                               &flags, sizeof(flags)) != FALSE;
+    }
+    return true;
+  }
+  #endif
+  ```
+
+- **Linux (Debug-only localhost override)**:
+  Guard local self-signed trust inside `#ifndef NDEBUG` and restrict it strictly to `localhost` / `127.0.0.1` via `flutter_turbo_fetch_curl_set_request_configurator`:
+
+  ```cpp
+  #ifndef NDEBUG
+  #include <cstring>
+  #include <curl/curl.h>
+  #include <flutter_turbo_fetch/flutter_turbo_fetch_plugin.h>
+
+  bool ConfigureLocalDevCurlRequest(TurboCurlHandle easy_handle,
+                                    const TurboCurlRequestInfo* info,
+                                    void* /*user_data*/) {
+    if (info->is_https &&
+        (std::strcmp(info->host, "localhost") == 0 ||
+         std::strcmp(info->host, "127.0.0.1") == 0)) {
+      return curl_easy_setopt(easy_handle, CURLOPT_SSL_VERIFYPEER, 0L) ==
+                 CURLE_OK &&
+             curl_easy_setopt(easy_handle, CURLOPT_SSL_VERIFYHOST, 0L) ==
+                 CURLE_OK;
     }
     return true;
   }

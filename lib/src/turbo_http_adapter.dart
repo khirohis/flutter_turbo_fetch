@@ -31,9 +31,10 @@ class TurboHttpAdapter implements HttpClientAdapter {
     '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
     'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS, '
     'FlutterTurboFetchWinHttpSetSessionConfigurator / '
-    'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows) or OS '
+    'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows, '
+    'flutter_turbo_fetch_curl_set_request_configurator on Linux) or OS '
     'configuration (such as Android Network Security Config). '
-    'This parameter will be removed once all platforms support native client factories.',
+    'This parameter will be removed in an upcoming release.',
   )
   final bool allowBadCertificates;
 
@@ -43,9 +44,10 @@ class TurboHttpAdapter implements HttpClientAdapter {
       '(e.g., FlutterTurboFetchOkHttp.setClientFactory on Android, '
       'FlutterTurboFetchPlugin.setSessionFactory on iOS/macOS, '
       'FlutterTurboFetchWinHttpSetSessionConfigurator / '
-      'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows) or OS '
+      'FlutterTurboFetchWinHttpSetRequestConfigurator on Windows, '
+      'flutter_turbo_fetch_curl_set_request_configurator on Linux) or OS '
       'configuration (such as Android Network Security Config). '
-      'This parameter will be removed once all platforms support native client factories.',
+      'This parameter will be removed in an upcoming release.',
     )
     this.allowBadCertificates = false,
     TurboFetchHostApi? hostApi,
