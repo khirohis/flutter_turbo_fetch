@@ -1,3 +1,9 @@
+## 0.1.6
+
+* **Windows `WinHTTP` Native Configurator C API**: Added `FlutterTurboFetchWinHttpSetSessionConfigurator` and `FlutterTurboFetchWinHttpSetRequestConfigurator` in `flutter_turbo_fetch_plugin_c_api.h` (with CMake `PUBLIC` `winhttp` linkage, `TurboWinHttpHandle`, `TurboWinHttpRequestInfo`, and fail-closed one-way initialization locking), enabling custom TLS protocols, mTLS client certificates, proxies, and debug-only trust overrides while preserving default session timeouts and plugin per-request invariants.
+* **Linux `libcurl` Native Configurator C API**: Added `flutter_turbo_fetch_curl_set_request_configurator` in `flutter_turbo_fetch_plugin.h` (with CMake `PUBLIC` `libcurl` propagation, `TurboCurlHandle`, `TurboCurlRequestInfo`, and fail-closed one-way initialization locking while keeping `CURLM*` internal), enabling custom CAs, certificate pinning, mTLS, proxies, HTTP protocol tuning, and debug-only trust overrides. Deferred `curl_global_init(CURL_GLOBAL_ALL)` to first multi-handle acquisition and removed `curl_global_cleanup()` from plugin teardown for multi-threaded safety.
+* **Documentation & Deprecation Alignment**: Updated `docs/native-client-customization.md` (with Windows and Linux sections plus debug-only local TLS recipes), `docs/design-rationale.md`, `README.md`, and the `@Deprecated` notice on `TurboHttpAdapter(allowBadCertificates: ...)` now that all supported platforms provide native client customization.
+
 ## 0.1.5
 
 * **Android Native Client Factories (`OkHttp3` & `Cronet`)**: Added `FlutterTurboFetchOkHttp.setClientFactory` (`OkHttpClientFactory`) and `FlutterTurboFetchCronet.setEngineFactory` (`CronetEngineFactory`) with Gradle `api` transitive dependencies and lazy process-lifetime singletons, enabling certificate pinning, mTLS, proxies, HTTP protocol selection (including QUIC on Cronet), and reusing app-shared clients. Also clamped per-request OkHttp timeouts safely.
