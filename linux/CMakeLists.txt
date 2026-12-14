@@ -10,6 +10,8 @@ find_package(CURL REQUIRED)
 list(APPEND PLUGIN_SOURCES
   "flutter_turbo_fetch_plugin.cc"
   "flutter_turbo_fetch_plugin.h"
+  "curl_configurator_registry.cc"
+  "curl_configurator_registry.h"
   "curl_helpers.cc"
   "curl_helpers.h"
   "curl_request_context.cc"
@@ -48,12 +50,16 @@ if(TARGET flutter)
   target_include_directories(${PLUGIN_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     ${GTK_INCLUDE_DIRS}
+  )
+  target_include_directories(${PLUGIN_NAME} PUBLIC
     ${CURL_INCLUDE_DIRS}
   )
   target_link_libraries(${PLUGIN_NAME} PRIVATE
     flutter
     Threads::Threads
     ${GTK_LIBRARIES}
+  )
+  target_link_libraries(${PLUGIN_NAME} PUBLIC
     ${CURL_LIBRARIES}
   )
 
@@ -74,7 +80,9 @@ if(BUILD_TESTING)
     "test/turbo_session_manager_test.cpp"
     "test/turbo_http_executor_test.cpp"
     "test/flutter_turbo_fetch_plugin_test.cpp"
+    "test/curl_configurator_test.cpp"
     "flutter_turbo_fetch_plugin.cc"
+    "curl_configurator_registry.cc"
     "curl_helpers.cc"
     "curl_request_context.cc"
     "curl_transport.cc"

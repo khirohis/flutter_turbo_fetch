@@ -2,66 +2,65 @@
 
 #include <mutex>
 
+#include "curl_configurator_registry.h"
+
 namespace flutter_turbo_fetch {
 
 namespace {
 
-// Mutex-guarded global curl initialization tracker so concurrent
-// TurboSessionManager lifecycles cannot race curl_global_init/cleanup.
-std::mutex& GlobalCurlInitMutex() {
-  static std::mutex mtx;
-  return mtx;
-}
+// Process-lifetime one-shot libcurl global initialization.
+// curl_global_cleanup() is intentionally never called on plugin teardown
+// because libcurl forbids calling it while any other thread in the process is
+// running (e.g., Flutter Engine / GTK / Dart VM / host app threads).
+struct GlobalCurlInitState {
+  std::mutex mutex;
+  bool initialized = false;
+};
 
-int g_global_init_ref_count = 0;
+GlobalCurlInitState& GetGlobalCurlInitState() {
+  static GlobalCurlInitState* state = new GlobalCurlInitState();
+  return *state;
+}
 
 bool EnsureCurlGlobalInit() {
-  std::lock_guard<std::mutex> lock(GlobalCurlInitMutex());
-  if (g_global_init_ref_count == 0) {
-    if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
-      return false;
-    }
+  GlobalCurlInitState& state = GetGlobalCurlInitState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.initialized) {
+    return true;
   }
-  ++g_global_init_ref_count;
+  if (curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
+    return false;
+  }
+  state.initialized = true;
   return true;
-}
-
-void EnsureCurlGlobalCleanup() {
-  std::lock_guard<std::mutex> lock(GlobalCurlInitMutex());
-  if (g_global_init_ref_count <= 0) {
-    return;
-  }
-  --g_global_init_ref_count;
-  if (g_global_init_ref_count == 0) {
-    curl_global_cleanup();
-  }
 }
 
 }  // namespace
 
-TurboSessionManager::TurboSessionManager()
-    : global_init_acquired_(EnsureCurlGlobalInit()) {}
+TurboSessionManager::TurboSessionManager() = default;
 
-TurboSessionManager::~TurboSessionManager() {
-  Shutdown();
-  if (global_init_acquired_) {
-    EnsureCurlGlobalCleanup();
-  }
-}
+TurboSessionManager::~TurboSessionManager() { Shutdown(); }
 
 void TurboSessionManager::InitializeMultiHandleLocked() {
-  if (!global_init_acquired_ || multi_handle_ != nullptr) {
+  if (multi_handle_ != nullptr) {
     return;
   }
 
-  multi_handle_ = curl_multi_init();
-  if (multi_handle_ == nullptr) {
+  CurlConfiguratorRegistry::MultiInitializationScope init_scope;
+  if (!EnsureCurlGlobalInit()) {
+    return;
+  }
+
+  CURLM* candidate = curl_multi_init();
+  if (candidate == nullptr) {
     return;
   }
 
   // Enable HTTP/2 stream multiplexing across the single event-loop connection pool.
-  curl_multi_setopt(multi_handle_, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+  curl_multi_setopt(candidate, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+  multi_handle_ = candidate;
   is_shutdown_ = false;
+  init_scope.MarkSucceeded();
 }
 
 CURLM* TurboSessionManager::AcquireMultiHandle() {

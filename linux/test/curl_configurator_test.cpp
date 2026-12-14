@@ -1,0 +1,885 @@
+// Include the public C API header BEFORE <curl/curl.h> to verify at compile
+// time that it does not depend on or pull in libcurl headers.
+#include "include/flutter_turbo_fetch/flutter_turbo_fetch_plugin.h"
+
+#include <curl/curl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+
+#include "curl_configurator_registry.h"
+#include "curl_helpers.h"
+#include "curl_transport.h"
+#include "test/test_assertions.h"
+#include "turbo_http_executor.h"
+#include "turbo_session_manager.h"
+
+static_assert(std::is_same_v<CURL*, TurboCurlHandle>,
+              "TurboCurlHandle must be identical to libcurl CURL*.");
+
+namespace flutter_turbo_fetch {
+namespace test {
+
+namespace {
+
+class ScopedCurlConfiguratorReset {
+ public:
+  ScopedCurlConfiguratorReset() {
+    CurlConfiguratorRegistry::ResetForTesting();
+  }
+  ~ScopedCurlConfiguratorReset() {
+    CurlConfiguratorRegistry::ResetForTesting();
+  }
+
+  ScopedCurlConfiguratorReset(const ScopedCurlConfiguratorReset&) = delete;
+  ScopedCurlConfiguratorReset& operator=(const ScopedCurlConfiguratorReset&) =
+      delete;
+};
+
+class ConfiguratorLoopbackServer {
+ public:
+  using Handler = std::function<void(int client_fd, const std::string& req)>;
+
+  explicit ConfiguratorLoopbackServer(Handler handler)
+      : handler_(std::move(handler)) {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_TRUE(listen_fd_ >= 0);
+
+    int opt = 1;
+    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    ASSERT_EQ(0, ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr),
+                        sizeof(addr)));
+    ASSERT_EQ(0, ::listen(listen_fd_, 8));
+
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(0, ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr),
+                               &len));
+    port_ = ntohs(addr.sin_port);
+
+    server_thread_ = std::thread([this]() { ServeLoop(); });
+  }
+
+  ~ConfiguratorLoopbackServer() { Stop(); }
+
+  ConfiguratorLoopbackServer(const ConfiguratorLoopbackServer&) = delete;
+  ConfiguratorLoopbackServer& operator=(const ConfiguratorLoopbackServer&) =
+      delete;
+
+  uint16_t port() const { return port_; }
+
+  void Stop() {
+    if (stopped_.exchange(true)) return;
+    if (listen_fd_ >= 0) {
+      ::shutdown(listen_fd_, SHUT_RDWR);
+    }
+    if (server_thread_.joinable()) {
+      server_thread_.join();
+    }
+    if (listen_fd_ >= 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
+  }
+
+ private:
+  void ServeLoop() {
+    while (!stopped_.load()) {
+      int client_fd = ::accept(listen_fd_, nullptr, nullptr);
+      if (client_fd < 0) {
+        break;
+      }
+      std::string raw_req;
+      char buf[1024];
+      while (raw_req.find("\r\n\r\n") == std::string::npos) {
+        ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw_req.append(buf, static_cast<size_t>(n));
+      }
+      if (!raw_req.empty()) {
+        handler_(client_fd, raw_req);
+      }
+      ::close(client_fd);
+    }
+  }
+
+  Handler handler_;
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stopped_{false};
+  std::thread server_thread_;
+};
+
+void SendAll(int fd, const std::string& data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+    if (n <= 0) {
+      break;
+    }
+    sent += static_cast<size_t>(n);
+  }
+}
+
+TurboHttpRequest MakeConfiguratorRequest(
+    const std::string& request_id = "cfg-req",
+    const std::string& url = "https://example.com:8443/v1/items?a=1",
+    const std::string& method = "GET",
+    bool follow_redirects = true,
+    bool allow_bad_certificates = false,
+    std::optional<int64_t> connect_timeout_ms = std::nullopt,
+    std::optional<int64_t> send_timeout_ms = std::nullopt,
+    std::optional<int64_t> receive_timeout_ms = std::nullopt) {
+  return TurboHttpRequest(
+      request_id, url, method, std::unordered_map<std::string, std::string>{},
+      nullptr,
+      connect_timeout_ms.has_value() ? &(*connect_timeout_ms) : nullptr,
+      receive_timeout_ms.has_value() ? &(*receive_timeout_ms) : nullptr,
+      send_timeout_ms.has_value() ? &(*send_timeout_ms) : nullptr,
+      follow_redirects, allow_bad_certificates, nullptr);
+}
+
+TurboHttpResponse ExecuteSyncForConfiguratorTest(
+    TurboHttpExecutor& executor,
+    const TurboHttpRequest& request) {
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::optional<TurboHttpResponse> result_opt;
+  std::atomic<int> call_count{0};
+
+  executor.Execute(request, [&](TurboHttpResponse response) {
+    call_count.fetch_add(1);
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      result_opt = std::move(response);
+    }
+    cv.notify_one();
+  });
+
+  std::unique_lock<std::mutex> lock(mtx);
+  bool finished = cv.wait_for(lock, std::chrono::seconds(5),
+                              [&] { return result_opt.has_value(); });
+  ASSERT_TRUE(finished);
+  ASSERT_EQ(1, call_count.load());
+  ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
+  return std::move(*result_opt);
+}
+
+bool NoOpRequestConfigurator(TurboCurlHandle /*easy_handle*/,
+                             const TurboCurlRequestInfo* /*request_info*/,
+                             void* /*user_data*/) {
+  return true;
+}
+
+size_t DummyCorruptWriteCallback(char* /*ptr*/,
+                                 size_t /*size*/,
+                                 size_t /*nmemb*/,
+                                 void* /*userdata*/) {
+  return 0;
+}
+
+size_t DummyCorruptHeaderCallback(char* /*buffer*/,
+                                  size_t /*size*/,
+                                  size_t /*nitems*/,
+                                  void* /*userdata*/) {
+  return 0;
+}
+
+}  // namespace
+
+TURBO_TEST(CurlConfigurator_SetBeforeInit_SupportsOverwriteAndNullReset) {
+  // Subcase A: Overwriting before initialization uses the latest hook/user_data.
+  {
+    ScopedCurlConfiguratorReset guard;
+
+    struct CallLog {
+      std::atomic<int> hook1_calls{0};
+      std::atomic<int> hook2_calls{0};
+    } log;
+
+    auto hook1 = [](TurboCurlHandle /*easy_handle*/,
+                    const TurboCurlRequestInfo* /*info*/,
+                    void* user_data) -> bool {
+      static_cast<CallLog*>(user_data)->hook1_calls.fetch_add(1);
+      return true;
+    };
+    auto hook2 = [](TurboCurlHandle /*easy_handle*/,
+                    const TurboCurlRequestInfo* /*info*/,
+                    void* user_data) -> bool {
+      static_cast<CallLog*>(user_data)->hook2_calls.fetch_add(1);
+      return false;
+    };
+
+    ASSERT_EQ(kTurboCurlOk,
+              flutter_turbo_fetch_curl_set_request_configurator(hook1, &log));
+    ASSERT_EQ(kTurboCurlOk,
+              flutter_turbo_fetch_curl_set_request_configurator(hook2, &log));
+
+    TurboSessionManager manager;
+    TurboHttpExecutor executor(manager);
+
+    // Invalid request must fail before initializing the multi handle, keeping
+    // registration unlocked.
+    auto invalid_res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("invalid", "ftp://example.com/file"));
+    ASSERT_NE(nullptr, invalid_res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kConnectionError),
+              *invalid_res.error_code());
+    ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
+
+    // First valid request initializes CURLM and invokes hook2 (which aborts
+    // before network I/O with unknown).
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("valid-overwrite"));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+    ASSERT_EQ(0, log.hook1_calls.load());
+    ASSERT_EQ(1, log.hook2_calls.load());
+
+    executor.Shutdown();
+    manager.Shutdown();
+  }
+
+  // Subcase B: Resetting with (nullptr, nullptr) before initialization restores
+  // default behavior without calling any previous hook.
+  {
+    ScopedCurlConfiguratorReset guard;
+
+    std::atomic<int> hook_calls{0};
+    auto hook = [](TurboCurlHandle /*easy_handle*/,
+                   const TurboCurlRequestInfo* /*info*/,
+                   void* user_data) -> bool {
+      static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+      return false;
+    };
+
+    ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                                hook, &hook_calls));
+    ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                                nullptr, nullptr));
+
+    ConfiguratorLoopbackServer server([](int client_fd,
+                                         const std::string& /*req*/) {
+      SendAll(client_fd,
+              "HTTP/1.1 200 OK\r\n"
+              "Content-Length: 2\r\n"
+              "Connection: close\r\n"
+              "\r\n"
+              "ok");
+    });
+
+    TurboSessionManager manager;
+    TurboHttpExecutor executor(manager);
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor,
+        MakeConfiguratorRequest(
+            "reset-ok",
+            "http://127.0.0.1:" + std::to_string(server.port()) + "/ping"));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+    ASSERT_EQ(0, hook_calls.load());
+
+    executor.Shutdown();
+    manager.Shutdown();
+    server.Stop();
+  }
+}
+
+TURBO_TEST(
+    CurlConfigurator_NullConfiguratorWithNonNullUserData_ReturnsInvalidArgument) {
+  ScopedCurlConfiguratorReset guard;
+
+  int sentinel = 42;
+  std::atomic<int> hook_calls{0};
+  auto valid_hook = [](TurboCurlHandle /*easy_handle*/,
+                       const TurboCurlRequestInfo* /*info*/,
+                       void* user_data) -> bool {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return true;
+  };
+
+  // Before initialization: invalid call must fail without clobbering existing
+  // registration.
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              valid_hook, &hook_calls));
+  ASSERT_EQ(kTurboCurlInvalidArgument,
+            flutter_turbo_fetch_curl_set_request_configurator(nullptr,
+                                                              &sentinel));
+
+  const auto entry = CurlConfiguratorRegistry::GetRequestConfigurator();
+  ASSERT_EQ(static_cast<TurboCurlRequestConfigurator>(valid_hook), entry.fn);
+  ASSERT_EQ(static_cast<void*>(&hook_calls), entry.user_data);
+
+  // After initialization: argument validation still takes precedence and
+  // returns kTurboCurlInvalidArgument.
+  TurboSessionManager manager;
+  ASSERT_NE(nullptr, manager.AcquireMultiHandle());
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboCurlInvalidArgument,
+            flutter_turbo_fetch_curl_set_request_configurator(nullptr,
+                                                              &sentinel));
+
+  manager.Shutdown();
+}
+
+TURBO_TEST(
+    CurlConfigurator_SetAfterFirstMultiInit_ReturnsAlreadyInitializedAndPersistsAcrossShutdown) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::atomic<int> hook_calls{0};
+  auto hook = [](TurboCurlHandle easy_handle,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* user_data) -> bool {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return curl_easy_setopt(easy_handle, CURLOPT_USERAGENT,
+                            "TurboPersist/1.0") == CURLE_OK;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, &hook_calls));
+
+  // Constructing TurboSessionManager must not lock registration yet.
+  TurboSessionManager manager;
+  ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, &hook_calls));
+
+  // First AcquireMultiHandle locks registration irreversibly for the process.
+  CURLM* multi = manager.AcquireMultiHandle();
+  ASSERT_NE(nullptr, multi);
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
+
+  ASSERT_EQ(kTurboCurlAlreadyInitialized,
+            flutter_turbo_fetch_curl_set_request_configurator(
+                &NoOpRequestConfigurator, nullptr));
+  ASSERT_EQ(kTurboCurlAlreadyInitialized,
+            flutter_turbo_fetch_curl_set_request_configurator(nullptr,
+                                                              nullptr));
+
+  // Shutdown releases CURLM, yet the one-way lock and registered configurator
+  // persist and automatically re-apply after session recreation.
+  manager.Shutdown();
+  ASSERT_TRUE(manager.IsShutdown());
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboCurlAlreadyInitialized,
+            flutter_turbo_fetch_curl_set_request_configurator(
+                &NoOpRequestConfigurator, nullptr));
+
+  std::mutex req_mtx;
+  std::string captured_request;
+  ConfiguratorLoopbackServer server([&](int client_fd, const std::string& req) {
+    {
+      std::lock_guard<std::mutex> lock(req_mtx);
+      captured_request = req;
+    }
+    SendAll(client_fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "ok");
+  });
+
+  TurboHttpExecutor executor(manager);
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor,
+      MakeConfiguratorRequest(
+          "after-shutdown",
+          "http://127.0.0.1:" + std::to_string(server.port()) + "/reapply"));
+  ASSERT_EQ(nullptr, res.error_code());
+  ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+  ASSERT_EQ(1, hook_calls.load());
+  {
+    std::lock_guard<std::mutex> lock(req_mtx);
+    ASSERT_TRUE(captured_request.find("User-Agent: TurboPersist/1.0") !=
+                std::string::npos);
+  }
+
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_InFlightScopes_RejectReentrantRegistrationAndRollbackOnInitFailure) {
+  ScopedCurlConfiguratorReset guard;
+
+  // Failed MultiInitializationScope (without MarkSucceeded) rejects concurrent
+  // writes while in flight, then rolls back to unlocked upon exit.
+  {
+    CurlConfiguratorRegistry::MultiInitializationScope scope;
+    ASSERT_EQ(kTurboCurlAlreadyInitialized,
+              flutter_turbo_fetch_curl_set_request_configurator(
+                  &NoOpRequestConfigurator, nullptr));
+    ASSERT_EQ(kTurboCurlAlreadyInitialized,
+              flutter_turbo_fetch_curl_set_request_configurator(nullptr,
+                                                                nullptr));
+  }
+  ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              &NoOpRequestConfigurator, nullptr));
+
+  // RequestConfigurationScope also blocks concurrent/reentrant writes while
+  // active even if invoked prior to multi-handle lock, then unlocks on exit.
+  {
+    CurlConfiguratorRegistry::RequestConfigurationScope scope;
+    ASSERT_EQ(&NoOpRequestConfigurator, scope.entry().fn);
+    ASSERT_EQ(kTurboCurlAlreadyInitialized,
+              flutter_turbo_fetch_curl_set_request_configurator(nullptr,
+                                                                nullptr));
+  }
+  ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              &NoOpRequestConfigurator, nullptr));
+
+  // Reentrant registration from inside TurboCurlRequestConfigurator must not
+  // deadlock and must return kTurboCurlAlreadyInitialized (and invalid-arg
+  // precedence for nullptr + non-null user_data).
+  struct ReentrantState {
+    TurboCurlStatus set_status = kTurboCurlOk;
+    TurboCurlStatus reset_status = kTurboCurlOk;
+    TurboCurlStatus invalid_status = kTurboCurlOk;
+    std::atomic<int> calls{0};
+  } state;
+
+  auto reentrant_hook = [](TurboCurlHandle /*easy_handle*/,
+                           const TurboCurlRequestInfo* /*info*/,
+                           void* user_data) -> bool {
+    auto* s = static_cast<ReentrantState*>(user_data);
+    int sentinel = 1;
+    s->set_status = flutter_turbo_fetch_curl_set_request_configurator(
+        &NoOpRequestConfigurator, nullptr);
+    s->reset_status =
+        flutter_turbo_fetch_curl_set_request_configurator(nullptr, nullptr);
+    s->invalid_status =
+        flutter_turbo_fetch_curl_set_request_configurator(nullptr, &sentinel);
+    s->calls.fetch_add(1);
+    return false;
+  };
+
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              reentrant_hook, &state));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor, MakeConfiguratorRequest("reentrant-req"));
+  ASSERT_NE(nullptr, res.error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+  ASSERT_EQ(1, state.calls.load());
+  ASSERT_EQ(kTurboCurlAlreadyInitialized, state.set_status);
+  ASSERT_EQ(kTurboCurlAlreadyInitialized, state.reset_status);
+  ASSERT_EQ(kTurboCurlInvalidArgument, state.invalid_status);
+
+  executor.Shutdown();
+  manager.Shutdown();
+}
+
+TURBO_TEST(
+    CurlConfigurator_RequestInfo_ProvidesAccurateUtf8MetadataAcrossUrlShapes) {
+  ScopedCurlConfiguratorReset guard;
+
+  struct CapturedInfo {
+    size_t struct_size = 0;
+    std::string url;
+    std::string host;
+    uint16_t port = 0;
+    bool is_https = false;
+    std::string method;
+    std::string path_and_query;
+  };
+
+  std::mutex mtx;
+  std::vector<CapturedInfo> captured;
+
+  auto inspect_hook = [](TurboCurlHandle easy_handle,
+                         const TurboCurlRequestInfo* info,
+                         void* user_data) -> bool {
+    ASSERT_NE(nullptr, easy_handle);
+    ASSERT_NE(nullptr, info);
+    ASSERT_NE(nullptr, info->url);
+    ASSERT_NE(nullptr, info->host);
+    ASSERT_NE(nullptr, info->method);
+    ASSERT_NE(nullptr, info->path_and_query);
+
+    auto* out =
+        static_cast<std::pair<std::mutex*, std::vector<CapturedInfo>*>*>(
+            user_data);
+    std::lock_guard<std::mutex> lock(*out->first);
+    out->second->push_back(CapturedInfo{
+        info->struct_size,
+        info->url,
+        info->host,
+        info->port,
+        info->is_https,
+        info->method,
+        info->path_and_query,
+    });
+    // Abort before network I/O so metadata inspection is deterministic offline.
+    return false;
+  };
+
+  auto hook_ctx = std::make_pair(&mtx, &captured);
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              inspect_hook, &hook_ctx));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  struct Case {
+    std::string url;
+    std::string method;
+    std::string expected_host;
+    uint16_t expected_port;
+    bool expected_is_https;
+    std::string expected_path_and_query;
+  };
+
+  const std::vector<Case> cases = {
+      {"https://example.com:8443/v1/items?a=1&b=2#frag", "POST", "example.com",
+       8443, true, "/v1/items?a=1&b=2"},
+      {"http://localhost", "GET", "localhost", 80, false, "/"},
+      {"https://api.example.com?token=abc#sec", "DELETE", "api.example.com",
+       443, true, "/?token=abc"},
+      {"https://user:pass@[::1]:9443/ipv6/path?q=1", "PUT", "[::1]", 9443, true,
+       "/ipv6/path?q=1"},
+      {"http://[::1]/plain", "HEAD", "[::1]", 80, false, "/plain"},
+  };
+
+  for (size_t i = 0; i < cases.size(); ++i) {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("meta-" + std::to_string(i),
+                                          cases[i].url, cases[i].method));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+  }
+
+  ASSERT_EQ(cases.size(), captured.size());
+  for (size_t i = 0; i < cases.size(); ++i) {
+    ASSERT_EQ(sizeof(TurboCurlRequestInfo), captured[i].struct_size);
+    ASSERT_EQ(cases[i].url, captured[i].url);
+    ASSERT_EQ(cases[i].expected_host, captured[i].host);
+    ASSERT_EQ(cases[i].expected_port, captured[i].port);
+    ASSERT_EQ(cases[i].expected_is_https, captured[i].is_https);
+    ASSERT_EQ(cases[i].method, captured[i].method);
+    ASSERT_EQ(cases[i].expected_path_and_query, captured[i].path_and_query);
+  }
+
+  executor.Shutdown();
+  manager.Shutdown();
+}
+
+TURBO_TEST(
+    CurlConfigurator_Loopback_AppliesCustomOptionsAndEnforcesPluginInvariants) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::mutex req_mtx;
+  std::string last_request;
+  ConfiguratorLoopbackServer server([&](int client_fd, const std::string& req) {
+    {
+      std::lock_guard<std::mutex> lock(req_mtx);
+      last_request = req;
+    }
+    if (req.rfind("GET /custom", 0) == 0) {
+      SendAll(client_fd,
+              "HTTP/1.1 200 OK\r\n"
+              "X-Echo: preserved\r\n"
+              "Content-Length: 5\r\n"
+              "Connection: close\r\n"
+              "\r\n"
+              "hello");
+    } else if (req.rfind("GET /redir-stop", 0) == 0) {
+      SendAll(client_fd,
+              "HTTP/1.1 302 Found\r\n"
+              "Location: /custom\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n"
+              "\r\n");
+    } else if (req.rfind("GET /redir-file", 0) == 0) {
+      SendAll(client_fd,
+              "HTTP/1.1 302 Found\r\n"
+              "Location: file:///etc/hosts\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n"
+              "\r\n");
+    } else if (req.rfind("GET /redir-hop1", 0) == 0) {
+      SendAll(client_fd,
+              "HTTP/1.1 302 Found\r\n"
+              "Location: /redir-hop2\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n"
+              "\r\n");
+    } else if (req.rfind("GET /redir-hop2", 0) == 0) {
+      SendAll(client_fd,
+              "HTTP/1.1 302 Found\r\n"
+              "Location: /custom\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n"
+              "\r\n");
+    }
+  });
+
+  // This hook intentionally applies custom options (User-Agent, MAXREDIRS=1)
+  // AND attempts to subvert mandatory plugin invariants (FOLLOWLOCATION=1,
+  // REDIR_PROTOCOLS=all/file, corrupted WRITE/HEADER callbacks) so we can
+  // verify the plugin enforces invariants after the configurator returns.
+  auto adversarial_hook = [](TurboCurlHandle easy_handle,
+                             const TurboCurlRequestInfo* info,
+                             void* /*user_data*/) -> bool {
+    if (curl_easy_setopt(easy_handle, CURLOPT_USERAGENT,
+                         "TurboCurlCustom/2.0") != CURLE_OK) {
+      return false;
+    }
+    if (std::strcmp(info->path_and_query, "/redir-hop1") == 0) {
+      curl_easy_setopt(easy_handle, CURLOPT_MAXREDIRS, 1L);
+    }
+    // Attempt to override plugin-protected options:
+    curl_easy_setopt(easy_handle, CURLOPT_FOLLOWLOCATION, 1L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(easy_handle, CURLOPT_REDIR_PROTOCOLS_STR, "all");
+#else
+    curl_easy_setopt(easy_handle, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_ALL);
+#endif
+    curl_easy_setopt(easy_handle, CURLOPT_WRITEFUNCTION,
+                     &DummyCorruptWriteCallback);
+    curl_easy_setopt(easy_handle, CURLOPT_WRITEDATA, nullptr);
+    curl_easy_setopt(easy_handle, CURLOPT_HEADERFUNCTION,
+                     &DummyCorruptHeaderCallback);
+    curl_easy_setopt(easy_handle, CURLOPT_HEADERDATA, nullptr);
+    return true;
+  };
+
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              adversarial_hook, nullptr));
+
+  const std::string base = "http://127.0.0.1:" + std::to_string(server.port());
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  // 1. Custom User-Agent takes effect while internal WRITE/HEADER callbacks
+  //    remain protected and deliver headers + body intact.
+  {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("inv-custom", base + "/custom"));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+    ASSERT_EQ(std::string("preserved"), res.headers().at("x-echo")[0]);
+    ASSERT_EQ(std::vector<uint8_t>({'h', 'e', 'l', 'l', 'o'}), *res.body());
+    std::lock_guard<std::mutex> lock(req_mtx);
+    ASSERT_TRUE(last_request.find("User-Agent: TurboCurlCustom/2.0") !=
+                std::string::npos);
+  }
+
+  // 2. followRedirects == false overrides CURLOPT_FOLLOWLOCATION = 1L set by
+  //    the configurator.
+  {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("inv-noredir", base + "/redir-stop",
+                                          "GET", /*follow_redirects=*/false));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_EQ(static_cast<int64_t>(302), *res.status_code());
+    ASSERT_EQ(std::string("/custom"), res.headers().at("location")[0]);
+  }
+
+  // 3. Redirect scheme restriction (http/https only) overrides the hook's
+  //    attempt to enable all redirect protocols.
+  {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("inv-scheme", base + "/redir-file",
+                                          "GET", /*follow_redirects=*/true));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kConnectionError),
+              *res.error_code());
+  }
+
+  // 4. Custom non-invariant option (CURLOPT_MAXREDIRS = 1L) overrides the
+  //    plugin's 20L default and triggers too-many-redirects (connectionError).
+  {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("inv-maxredirs", base + "/redir-hop1",
+                                          "GET", /*follow_redirects=*/true));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kConnectionError),
+              *res.error_code());
+  }
+
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_FailureAndExceptions_AbortBeforeSendWithUnknownAndDiscardHandle) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::atomic<int> server_hits{0};
+  ConfiguratorLoopbackServer server([&](int client_fd,
+                                        const std::string& /*req*/) {
+    server_hits.fetch_add(1);
+    SendAll(client_fd,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "ok");
+  });
+
+  enum class Mode { kReturnFalse, kThrowStdException, kThrowUnknown, kSucceed };
+  std::atomic<Mode> mode{Mode::kReturnFalse};
+
+  auto hook = [](TurboCurlHandle easy_handle,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* user_data) -> bool {
+    // Mutate an option before failing to ensure failed handles are cleaned up
+    // rather than returned dirty to the easy handle pool.
+    curl_easy_setopt(easy_handle, CURLOPT_USERAGENT, "ShouldNotLeak/0.0");
+    switch (static_cast<std::atomic<Mode>*>(user_data)->load()) {
+      case Mode::kReturnFalse:
+        return false;
+      case Mode::kThrowStdException:
+        throw std::runtime_error("simulated configurator std::exception");
+      case Mode::kThrowUnknown:
+        throw 12345;
+      case Mode::kSucceed:
+        curl_easy_setopt(easy_handle, CURLOPT_USERAGENT, "Recovered/1.0");
+        return true;
+    }
+    return false;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, &mode));
+
+  const std::string url =
+      "http://127.0.0.1:" + std::to_string(server.port()) + "/check";
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  // 1. Returning false aborts before network I/O with unknown error.
+  {
+    mode.store(Mode::kReturnFalse);
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("fail-false", url));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+    ASSERT_NE(nullptr, res.error_message());
+    ASSERT_TRUE(res.error_message()->find("false") != std::string::npos);
+    ASSERT_EQ(0, server_hits.load());
+  }
+
+  // 2. Throwing std::exception is caught and converted to unknown error.
+  {
+    mode.store(Mode::kThrowStdException);
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("fail-std-exc", url));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+    ASSERT_NE(nullptr, res.error_message());
+    ASSERT_TRUE(res.error_message()->find("simulated configurator") !=
+                std::string::npos);
+    ASSERT_EQ(0, server_hits.load());
+  }
+
+  // 3. Throwing non-std::exception is caught and converted to unknown error.
+  {
+    mode.store(Mode::kThrowUnknown);
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("fail-unknown-exc", url));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), *res.error_code());
+    ASSERT_EQ(0, server_hits.load());
+  }
+
+  // 4. Subsequent request succeeds cleanly on a fresh easy handle.
+  {
+    mode.store(Mode::kSucceed);
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest("recover-ok", url));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+    ASSERT_EQ(1, server_hits.load());
+  }
+
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_PreCancelledRequestContext_SkipsConfiguratorAndReturnsCancel) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::atomic<int> hook_calls{0};
+  auto hook = [](TurboCurlHandle /*easy_handle*/,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* user_data) -> bool {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return true;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, &hook_calls));
+
+  TurboSessionManager manager;
+  CurlMultiTransport transport(manager);
+
+  ValidatedCurlRequest validated;
+  std::string err;
+  ASSERT_TRUE(ValidateCurlRequest(MakeConfiguratorRequest("pre-cancel"),
+                                  &validated, &err));
+
+  auto ctx = std::make_shared<CurlRequestContext>();
+  ctx->is_cancelled.store(true, std::memory_order_release);
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::optional<TurboHttpResponse> result_opt;
+  bool should_wakeup = false;
+
+  ASSERT_TRUE(transport.Enqueue(
+      std::move(validated), ctx,
+      [&](TurboHttpResponse res) {
+        {
+          std::lock_guard<std::mutex> lock(mtx);
+          result_opt = std::move(res);
+        }
+        cv.notify_one();
+      },
+      &should_wakeup));
+  if (should_wakeup) {
+    transport.Wakeup();
+  }
+
+  std::unique_lock<std::mutex> lock(mtx);
+  ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                          [&] { return result_opt.has_value(); }));
+  ASSERT_NE(nullptr, result_opt->error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *result_opt->error_code());
+  ASSERT_EQ(0, hook_calls.load());
+
+  transport.Shutdown();
+  manager.Shutdown();
+}
+
+}  // namespace test
+}  // namespace flutter_turbo_fetch

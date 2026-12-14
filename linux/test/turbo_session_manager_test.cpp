@@ -4,6 +4,7 @@
 #include <thread>
 #include <vector>
 
+#include "curl_configurator_registry.h"
 #include "test/test_assertions.h"
 
 namespace flutter_turbo_fetch {
@@ -84,6 +85,25 @@ TURBO_TEST(TurboSessionManager_ConcurrentLifecycle_InitializesAndCleansUpSafely)
   }
 
   ASSERT_EQ(kThreads * kIterations, success_count.load());
+}
+
+TURBO_TEST(
+    TurboSessionManager_LazyInitialization_DefersRegistryLockUntilAcquire) {
+  struct ScopedReset {
+    ScopedReset() { CurlConfiguratorRegistry::ResetForTesting(); }
+    ~ScopedReset() { CurlConfiguratorRegistry::ResetForTesting(); }
+  } guard;
+
+  TurboSessionManager manager;
+  ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
+
+  CURLM* multi = manager.AcquireMultiHandle();
+  ASSERT_NE(nullptr, multi);
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
+
+  manager.Shutdown();
+  ASSERT_TRUE(manager.IsShutdown());
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
 }
 
 }  // namespace test
