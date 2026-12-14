@@ -1,7 +1,9 @@
 #include "flutter_turbo_fetch_plugin.h"
 
-#ifndef TURBO_STANDALONE_TEST
+#include "curl_configurator_registry.h"
 #include "include/flutter_turbo_fetch/flutter_turbo_fetch_plugin.h"
+
+#ifndef TURBO_STANDALONE_TEST
 #include <flutter_linux/flutter_linux.h>
 #include "messages.g.h"
 
@@ -223,6 +225,13 @@ void flutter_turbo_fetch_plugin_register_with_registrar(
   g_object_unref(plugin);
 }
 #endif  // TURBO_STANDALONE_TEST
+
+extern "C" TurboCurlStatus flutter_turbo_fetch_curl_set_request_configurator(
+    TurboCurlRequestConfigurator configurator,
+    void* user_data) {
+  return flutter_turbo_fetch::CurlConfiguratorRegistry::SetRequestConfigurator(
+      configurator, user_data);
+}
 
 namespace flutter_turbo_fetch {
 

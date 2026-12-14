@@ -114,7 +114,8 @@ class CurlMultiTransport {
   static CURL* ConfigureEasyHandle(CURL* curl,
                                    ValidatedCurlRequest& request,
                                    InFlightRequest& in_flight,
-                                   std::chrono::steady_clock::time_point now);
+                                   std::chrono::steady_clock::time_point now,
+                                   std::string* out_error_message);
   static int ComputePollTimeoutMs(const EventLoopState& state,
                                   std::chrono::steady_clock::time_point now);
 

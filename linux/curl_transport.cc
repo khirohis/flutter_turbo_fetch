@@ -3,7 +3,11 @@
 #include <algorithm>
 #include <exception>
 #include <limits>
+#include <string>
+#include <string_view>
 #include <utility>
+
+#include "curl_configurator_registry.h"
 
 namespace flutter_turbo_fetch {
 
@@ -300,7 +304,11 @@ CURL* CurlMultiTransport::ConfigureEasyHandle(
     CURL* curl,
     ValidatedCurlRequest& request,
     InFlightRequest& in_flight,
-    std::chrono::steady_clock::time_point now) {
+    std::chrono::steady_clock::time_point now,
+    std::string* out_error_message) {
+  if (out_error_message != nullptr) {
+    out_error_message->clear();
+  }
   if (curl == nullptr) {
     return nullptr;
   }
@@ -310,22 +318,14 @@ CURL* CurlMultiTransport::ConfigureEasyHandle(
   ctx.easy_handle = curl;
   in_flight.has_timeout = ctx.has_any_timeout();
 
+  // 1. Apply default easy-handle options before invoking any registered
+  //    request configurator so user hooks can customize non-invariant options
+  //    (HTTP version, TLS/pinning/mTLS/CA, proxies, MAXREDIRS, default
+  //    connect timeout, debug-only TLS verification overrides, etc.).
   curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
-#if LIBCURL_VERSION_NUM >= 0x075500
-  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-#else
-  curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
-                   CURLPROTO_HTTP | CURLPROTO_HTTPS);
-  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
-                   CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
   curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
   curl_easy_setopt(curl, CURLOPT_PIPEWAIT, 1L);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, kCurlReceiveBufferSizeBytes);
-  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,
-                   request.follow_redirects ? 1L : 0L);
   if (request.follow_redirects) {
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, kMaxRedirects);
   }
@@ -334,10 +334,10 @@ CURL* CurlMultiTransport::ConfigureEasyHandle(
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   }
 
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER,
-                   request.allow_bad_certificates ? 0L : 1L);
-  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST,
-                   request.allow_bad_certificates ? 0L : 2L);
+  // Default to strict TLS verification; a debug configurator may override
+  // these before the deprecated allow_bad_certificates check below.
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
   const bool has_non_empty_body =
       request.body.has_value() && !request.body->empty();
@@ -383,9 +383,92 @@ CURL* CurlMultiTransport::ConfigureEasyHandle(
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, in_flight.header_list);
   }
 
+  // 2. Run registered per-request configurator under RequestConfigurationScope
+  //    so reentrant registration attempts never deadlock and fail closed.
+  {
+    CurlConfiguratorRegistry::RequestConfigurationScope config_scope;
+    const auto& entry = config_scope.entry();
+    if (entry.fn != nullptr) {
+      const std::string host(
+          request.url.data() + request.url_meta.host_offset,
+          request.url_meta.host_length);
+      std::string path_and_query;
+      if (request.url_meta.path_and_query_length == 0) {
+        path_and_query = "/";
+      } else {
+        std::string_view pq_view(
+            request.url.data() + request.url_meta.path_and_query_offset,
+            request.url_meta.path_and_query_length);
+        if (pq_view.front() == '?') {
+          path_and_query.reserve(1 + pq_view.size());
+          path_and_query.push_back('/');
+          path_and_query.append(pq_view.data(), pq_view.size());
+        } else {
+          path_and_query.assign(pq_view.data(), pq_view.size());
+        }
+      }
+
+      TurboCurlRequestInfo info{};
+      info.struct_size = sizeof(TurboCurlRequestInfo);
+      info.url = request.url.c_str();
+      info.host = host.c_str();
+      info.port = request.url_meta.port;
+      info.is_https = request.url_meta.is_https;
+      info.method = request.method.c_str();
+      info.path_and_query = path_and_query.c_str();
+
+      bool hook_ok = false;
+      std::string hook_error;
+      try {
+        hook_ok = entry.fn(curl, &info, entry.user_data);
+        if (!hook_ok) {
+          hook_error =
+              "libcurl request configurator returned false before sending "
+              "request.";
+        }
+      } catch (const std::exception& e) {
+        hook_ok = false;
+        hook_error =
+            std::string("libcurl request configurator threw an exception: ") +
+            e.what();
+      } catch (...) {
+        hook_ok = false;
+        hook_error =
+            "libcurl request configurator threw an unknown exception.";
+      }
+
+      if (!hook_ok) {
+        ctx.easy_handle = nullptr;
+        if (out_error_message != nullptr) {
+          *out_error_message = std::move(hook_error);
+        }
+        return nullptr;
+      }
+    }
+  }
+
+  // 3. Enforce mandatory plugin invariants after the configurator runs.
+#if LIBCURL_VERSION_NUM >= 0x075500
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                   CURLPROTO_HTTP | CURLPROTO_HTTPS);
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
+                   CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION,
+                   request.follow_redirects ? 1L : 0L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
   if (ctx.connect_timeout_ms.has_value() && *ctx.connect_timeout_ms > 0) {
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      ClampCurlTimeoutMs(*ctx.connect_timeout_ms));
+  }
+
+  if (request.allow_bad_certificates) {
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
   }
 
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION,
@@ -403,6 +486,8 @@ CURL* CurlMultiTransport::ConfigureEasyHandle(
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   } else {
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, nullptr);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, nullptr);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 1L);
   }
 
@@ -493,15 +578,18 @@ void CurlMultiTransport::RegisterPendingBatch(EventLoopState& state,
     in_flight_req->ctx = std::move(pending.ctx);
     in_flight_req->on_complete = std::move(pending.on_complete);
 
+    std::string config_error;
     CURL* acquired_easy = AcquireEasyHandle(state.easy_pool);
     CURL* easy = ConfigureEasyHandle(acquired_easy, pending.request,
-                                     *in_flight_req, batch_now);
+                                     *in_flight_req, batch_now, &config_error);
     if (easy == nullptr) {
       ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
       state.completed_callbacks.emplace_back(
           std::move(in_flight_req->on_complete),
-          MakeErrorResponse(TurboErrorCodes::kUnknown,
-                            "Failed to initialize CURL handle."));
+          MakeErrorResponse(
+              TurboErrorCodes::kUnknown,
+              config_error.empty() ? "Failed to initialize CURL handle."
+                                   : config_error));
       continue;
     }
 

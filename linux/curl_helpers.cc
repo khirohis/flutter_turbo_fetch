@@ -58,7 +58,7 @@ bool IsValidHeaderName(std::string_view name) {
   return true;
 }
 
-bool IsValidPort(std::string_view port_str) {
+bool ParseValidPort(std::string_view port_str, uint16_t* out_port) {
   if (port_str.empty()) {
     return false;
   }
@@ -71,10 +71,18 @@ bool IsValidPort(std::string_view port_str) {
   const char* begin = port_str.data();
   const char* finish = begin + port_str.size();
   auto [ptr, ec] = std::from_chars(begin, finish, port);
-  return ec == std::errc() && ptr == finish && port >= 1 && port <= 65535;
+  if (ec != std::errc() || ptr != finish || port < 1 || port > 65535) {
+    return false;
+  }
+  if (out_port != nullptr) {
+    *out_port = static_cast<uint16_t>(port);
+  }
+  return true;
 }
 
-bool ValidateHttpUrl(std::string_view url, std::string* out_error_message) {
+bool ValidateHttpUrl(std::string_view url,
+                     CurlUrlMetadata* out_meta,
+                     std::string* out_error_message) {
   if (url.empty()) {
     *out_error_message = "Invalid or empty URL.";
     return false;
@@ -91,13 +99,14 @@ bool ValidateHttpUrl(std::string_view url, std::string* out_error_message) {
   }
 
   std::string_view scheme = url.substr(0, scheme_end);
-  if (!EqualsIgnoreCaseAscii(scheme, "http") &&
-      !EqualsIgnoreCaseAscii(scheme, "https")) {
+  const bool is_https = EqualsIgnoreCaseAscii(scheme, "https");
+  if (!is_https && !EqualsIgnoreCaseAscii(scheme, "http")) {
     *out_error_message = "Unsupported URL scheme: " + std::string(scheme);
     return false;
   }
 
-  std::string_view rest = url.substr(scheme_end + 3);
+  const size_t rest_offset = scheme_end + 3;
+  std::string_view rest = url.substr(rest_offset);
   size_t authority_end = rest.find_first_of("/?#");
   std::string_view authority =
       (authority_end == std::string_view::npos) ? rest : rest.substr(0, authority_end);
@@ -116,12 +125,18 @@ bool ValidateHttpUrl(std::string_view url, std::string* out_error_message) {
 
   // Strip optional userinfo ("user:pass@").
   size_t at_pos = authority.rfind('@');
+  const size_t hostport_offset =
+      rest_offset + ((at_pos == std::string_view::npos) ? 0 : (at_pos + 1));
   std::string_view hostport =
       (at_pos == std::string_view::npos) ? authority : authority.substr(at_pos + 1);
   if (hostport.empty()) {
     *out_error_message = "Invalid URL: missing host.";
     return false;
   }
+
+  size_t host_offset = hostport_offset;
+  size_t host_length = 0;
+  uint16_t port = is_https ? 443 : 80;
 
   if (hostport.front() == '[') {
     // IPv6 literal: [::1] or [::1]:8080
@@ -130,9 +145,10 @@ bool ValidateHttpUrl(std::string_view url, std::string* out_error_message) {
       *out_error_message = "Invalid URL: malformed IPv6 host.";
       return false;
     }
+    host_length = close_bracket + 1;
     std::string_view suffix = hostport.substr(close_bracket + 1);
     if (!suffix.empty()) {
-      if (suffix.front() != ':' || !IsValidPort(suffix.substr(1))) {
+      if (suffix.front() != ':' || !ParseValidPort(suffix.substr(1), &port)) {
         *out_error_message = "Invalid URL: invalid port after IPv6 host.";
         return false;
       }
@@ -145,12 +161,34 @@ bool ValidateHttpUrl(std::string_view url, std::string* out_error_message) {
       *out_error_message = "Invalid URL: missing host.";
       return false;
     }
+    host_length = host.size();
     if (colon_pos != std::string_view::npos) {
-      if (!IsValidPort(hostport.substr(colon_pos + 1))) {
+      if (!ParseValidPort(hostport.substr(colon_pos + 1), &port)) {
         *out_error_message = "Invalid URL: invalid port number.";
         return false;
       }
     }
+  }
+
+  size_t path_and_query_offset = url.size();
+  size_t path_and_query_length = 0;
+  if (authority_end != std::string_view::npos) {
+    const size_t suffix_offset = rest_offset + authority_end;
+    std::string_view suffix = url.substr(suffix_offset);
+    size_t hash_pos = suffix.find('#');
+    std::string_view pq =
+        (hash_pos == std::string_view::npos) ? suffix : suffix.substr(0, hash_pos);
+    path_and_query_offset = suffix_offset;
+    path_and_query_length = pq.size();
+  }
+
+  if (out_meta != nullptr) {
+    out_meta->host_offset = host_offset;
+    out_meta->host_length = host_length;
+    out_meta->port = port;
+    out_meta->is_https = is_https;
+    out_meta->path_and_query_offset = path_and_query_offset;
+    out_meta->path_and_query_length = path_and_query_length;
   }
 
   return true;
@@ -164,7 +202,8 @@ bool ValidateCommonFields(const TurboHttpRequest& request,
     return false;
   }
 
-  if (!ValidateHttpUrl(request.url(), out_error_message)) {
+  if (!ValidateHttpUrl(request.url(), &validated->url_meta,
+                       out_error_message)) {
     return false;
   }
 

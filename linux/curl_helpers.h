@@ -3,6 +3,7 @@
 
 #include <curl/curl.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -192,10 +193,20 @@ enum class ExecutionPhase {
   kReceiving,
 };
 
+struct CurlUrlMetadata {
+  size_t host_offset = 0;
+  size_t host_length = 0;
+  uint16_t port = 0;
+  bool is_https = false;
+  size_t path_and_query_offset = 0;
+  size_t path_and_query_length = 0;
+};
+
 struct ValidatedCurlRequest {
   std::string request_id;
   std::string url;
   std::string method;
+  CurlUrlMetadata url_meta;
   std::vector<std::pair<std::string, std::string>> headers;
   std::optional<std::vector<uint8_t>> body;
   std::optional<int64_t> connect_timeout_ms;

@@ -64,7 +64,7 @@ Persistent worker pools require returning results via `SendPort.send(result)`, w
 
 ### 3.7 Why platform-specific native client factories and OS-specific client lifetimes?
 
-TLS trust policies, certificate pinning, mTLS identities, and shared native clients are inherently platform-native concerns that cannot be expressed safely or portably across a Dart/Pigeon schema without leaking security knobs or duplicating native state. Exposing small, platform-native static factories or handle configurators that receive a **pre-configured** builder/configuration or handle (`OkHttpClient.Builder`, `CronetEngine.Builder`, in-place `URLSessionConfiguration`, or in-place WinHTTP `HINTERNET` session/request configurators) preserves the plugin's HTTP/2, connection-pooling, and redirect safety invariants while letting apps integrate cleanly with native networking stacks.
+TLS trust policies, certificate pinning, mTLS identities, and shared native clients are inherently platform-native concerns that cannot be expressed safely or portably across a Dart/Pigeon schema without leaking security knobs or duplicating native state. Exposing small, platform-native static factories or handle configurators that receive a **pre-configured** builder/configuration or handle (`OkHttpClient.Builder`, `CronetEngine.Builder`, in-place `URLSessionConfiguration`, in-place WinHTTP `HINTERNET` session/request configurators, or in-place `libcurl` `CURL*` per-request configurators) preserves the plugin's HTTP/2, connection-pooling, and redirect safety invariants while letting apps integrate cleanly with native networking stacks.
 
 Client lifetimes deliberately follow OS conventions:
 
