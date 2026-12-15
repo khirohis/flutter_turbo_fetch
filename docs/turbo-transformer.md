@@ -24,7 +24,7 @@ This document provides architectural highlights, JSON usage examples, configurat
 
 ### 1.2 Threshold-Based Offloading (Default 24KiB)
 
-Spawning an Isolate via `Isolate.run` incurs a baseline overhead of approximately 0.5 ms to 1.5 ms. For small payloads (< 24KiB), direct decoding on the Main Isolate is faster (< 0.5 ms) and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to keep the Main UI thread free of frame drops.
+Offloading via `Isolate.run` incurs fixed Isolate startup and dispatch overhead. For small payloads (< 24KiB), direct decoding on the Main Isolate is typically faster and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to help keep the Main UI thread unblocked and responsive.
 
 ### 1.3 Single-Trip Native Handoff & Bidirectional $O(1)$ Isolate Transfer
 
@@ -41,7 +41,7 @@ Spawning unconstrained Isolates during bursts of 10 to 20 concurrent network req
 
 ## 2. Usage Examples (JSON)
 
-`TurboOptions` inherits Dio's default `ResponseType.json`. Payloads >= 24KiB are automatically offloaded to a Worker Isolate with zero-copy transfer.
+`TurboOptions` inherits Dio's default `ResponseType.json`. Payloads >= 24KiB are automatically offloaded to a Worker Isolate with $O(1)$ zero-copy Isolate transfer.
 
 ### 2.1 Without a Mapper (Raw Decoded JSON)
 
@@ -179,9 +179,9 @@ class TurboTransformer extends BackgroundTransformer {
 }
 ```
 
-### 4.3 Bidirectional $O(1)$ Zero-Copy Offload
+### 4.3 Bidirectional $O(1)$ Isolate Transfer
 
-Conceptual sketch of the bidirectional zero-copy handoff described in §1.3:
+Conceptual sketch of the bidirectional Isolate transfer described in §1.3:
 
 ```dart
 Future<R> _offload<R>(Uint8List bytes, R Function(Uint8List) action) {

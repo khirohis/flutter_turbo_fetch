@@ -22,7 +22,7 @@ All benchmark scenarios evaluate three adapter and transformer combinations back
 | :--- | :--- | :--- | :--- |
 | **(1) IO (HTTP/1.1)** | `IOHttpClientAdapter` | `BackgroundTransformer` | Standard Dio configuration (`dart:io` HTTP/1.1 sockets, per-request `compute` Isolate above 50KiB). |
 | **(2) dio_http2** | `Http2Adapter` | `BackgroundTransformer` | Pure Dart HTTP/2 (`package:http2`, 64KiB default receive window, single-isolate frame parsing). |
-| **(3) TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **OS native background HTTP/2 batch reception + 24KiB hybrid threshold zero-copy Isolate decoding.** |
+| **(3) TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **Platform-native background HTTP/2 batch reception + 24KiB hybrid threshold zero-copy Isolate decoding.** |
 
 > [!NOTE]
 > **Why `native_dio_adapter` is excluded**:

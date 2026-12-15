@@ -83,7 +83,7 @@ class UserModel {
   final String name;
 }
 
-// 2. Fetch directly as a typed model (parsed in a background Isolate)
+// 2. Fetch directly as a typed model (parsed in a background Isolate when >= 24KiB)
 final response = await dio.get<UserModel>(
   'https://api.example.com/users/1',
   options: TurboOptions.json<UserModel>(
@@ -128,7 +128,7 @@ No additional setup is required. The plugin links directly against the Windows O
 
 ### Linux
 
-Install `libcurl` and OpenSSL development headers on your build machine:
+On Debian/Ubuntu, install `libcurl` and OpenSSL development headers on your build machine (or the equivalent `libcurl` development package on other distributions):
 
 ```bash
 sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev

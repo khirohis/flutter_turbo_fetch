@@ -43,7 +43,7 @@ class MyApplication : Application() {
             defaultBuilder
                 .certificatePinner(
                     CertificatePinner.Builder()
-                        .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+                        .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") // Replace with your server's SPKI SHA-256 pin
                         .build()
                 )
                 .build()
@@ -70,7 +70,7 @@ flutter_turbo_fetch.androidEngine=cronet
 
 ### 3.1 Add a Cronet Provider Dependency
 
-`flutter_turbo_fetch` depends only on the Cronet API artifact (`org.chromium.net:cronet-api`, exposed transitively via Gradle `api`). Add your chosen provider in `android/app/build.gradle(.kts)`:
+`flutter_turbo_fetch` depends only on the Cronet API artifact (`org.chromium.net:cronet-api:143.7445.0`, exposed transitively via Gradle `api`). Add your chosen provider in `android/app/build.gradle(.kts)` (for standalone `cronet-embedded`, match the `cronet-api` version, e.g., `143.7445.0`):
 
 - **Google Play Services (minimal APK size, recommended for GMS devices)**:
   - `implementation("com.google.android.gms:play-services-cronet:<version>")`
