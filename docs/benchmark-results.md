@@ -22,7 +22,7 @@ All benchmark scenarios evaluate three adapter and transformer combinations back
 | :--- | :--- | :--- | :--- |
 | **(1) IO (HTTP/1.1)** | `IOHttpClientAdapter` | `BackgroundTransformer` | Standard Dio configuration (`dart:io` HTTP/1.1 sockets, per-request `compute` Isolate above 50KiB). |
 | **(2) dio_http2** | `Http2Adapter` | `BackgroundTransformer` | Pure Dart HTTP/2 (`package:http2`, 64KiB default receive window, single-isolate frame parsing). |
-| **(3) TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **OS native background HTTP/2 batch reception + 24KiB hybrid threshold zero-copy Isolate decoding.** |
+| **(3) TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **Platform-native background HTTP/2 batch reception + 24KiB hybrid threshold zero-copy Isolate decoding.** |
 
 > [!NOTE]
 > **Why `native_dio_adapter` is excluded**:
@@ -49,26 +49,31 @@ Every evaluated platform below uses the **controlled split-pipeline protocol** t
 
 ### 2.1 Total Wall-Clock Time & Throughput (10 Measured Trials Median)
 
-| Platform | Scenario | (1) IO (HTTP/1.1) | (2) dio_http2 | **(3) TurboFetch** | Throughput (RPS) | Speedup vs. IO / dio_http2 |
+> [!NOTE]
+> **Reference Measurements Only**: These numbers were measured in an individual developer's local environment across different hardware, OS versions, host machines, measurement dates, and network paths (Wi-Fi LAN for Android/iOS vs. localhost loopback for Windows/Linux). Treat each row as a **relative comparison within the same session and environment**, not as an absolute cross-platform ranking.
+
+*Ratio = baseline median / `TurboFetch` median (`> 1.0x` = faster, `< 1.0x` = slower).*
+
+| Platform | Scenario | (1) IO (HTTP/1.1) | (2) dio_http2 | **(3) TurboFetch** | Throughput (RPS) | Ratio vs. IO / dio_http2 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| [**Android (OkHttp3)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 492.2 ms | 2,220.3 ms | **494.1 ms** | 182.3 req/s | **1.00x / 4.5x faster** |
-| | **Scenario B** (100 req, 5w) | 490.2 ms | 1,277.2 ms | **359.7 ms** | 278.1 req/s | **1.4x / 3.6x faster** |
-| | **Scenario C** (100 req, 10w) | 655.6 ms | 2,320.9 ms | **394.0 ms** | 254.4 req/s | **1.7x / 5.9x faster** |
-| [**Android (Cronet)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 488.3 ms | 2,256.8 ms | **472.5 ms** | 190.5 req/s | **1.03x / 4.8x faster** |
-| | **Scenario B** (100 req, 5w) | 523.4 ms | 1,287.6 ms | **297.2 ms** | 336.5 req/s | **1.8x / 4.3x faster** |
-| | **Scenario C** (100 req, 10w) | 633.8 ms | 2,411.1 ms | **353.8 ms** | 282.7 req/s | **1.8x / 6.8x faster** |
-| [**Windows**](benchmarks/windows.md)<br>*(Win 11 x64 Desktop)* | **Scenario A** (90 req, 3w) | 77.9 ms | 108.6 ms | **38.9 ms** | 2,313.5 req/s | **2.0x / 2.8x faster** |
-| | **Scenario B** (100 req, 5w) | 111.7 ms | 234.1 ms | **40.8 ms** | 2,451.5 req/s | **2.7x / 5.7x faster** |
-| | **Scenario C** (100 req, 10w) | 169.9 ms | 390.9 ms | **51.2 ms** | 1,954.6 req/s | **3.3x / 7.6x faster** |
-| [**Linux**](benchmarks/linux.md)<br>*(Mint 22.3 x64 Desktop)* | **Scenario A** (90 req, 3w) | 841.8 ms | 2,032.0 ms | **330.5 ms** | 272.4 req/s | **2.5x / 6.1x faster** |
-| | **Scenario B** (100 req, 5w) | 442.3 ms | 2,489.3 ms | **137.7 ms** | 726.6 req/s | **3.2x / 18.1x faster** |
-| | **Scenario C** (100 req, 10w) | 318.0 ms | 4,698.2 ms | **82.7 ms** | 1,209.8 req/s | **3.8x / 56.8x faster** |
-| [**iOS**](benchmarks/ios.md)<br>*(iPhone 17, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 444.8 ms | 724.0 ms | **462.0 ms** | 194.8 req/s | **0.96x / 1.6x faster** |
-| | **Scenario B** (100 req, 5w) | 370.5 ms | 1,329.5 ms | **411.8 ms** | 242.8 req/s | **0.90x / 3.2x faster** |
-| | **Scenario C** (100 req, 10w) | 429.9 ms | 2,629.9 ms | **454.2 ms** | 220.2 req/s | **0.95x / 5.8x faster** |
-| [**iOS**](benchmarks/ios.md)<br>*(iPhone 6s, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 531.0 ms | 662.9 ms | **524.4 ms** | 171.7 req/s | **1.01x / 1.3x faster** |
-| | **Scenario B** (100 req, 5w) | 705.4 ms | 1,244.3 ms | **621.8 ms** | 160.8 req/s | **1.13x / 2.0x faster** |
-| | **Scenario C** (100 req, 10w) | 1,089.3 ms | 2,333.1 ms | **825.7 ms** | 121.3 req/s | **1.32x / 2.8x faster** |
+| [**Android (OkHttp3)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 492.2 ms | 2,220.3 ms | **494.1 ms** | 182.3 req/s | **1.00x / 4.5x** |
+| | **Scenario B** (100 req, 5w) | 490.2 ms | 1,277.2 ms | **359.7 ms** | 278.1 req/s | **1.4x / 3.6x** |
+| | **Scenario C** (100 req, 10w) | 655.6 ms | 2,320.9 ms | **394.0 ms** | 254.4 req/s | **1.7x / 5.9x** |
+| [**Android (Cronet)**](benchmarks/android.md)<br>*(Pixel 10a, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 488.3 ms | 2,256.8 ms | **472.5 ms** | 190.5 req/s | **1.03x / 4.8x** |
+| | **Scenario B** (100 req, 5w) | 523.4 ms | 1,287.6 ms | **297.2 ms** | 336.5 req/s | **1.8x / 4.3x** |
+| | **Scenario C** (100 req, 10w) | 633.8 ms | 2,411.1 ms | **353.8 ms** | 282.7 req/s | **1.8x / 6.8x** |
+| [**Windows**](benchmarks/windows.md)<br>*(Win 11 x64 Desktop)* | **Scenario A** (90 req, 3w) | 77.9 ms | 108.6 ms | **38.9 ms** | 2,313.5 req/s | **2.0x / 2.8x** |
+| | **Scenario B** (100 req, 5w) | 111.7 ms | 234.1 ms | **40.8 ms** | 2,451.5 req/s | **2.7x / 5.7x** |
+| | **Scenario C** (100 req, 10w) | 169.9 ms | 390.9 ms | **51.2 ms** | 1,954.6 req/s | **3.3x / 7.6x** |
+| [**Linux**](benchmarks/linux.md)<br>*(Mint 22.3 x64 Desktop)* | **Scenario A** (90 req, 3w) | 841.8 ms | 2,032.0 ms | **330.5 ms** | 272.4 req/s | **2.5x / 6.1x** |
+| | **Scenario B** (100 req, 5w) | 442.3 ms | 2,489.3 ms | **137.7 ms** | 726.6 req/s | **3.2x / 18.1x** |
+| | **Scenario C** (100 req, 10w) | 318.0 ms | 4,698.2 ms | **82.7 ms** | 1,209.8 req/s | **3.8x / 56.8x** |
+| [**iOS**](benchmarks/ios.md)<br>*(iPhone 17, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 444.8 ms | 724.0 ms | **462.0 ms** | 194.8 req/s | **0.96x / 1.6x** |
+| | **Scenario B** (100 req, 5w) | 370.5 ms | 1,329.5 ms | **411.8 ms** | 242.8 req/s | **0.90x / 3.2x** |
+| | **Scenario C** (100 req, 10w) | 429.9 ms | 2,629.9 ms | **454.2 ms** | 220.2 req/s | **0.95x / 5.8x** |
+| [**iOS**](benchmarks/ios.md)<br>*(iPhone 6s, Wi-Fi LAN)* | **Scenario A** (90 req, 3w) | 531.0 ms | 662.9 ms | **524.4 ms** | 171.7 req/s | **1.01x / 1.3x** |
+| | **Scenario B** (100 req, 5w) | 705.4 ms | 1,244.3 ms | **621.8 ms** | 160.8 req/s | **1.13x / 2.0x** |
+| | **Scenario C** (100 req, 10w) | 1,089.3 ms | 2,333.1 ms | **825.7 ms** | 121.3 req/s | **1.32x / 2.8x** |
 
 ### 2.2 Phase Latency Breakdown (Per-Request Median: Network Time vs. Parse Time)
 
@@ -159,7 +164,7 @@ On modern mobile SoCs (iPhone 17 Apple Silicon and Pixel 10a Tensor G4), Scenari
 
 #### Practical Tuning Recommendations for High-End Hardware
 
-- **Raise `isolateThresholdBytes` to 128KiB–256KiB**: On modern Apple Silicon and flagship Android processors, raising the threshold matches the physical Isolate break-even point—eliminating Worker Isolate dispatch overhead on mid-sized responses while preserving non-blocking UI safety for large payloads.
+- **Raise `isolateThresholdBytes` to 128KiB–256KiB**: On modern Apple Silicon and flagship Android processors, raising the threshold matches the physical Isolate break-even point—eliminating Worker Isolate dispatch overhead on mid-sized responses while keeping large-payload decoding off the Main Isolate.
 - **Scale `maxConcurrentIsolates` for Burst Concurrency**: Under 10+ parallel worker bursts (Scenario C), increasing semaphore capacity (e.g., to `4`–`6` on 6-core or 8-core CPUs) allows more concurrent decodes without queue stalls.
 
 *(Note: In this headless Release protocol, frame timing is intentionally recorded as `N/A` because `SchedulerBinding` frame callbacks are not instrumented in Release AOT benchmarks.)*

@@ -17,7 +17,7 @@
 ### Shared Lifecycle & Safety Contracts
 
 - **Lazy initialization & startup registration**: Register once on app startup before the first HTTP request (see each platform section below for the recommended startup hook). The underlying client/engine/session is created lazily on the first HTTP request—never during plugin registration or Flutter engine attach.
-- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows, `kTurboCurlAlreadyInitialized` on Linux; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
+- **Re-registration & failure recovery**: Before first initialization, you may overwrite the factory/configurator or reset it to defaults by passing `null` / `nil` / `NULL`. Calling a setter **after** first initialization succeeds (or concurrently / reentrantly while initialization is in progress on Darwin, Windows, and Linux) fails (`IllegalStateException` on Android, `TurboSessionFactoryError.alreadyInitialized` on Darwin, `kTurboWinHttpAlreadyInitialized` on Windows, `kTurboCurlAlreadyInitialized` on Linux; runtime hot-swapping is not supported). If session/client creation fails (exception or `false` return), the client remains uninitialized, the request fails with `DioExceptionType.unknown`, and you may re-register or retry cleanly.
 - **Client lifetime**: On Android and Darwin, detaching a Flutter engine cancels only that engine's in-flight requests and **never** shuts down or invalidates the process-lifetime shared client/engine/session. On Windows and Linux, plugin teardown waits for in-flight workers / the event loop and releases the `WinHTTP` / `CURLM*` handles, while keeping the registered configurators and one-way initialization lock for the process lifetime so recreated sessions automatically re-apply your configuration.
 
 ---
@@ -43,7 +43,7 @@ class MyApplication : Application() {
             defaultBuilder
                 .certificatePinner(
                     CertificatePinner.Builder()
-                        .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+                        .add("api.example.com", "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") // Replace with your server's SPKI SHA-256 pin
                         .build()
                 )
                 .build()
@@ -56,6 +56,7 @@ class MyApplication : Application() {
 ```
 
 - **Java callers**: `FlutterTurboFetchOkHttp.setClientFactory` is `@JvmStatic` and accepts the SAM interface `OkHttpClientFactory` (e.g., `FlutterTurboFetchOkHttp.setClientFactory(builder -> builder.certificatePinner(pinner).build())`).
+- **Shared client responsibility**: When returning an existing app-shared `OkHttpClient`, its own HTTP/2 and connection-pool settings apply instead of the plugin's default builder.
 
 ---
 
@@ -69,7 +70,7 @@ flutter_turbo_fetch.androidEngine=cronet
 
 ### 3.1 Add a Cronet Provider Dependency
 
-`flutter_turbo_fetch` depends only on the Cronet API artifact (`org.chromium.net:cronet-api`, exposed transitively via Gradle `api`). Add your chosen provider in `android/app/build.gradle(.kts)`:
+`flutter_turbo_fetch` depends only on the Cronet API artifact (`org.chromium.net:cronet-api:143.7445.0`, exposed transitively via Gradle `api`). Add your chosen provider in `android/app/build.gradle(.kts)` (for standalone `cronet-embedded`, match the `cronet-api` version, e.g., `143.7445.0`):
 
 - **Google Play Services (minimal APK size, recommended for GMS devices)**:
   - `implementation("com.google.android.gms:play-services-cronet:<version>")`
@@ -79,7 +80,7 @@ flutter_turbo_fetch.androidEngine=cronet
 
 ### 3.2 Customizing `CronetEngine` (`FlutterTurboFetchCronet.setEngineFactory`)
 
-`FlutterTurboFetchCronet.setEngineFactory` passes a pre-configured `CronetEngine.Builder` (HTTP/2 enabled, QUIC disabled) and is also `@JvmStatic` / SAM-compatible for Java callers. You can customize the builder (including HTTP/1.1, HTTP/2, and HTTP/3 / QUIC protocol selection) or return an existing app-shared `CronetEngine`:
+`FlutterTurboFetchCronet.setEngineFactory` passes a pre-configured `CronetEngine.Builder` (HTTP/2 enabled, QUIC disabled) and is also `@JvmStatic` / SAM-compatible for Java callers. You can customize the builder (including HTTP/1.1, HTTP/2, and HTTP/3 / QUIC protocol selection) or return an existing app-shared `CronetEngine` (when returning an existing engine, its own protocol and configuration settings apply):
 
 ```kotlin
 import android.app.Application
@@ -144,6 +145,7 @@ struct MySessionFactory: TurboURLSessionFactory {
 do {
   try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
 } catch {
+  // assertionFailure is a no-op in Release builds; log or handle registration errors in production.
   assertionFailure("Failed to register session factory: \(error)")
 }
 ```
@@ -161,7 +163,7 @@ do {
 On Windows (`Windows 10 1809+`), `flutter_turbo_fetch` exports two independent C API functions from `<flutter_turbo_fetch/flutter_turbo_fetch_plugin_c_api.h>` and links `winhttp` transitively via CMake `PUBLIC` (no `runner/CMakeLists.txt` changes required). `TurboWinHttpHandle` (`void*`) is identical to WinHTTP's `HINTERNET`, so include `<winhttp.h>` in your runner source file and pass handles directly to `WinHttpSetOption` without casting.
 
 - **`FlutterTurboFetchWinHttpSetSessionConfigurator(configurator, user_data)`**: Runs on the pre-configured synchronous WinHTTP session (OS auto-proxy, HTTP/2, gzip/deflate). Use for session-scoped options such as `WINHTTP_OPTION_SECURE_PROTOCOLS`, `WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL`, `WINHTTP_OPTION_PROXY`, `WINHTTP_OPTION_MAX_CONNS_PER_SERVER`, or default timeouts.
-- **`FlutterTurboFetchWinHttpSetRequestConfigurator(configurator, user_data)`**: Runs per request before `WinHttpSendRequest` with read-only `TurboWinHttpRequestInfo` (`host`, `port`, `is_https`, `method`, `path_and_query`). Use for request-scoped options such as `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` (mTLS) or debug-only `WINHTTP_OPTION_SECURITY_FLAGS`.
+- **`FlutterTurboFetchWinHttpSetRequestConfigurator(configurator, user_data)`**: Runs per request before `WinHttpSendRequest` with read-only `TurboWinHttpRequestInfo` (`host`, `port`, `is_https`, `method`, `path_and_query`; UTF-16 strings, see `flutter_turbo_fetch_plugin_c_api.h` for field types). Use for request-scoped options such as `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` (mTLS) or debug-only `WINHTTP_OPTION_SECURITY_FLAGS`.
 
 ### 5.1 Customizing WinHTTP Session & Request Handles (C++)
 
@@ -203,7 +205,7 @@ const TurboWinHttpStatus s2 = FlutterTurboFetchWinHttpSetRequestConfigurator(
 
 ### 5.2 Important Windows Contracts
 
-- **Independent slots & status codes (`TurboWinHttpStatus`)**: Both setters accept independent `user_data` pointers in any order, return `kTurboWinHttpInvalidArgument` for `(nullptr, non_null)`, and lock together once the first session initialization starts or succeeds.
+- **Independent slots & status codes (`TurboWinHttpStatus`)**: Both setters accept independent `user_data` pointers in any order and return `kTurboWinHttpInvalidArgument` for `(nullptr, non_null)`. While the first session initialization is in progress (including reentrant calls from inside the session configurator), both setters return `kTurboWinHttpAlreadyInitialized`; once the first session succeeds, both lock irreversibly for the process lifetime. If session creation fails, the session remains uninitialized and re-registration or retry remains allowed.
 - **Thread safety, ownership, & no exceptions**: Callbacks run on worker threads and **must be thread-safe**, **must not close the provided handle**, **must not throw C++ exceptions across the C ABI boundary**, and must keep `user_data` alive for the process lifetime.
 - **Per-request constraint precedence**: `TurboWinHttpRequestConfigurator` runs before plugin per-request constraints. Explicit Dio timeout phases override only those phases via `WINHTTP_OPTION_*_TIMEOUT` (unset phases inherit session defaults), `followRedirects: false` applies `WINHTTP_DISABLE_REDIRECTS`, and deprecated `allowBadCertificates: true` on HTTPS applies `WINHTTP_OPTION_SECURITY_FLAGS` afterward.
 

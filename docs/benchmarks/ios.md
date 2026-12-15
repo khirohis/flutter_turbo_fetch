@@ -85,7 +85,7 @@ Evaluating the same `URLSession` + `TurboTransformer` (24KiB default threshold) 
 
 *RSS values are medians of ten per-trial observations in MiB (`ProcessInfo.currentRss`, 25 ms sampler). Jank Frames and Max Frame Duration are N/A in this Release protocol.*
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 69.72 MiB | +0.10 MiB |
 | | (2) dio_http2 | 69.45 MiB | +0.66 MiB |
@@ -134,7 +134,7 @@ Evaluating the same `URLSession` + `TurboTransformer` (24KiB default threshold) 
 
 ### 4.3 Memory Footprint Observations (iPhone 6s)
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 50.37 MiB | +3.05 MiB |
 | | (2) dio_http2 | 50.66 MiB | +2.80 MiB |
@@ -155,13 +155,13 @@ Evaluating the same `URLSession` + `TurboTransformer` (24KiB default threshold) 
 Across both hardware generations, delegating HTTP/2 frame assembly, flow-control windows, and TLS decryption to Apple's native CFNetwork stack dramatically outperforms pure Dart HTTP/2 (`package:http2`):
 
 - **iPhone 17**:
-  - **Scenario A**: **36.2% faster** (`462.00 ms` vs. `723.97 ms`; **1.57x** throughput).
-  - **Scenario B**: **69.0% faster** (`411.84 ms` vs. `1,329.47 ms`; **3.23x** throughput).
-  - **Scenario C**: **82.7% faster** (`454.22 ms` vs. `2,629.91 ms`; **5.79x** throughput).
+  - **Scenario A**: **36.2% shorter wall time** (`462.00 ms` vs. `723.97 ms`; **1.57x** throughput).
+  - **Scenario B**: **69.0% shorter wall time** (`411.84 ms` vs. `1,329.47 ms`; **3.23x** throughput).
+  - **Scenario C**: **82.7% shorter wall time** (`454.22 ms` vs. `2,629.91 ms`; **5.79x** throughput).
 - **iPhone 6s**:
-  - **Scenario A**: **20.9% faster** (`524.43 ms` vs. `662.86 ms`; **1.26x** throughput).
-  - **Scenario B**: **50.0% faster** (`621.83 ms` vs. `1,244.29 ms`; **2.00x** throughput).
-  - **Scenario C**: **64.6% faster** (`825.73 ms` vs. `2,333.12 ms`; **2.83x** throughput).
+  - **Scenario A**: **20.9% shorter wall time** (`524.43 ms` vs. `662.86 ms`; **1.26x** throughput).
+  - **Scenario B**: **50.0% shorter wall time** (`621.83 ms` vs. `1,244.29 ms`; **2.00x** throughput).
+  - **Scenario C**: **64.6% shorter wall time** (`825.73 ms` vs. `2,333.12 ms`; **2.83x** throughput).
 
 ### 5.2 Why TurboFetch Wins Across Every Scenario on iPhone 6s vs. Flagship iPhone 17
 
@@ -215,10 +215,11 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
      xcrun devicectl device process launch --device <DEVICE_ID> --terminate-existing io.github.khirohis.flutterTurboFetchExample
      ```
    - **iOS 15–16 (pre-CoreDevice)**:
-     Build and install with `fvm flutter run --release -d <DEVICE_ID> -t lib/main.dart` using the same `--dart-define` flags (launch on device if needed), wait for `Complete: 90 measured trials, 9 warmups`, then download the app container via Xcode **Window > Devices and Simulators > Download Container...** and extract `AppData/tmp/turbo-benchmark.jsonl`.
+     From `example/`, build and install with `fvm flutter run --release -d <DEVICE_ID> -t lib/main.dart` using the same `--dart-define` flags (launch on device if needed), wait for `Complete: 90 measured trials, 9 warmups`, then download the app container via Xcode **Window > Devices and Simulators > Download Container...** and extract `AppData/tmp/turbo-benchmark.jsonl`.
 
 4. **Audit, Export, and Summarize**:
    ```bash
+   cd "$(git rev-parse --show-toplevel)"
    python3 tool/benchmark/export_benchmark.py /tmp/ios-device.jsonl /tmp/ios-server.jsonl tool/benchmark/data/ios/<YYYY-MM-DD>
    python3 tool/benchmark/summarize_benchmark.py tool/benchmark/data/ios/<YYYY-MM-DD>-raw.csv
    ```

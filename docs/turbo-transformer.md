@@ -9,24 +9,29 @@ This document provides architectural highlights, JSON usage examples, configurat
 ### 1.1 Full Support for All 4 Dio ResponseTypes + Typed Model Mapping
 
 - **`ResponseType.stream` (`ResponseBody`)**:
-  `TurboHttpAdapter` receives and concatenates response bytes in the OS background, wrapping the result in a single-chunk `ResponseBody.fromBytes` (backed by `Stream.value(bytes)`). `TurboTransformer` returns this `ResponseBody` directly in $O(1)$ without falling back to a separate adapter or draining the stream, maintaining 100% type compatibility with Dio.
+  `TurboHttpAdapter` receives and concatenates response bytes natively in the background, wrapping the result in a single-chunk `ResponseBody.fromBytes` (backed by `Stream.value(bytes)`). `TurboTransformer` returns this `ResponseBody` directly in $O(1)$ without falling back to a separate adapter or draining the stream, preserving Dio type compatibility. *Because the full body is buffered before returning, use a separate `Dio` instance with standard `IOHttpClientAdapter` for SSE / infinite streams or very large downloads requiring incremental `onReceiveProgress`.*
 - **`ResponseType.bytes` (`Uint8List`)**:
   Because the native layer yields a pre-assembled byte array in a single chunk, `TurboTransformer` extracts the buffer via `BytesBuilder(copy: false)` with zero re-allocation. If `TurboOptions(mapper: ...)` is provided (e.g., custom binary decoders/protobuf), mapping is automatically offloaded to a Worker Isolate for payloads meeting or exceeding the size threshold.
 - **`ResponseType.plain` (`String`)**:
-  While Dio's standard `BackgroundTransformer` synchronously executes `utf8.decode` on the Main Isolate even for large text responses, `TurboTransformer` offloads text decoding to a Worker Isolate whenever the payload meets or exceeds the threshold.
+  While Dio's standard `BackgroundTransformer` synchronously executes `utf8.decode` on the Main Isolate even for large text responses, `TurboTransformer` offloads text decoding to a Worker Isolate whenever the payload meets or exceeds the threshold. Decoding uses `utf8.decode(..., allowMalformed: true)`, replacing malformed UTF-8 byte sequences with the Unicode replacement character (`U+FFFD`).
 - **`ResponseType.json` (`dynamic`)**:
   Fuses UTF-8 decoding and JSON decoding (`utf8.decoder.fuse(json.decoder)`), converting raw bytes directly into the target object graph without intermediate multi-megabyte `String` allocations.
 - **Post-Processing & Object Mapping via `TurboOptions(mapper: ...)`**:
-  Applies an optional post-processing callback to the decoded result (such as domain model instantiation via `.fromJson`, binary deserialization like Protobuf/MessagePack, or background persistence). For payloads >= 24KiB in `bytes`, `plain`, and `json`, both primary decoding and `mapper` run inside the Worker Isolate and return the final object in $O(1)$ zero-copy via `Isolate.exit`.
+  Applies an optional post-processing callback to the decoded result (such as domain model instantiation via `.fromJson`, binary deserialization like Protobuf/MessagePack, or background persistence). For payloads >= 24KiB in `bytes`, `plain`, and `json`, both primary decoding and `mapper` run inside the Worker Isolate and return the final object across the Isolate boundary in $O(1)$ without deep copies via `Isolate.exit`.
+
+> [!IMPORTANT]
+> **Empty Response Body Contract**: When the response body is empty (`0` bytes, e.g., HTTP `204 No Content`), `TurboTransformer` does not offload to a Worker Isolate and instead invokes `mapper` (if provided) synchronously on the Main Isolate with the empty value for the configured `ResponseType`: `null` for `ResponseType.json`, `''` for `ResponseType.plain`, and an empty `Uint8List(0)` for `ResponseType.bytes` (`ResponseType.stream` passes the `ResponseBody`). Without a `mapper`, those empty values are returned directly. On endpoints that may return an empty body, ensure your `mapper` safely handles `null` or empty input rather than assuming a non-null `Map`.
 
 ### 1.2 Threshold-Based Offloading (Default 24KiB)
 
-Spawning an Isolate via `Isolate.run` incurs a baseline overhead of approximately 0.5 ms to 1.5 ms. For small payloads (< 24KiB), direct decoding on the Main Isolate is faster (< 0.5 ms) and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to keep the Main UI thread free of frame drops.
+Offloading via `Isolate.run` incurs fixed Isolate startup and dispatch overhead. For small payloads (< 24KiB), direct decoding on the Main Isolate is typically faster and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to help keep the Main UI thread unblocked and responsive.
 
-### 1.3 Bidirectional $O(1)$ Zero-Copy (`TransferableTypedData` + `Isolate.run`)
+### 1.3 Single-Trip Native Handoff & Bidirectional $O(1)$ Isolate Transfer
 
-- **Inbound (Main -> Worker)**: Uses `TransferableTypedData.fromList([bytes])` to transfer memory ownership to the Worker Isolate in $O(1)$ without heap copies.
-- **Outbound (Worker -> Main)**: `Isolate.run` internally invokes `Isolate.exit`, transferring ownership of the parsed Dart object tree back to the Main Isolate in $O(1)$ upon isolate termination. This avoids the transitive deep copies (which typically consume 25% to 40% of parsing time) inherent to persistent worker pools using `SendPort.send`.
+After the native layer delivers assembled bytes to Dart in a **single IPC trip** per request, both directions of the Dart Main ⇄ Worker Isolate boundary avoid deep heap copies:
+
+- **Inbound (Main -> Worker)**: Uses `TransferableTypedData.fromList([bytes])` to transfer byte ownership to the Worker Isolate in $O(1)$ without heap copies.
+- **Outbound (Worker -> Main)**: `Isolate.run` internally invokes `Isolate.exit`, transferring ownership of the parsed Dart object tree back to the Main Isolate in $O(1)$ upon isolate termination. This avoids the transitive deep copies inherent to persistent worker pools using `SendPort.send`.
 
 ### 1.4 Semaphore-Governed Concurrency (CPU Core Awareness)
 
@@ -36,7 +41,7 @@ Spawning unconstrained Isolates during bursts of 10 to 20 concurrent network req
 
 ## 2. Usage Examples (JSON)
 
-`TurboOptions` inherits Dio's default `ResponseType.json`. Payloads >= 24KiB are automatically offloaded to a Worker Isolate with zero-copy transfer.
+`TurboOptions` inherits Dio's default `ResponseType.json`. Payloads >= 24KiB are automatically offloaded to a Worker Isolate with $O(1)$ zero-copy Isolate transfer.
 
 ### 2.1 Without a Mapper (Raw Decoded JSON)
 
@@ -58,7 +63,7 @@ final Map<String, dynamic> rawJson = response.data!;
 
 ### 2.2 With a Mapper (In-Isolate Model Instantiation)
 
-Pass a `mapper` via `TurboOptions.json<T>` to run JSON decoding **and** domain model instantiation inside the same Worker Isolate, returning only the final typed object to the Main Isolate in $O(1)$:
+Pass a `mapper` via `TurboOptions.json<T>` to run JSON decoding **and** domain model instantiation inside the same Worker Isolate, returning only the final typed object across the Isolate boundary in $O(1)$ without deep copies:
 
 ```dart
 final response = await dio.get<UserModel>(
@@ -73,7 +78,8 @@ final UserModel user = response.data!;
 ```
 
 > [!TIP]
-> Because `mapper` executes inside `Isolate.run` for payloads >= 24KiB, it must be a top-level function, `static` method, or pure closure that does not capture mutable external state.
+> - Because `mapper` executes inside `Isolate.run` for payloads >= 24KiB, it must be a top-level function, `static` method, or pure closure that does not capture mutable external state.
+> - On endpoints that may return an empty body (e.g., HTTP `204 No Content`), guard against `null` in your JSON `mapper` (e.g., `TurboOptions.json<UserModel?>`), as `TurboTransformer` passes `null` to `mapper` for 0-byte JSON responses.
 
 ---
 
@@ -83,17 +89,27 @@ final UserModel user = response.data!;
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. |
-| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore (must be >= 1). |
+| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. Values `<= 0` offload all non-empty eligible payloads. |
+| `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore. Must be `>= 1` (throws `RangeError` if `< 1`). |
 
-### 3.2 Tuning for High-End Devices (Apple Silicon / Flagship Android)
+### 3.2 `TurboOptions` Parameters
+
+`TurboOptions<T>` extends Dio's `Options` (defaulting `responseType` to `ResponseType.json`) and adds the following per-request options:
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `mapper` | `T Function(dynamic)?` | `null` | Optional post-processing callback applied after primary decoding (runs inside the Worker Isolate when offloaded, or synchronously on the Main Isolate for smaller/empty bodies). Use typed factories `TurboOptions.json`, `TurboOptions.bytes`, or `TurboOptions.plain` to bind `responseType` and statically type the callback input (`dynamic`, `Uint8List`, `String`). |
+| `maxResponseBytes` | `int?` | `null` (unlimited) | Defensive upper bound on buffered response bytes enforced in the native layer. Exceeding this limit aborts the request early and throws `DioException` with `DioExceptionType.unknown`. |
+
+### 3.3 Tuning for High-End Devices (Apple Silicon / Flagship Android)
 
 > [!TIP]
-> The default `24KiB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KiB–256KiB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while preserving UI frame safety. See [Benchmark Results & Tuning Analysis](benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
+> The default `24KiB` threshold and semaphore limit prioritize 60/120 FPS safety on entry-to-mid-range hardware. On modern flagship CPUs, raising `isolateThresholdBytes` to **`128KiB–256KiB`** (and `maxConcurrentIsolates` to **`4–6`** for 10+ concurrent bursts) avoids Worker Isolate dispatch overhead on mid-sized payloads while helping preserve UI responsiveness. See [Benchmark Results & Tuning Analysis](benchmark-results.md#33-hardware-characteristics--tuning-on-high-performance-mobile-chips) for empirical break-even data.
 
 ```dart
 dio.transformer = TurboTransformer(
   isolateThresholdBytes: 128 * 1024, // 128KiB–256KiB sweet spot on flagship devices
+  maxConcurrentIsolates: 4,          // 4–6 for 10+ concurrent bursts on multi-core CPUs
 );
 ```
 
@@ -163,9 +179,9 @@ class TurboTransformer extends BackgroundTransformer {
 }
 ```
 
-### 4.3 Bidirectional $O(1)$ Zero-Copy Offload
+### 4.3 Bidirectional $O(1)$ Isolate Transfer
 
-Conceptual sketch of the bidirectional zero-copy handoff described in §1.3:
+Conceptual sketch of the bidirectional Isolate transfer described in §1.3:
 
 ```dart
 Future<R> _offload<R>(Uint8List bytes, R Function(Uint8List) action) {

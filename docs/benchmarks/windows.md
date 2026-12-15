@@ -69,7 +69,7 @@ This evaluation follows the common **Split-Pipeline Rigorous Protocol** (`Respon
 
 *RSS values are medians of ten per-trial observations in MiB, sampled via `ProcessInfo.currentRss` every 25 ms. Jank Frames and Max Frame Duration are recorded as N/A because this Release protocol does not instrument frame timing.*
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 118.57 MiB | +1.07 MiB |
 | | (2) dio_http2 | 118.09 MiB | +0.16 MiB |
@@ -142,7 +142,7 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
 3. **Build and Run Windows Release Binary**:
    ```powershell
    $sha = git rev-parse HEAD
-   cd example
+   Set-Location example
    fvm flutter build windows --release -t lib/main.dart `
      --dart-define=BENCHMARK_BASE_URL=https://127.0.0.1:8443 `
      --dart-define=BENCHMARK_LOCAL_TLS=true `
@@ -154,6 +154,7 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
 
 4. **Audit, Export, and Summarize Evidence**:
    ```powershell
+   Set-Location (git rev-parse --show-toplevel)
    $date = Get-Date -Format "yyyy-MM-dd"
    python tool/benchmark/export_benchmark.py "$env:TEMP\turbo-benchmark.jsonl" "$env:TEMP\turbo-win-bench\server.jsonl" "tool/benchmark/data/windows/$date"
    python tool/benchmark/summarize_benchmark.py "tool/benchmark/data/windows/$date-raw.csv"
