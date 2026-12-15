@@ -56,6 +56,7 @@ class MyApplication : Application() {
 ```
 
 - **Java callers**: `FlutterTurboFetchOkHttp.setClientFactory` is `@JvmStatic` and accepts the SAM interface `OkHttpClientFactory` (e.g., `FlutterTurboFetchOkHttp.setClientFactory(builder -> builder.certificatePinner(pinner).build())`).
+- **Shared client responsibility**: When returning an existing app-shared `OkHttpClient`, its own HTTP/2 and connection-pool settings apply instead of the plugin's default builder.
 
 ---
 
@@ -79,7 +80,7 @@ flutter_turbo_fetch.androidEngine=cronet
 
 ### 3.2 Customizing `CronetEngine` (`FlutterTurboFetchCronet.setEngineFactory`)
 
-`FlutterTurboFetchCronet.setEngineFactory` passes a pre-configured `CronetEngine.Builder` (HTTP/2 enabled, QUIC disabled) and is also `@JvmStatic` / SAM-compatible for Java callers. You can customize the builder (including HTTP/1.1, HTTP/2, and HTTP/3 / QUIC protocol selection) or return an existing app-shared `CronetEngine`:
+`FlutterTurboFetchCronet.setEngineFactory` passes a pre-configured `CronetEngine.Builder` (HTTP/2 enabled, QUIC disabled) and is also `@JvmStatic` / SAM-compatible for Java callers. You can customize the builder (including HTTP/1.1, HTTP/2, and HTTP/3 / QUIC protocol selection) or return an existing app-shared `CronetEngine` (when returning an existing engine, its own protocol and configuration settings apply):
 
 ```kotlin
 import android.app.Application
@@ -144,6 +145,7 @@ struct MySessionFactory: TurboURLSessionFactory {
 do {
   try FlutterTurboFetchPlugin.setSessionFactory(MySessionFactory())
 } catch {
+  // assertionFailure is a no-op in Release builds; log or handle registration errors in production.
   assertionFailure("Failed to register session factory: \(error)")
 }
 ```
@@ -161,7 +163,7 @@ do {
 On Windows (`Windows 10 1809+`), `flutter_turbo_fetch` exports two independent C API functions from `<flutter_turbo_fetch/flutter_turbo_fetch_plugin_c_api.h>` and links `winhttp` transitively via CMake `PUBLIC` (no `runner/CMakeLists.txt` changes required). `TurboWinHttpHandle` (`void*`) is identical to WinHTTP's `HINTERNET`, so include `<winhttp.h>` in your runner source file and pass handles directly to `WinHttpSetOption` without casting.
 
 - **`FlutterTurboFetchWinHttpSetSessionConfigurator(configurator, user_data)`**: Runs on the pre-configured synchronous WinHTTP session (OS auto-proxy, HTTP/2, gzip/deflate). Use for session-scoped options such as `WINHTTP_OPTION_SECURE_PROTOCOLS`, `WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL`, `WINHTTP_OPTION_PROXY`, `WINHTTP_OPTION_MAX_CONNS_PER_SERVER`, or default timeouts.
-- **`FlutterTurboFetchWinHttpSetRequestConfigurator(configurator, user_data)`**: Runs per request before `WinHttpSendRequest` with read-only `TurboWinHttpRequestInfo` (`host`, `port`, `is_https`, `method`, `path_and_query`). Use for request-scoped options such as `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` (mTLS) or debug-only `WINHTTP_OPTION_SECURITY_FLAGS`.
+- **`FlutterTurboFetchWinHttpSetRequestConfigurator(configurator, user_data)`**: Runs per request before `WinHttpSendRequest` with read-only `TurboWinHttpRequestInfo` (`host`, `port`, `is_https`, `method`, `path_and_query`; UTF-16 strings, see `flutter_turbo_fetch_plugin_c_api.h` for field types). Use for request-scoped options such as `WINHTTP_OPTION_CLIENT_CERT_CONTEXT` (mTLS) or debug-only `WINHTTP_OPTION_SECURITY_FLAGS`.
 
 ### 5.1 Customizing WinHTTP Session & Request Handles (C++)
 

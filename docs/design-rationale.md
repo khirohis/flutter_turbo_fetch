@@ -6,7 +6,7 @@ This document outlines the background, bottleneck analyses, evaluation of existi
 
 ## 1. Problem Statement & The Three Fundamental Bottlenecks
 
-In Flutter applications (`package:dio`), making concurrent HTTP/2 requests for medium-to-large JSON payloads (tens of KiB to hundreds of KiB or more) causes significant throughput degradation and UI stutter due to three compounding structural bottlenecks:
+In Flutter applications (`package:dio`), making concurrent HTTP/2 requests for medium-to-large JSON payloads (tens of KiB to hundreds of KiB or more) can degrade throughput and cause UI stutter due to three compounding structural bottlenecks *(based on the architectures of the compared packages as evaluated at design time)*:
 
 1. **Limitations of Pure Dart Implementations (`dio_http2_adapter` / `package:http2`)**
    - Both the initial client stream receive window and the connection-level receive window are hardcoded to the RFC default of **65,535 bytes (~64KiB)** (the connection window is hidden internally and cannot be configured). Under concurrent requests exceeding 64KiB in aggregate, communication stalls frequently while awaiting `WINDOW_UPDATE` frames.
@@ -25,6 +25,8 @@ In Flutter applications (`package:dio`), making concurrent HTTP/2 requests for m
 
 ## 2. Evaluation of Existing `pub.dev` Packages
 
+*Comparison based on each package's architecture as evaluated at design time.*
+
 | Package | Underlying Engine | Chunk Concatenation | Evaluation & Decision |
 | :--- | :--- | :--- | :--- |
 | **`native_dio_adapter`**<br>(`cronet_http` / `cupertino_http`) | Android: Cronet<br>iOS: `URLSessionDataDelegate` | **Dart side**<br>(Fragmented chunk ping-pong) | **Not Adopted**<br>Adherence to `StreamedResponse` causes per-chunk FFI round-trips and iOS header-pause latency that cannot be bypassed. |
@@ -38,11 +40,11 @@ In Flutter applications (`package:dio`), making concurrent HTTP/2 requests for m
 
 ### 3.1 Why not parse JSON in the native layer?
 
-Parsing JSON in native code (Kotlin / Swift / C++) cannot directly allocate Dart heap objects (`Map` / `List`). Doing so would require **double serialization** (native serialization / encoding into binary codecs + Dart deserialization), which is slower than passing raw bytes. The native layer achieves maximum performance by focusing strictly on **batch assembly and single-trip return of raw byte arrays (`Uint8List`)**.
+Parsing JSON in native code (Kotlin / Swift / C++) cannot directly allocate Dart heap objects (`Map` / `List`). Doing so would require **double serialization** (native encoding into a binary codec followed by Dart deserialization), which typically negates the benefit of native parsing compared with passing raw bytes. Keeping the native layer focused on **batch assembly and a single-trip return of raw byte arrays (`Uint8List`)** keeps the bridge simple and fast.
 
 ### 3.2 Why `OkHttp3` as Default and `Cronet` as Build-Time Opt-In on Android?
 
-`OkHttp3` is the default Android engine because it requires zero extra app setup or Google Play Services (GMS) dependency, defaults its HTTP/2 initial window size to an expanded **16MiB**, and assembles responses directly into a single `ByteArray` via bounded streaming reads with two-stage `maxResponseBytes` early abort—eliminating unnecessary intermediate buffering while keeping peak memory predictable.
+`OkHttp3` is the default Android engine because it requires zero extra app setup or Google Play Services (GMS) dependency, defaults its HTTP/2 initial window size to an expanded **16MiB**, and assembles responses directly into a single `ByteArray` via bounded streaming reads with two-stage `maxResponseBytes` early abort—reducing intermediate buffering and helping keep peak memory bounded.
 
 For applications that need maximum native C++ HTTP/2 throughput (and HTTP/3 / QUIC support—disabled by default, configurable via the Cronet engine factory; see §3.7), `flutter_turbo_fetch` also provides **build-time `Cronet` selection** (`flutter_turbo_fetch.androidEngine=cronet`). Selecting Cronet excludes `OkHttp3` completely from the APK/AAB and lets the app choose its preferred provider (`play-services-cronet` or `cronet-embedded`), while still buffering chunks natively in Kotlin/JVM before a single-trip Pigeon return—avoiding the per-chunk Dart FFI ping-pong of `cronet_http`.
 
@@ -52,15 +54,15 @@ Streaming via `URLSessionDataDelegate` incurs cross-thread, cross-language signa
 
 ### 3.4 Why `WinHTTP` (`winhttp.dll`) with OS Thread Pool on Windows?
 
-Windows provides `WinHTTP` as a system-level C API baked directly into the OS (`winhttp.dll`, zero external binary footprint). Enabling `WINHTTP_PROTOCOL_FLAG_HTTP2` on a shared `HINTERNET` session unlocks kernel-assisted SChannel TLS decryption and HTTP/2 multiplexing across concurrent requests, while a bounded per-origin connection handle cache avoids repeated connection setup overhead. Running synchronous `WinHTTP` calls inside a bounded Windows Thread Pool (`TP_POOL`) eliminates the complex state-machine and `HANDLE_CLOSING` use-after-free hazards of `WINHTTP_FLAG_ASYNC`, while allowing instant cross-thread cancellation via `WinHttpCloseHandle` and direct response reads into the result `std::vector<uint8_t>` without intermediate chunk copies.
+Windows provides `WinHTTP` as a system-level C API baked directly into the OS (`winhttp.dll`, zero external binary footprint). Enabling `WINHTTP_PROTOCOL_FLAG_HTTP2` on a shared `HINTERNET` session enables OS-managed SChannel TLS and HTTP/2 multiplexing across concurrent requests, while a bounded per-origin connection handle cache avoids repeated connection setup overhead. Running synchronous `WinHTTP` calls inside a bounded Windows Thread Pool (`TP_POOL`) avoids the complex state-machine and `HANDLE_CLOSING` use-after-free hazards of `WINHTTP_FLAG_ASYNC`, while allowing prompt cross-thread cancellation via `WinHttpCloseHandle` and direct response reads into the result `std::vector<uint8_t>` without intermediate chunk copies.
 
 ### 3.5 Why `libcurl` with a Single-Threaded `curl_multi` Event Loop on Linux?
 
-On Linux, `libcurl` is the de facto system networking library, linking against OpenSSL and `nghttp2` to provide full HTTP/2 multiplexing with zero custom protocol reimplementation. Rather than running separate `curl_easy_perform` worker threads with `CURLSH*` (which cannot multiplex concurrent HTTP/2 streams over a single TCP connection), `flutter_turbo_fetch` drives all in-flight transfers through a **single background `curl_multi` event loop** (`CURLM*` with HTTP/2 multiplexing enabled). This keeps all blocking network I/O completely off the GTK/Flutter main loop, maximizes true HTTP/2 stream multiplexing across concurrent requests, and supports deterministic cross-thread cancellation without handle teardown races. Completed responses are assembled into contiguous `std::vector<uint8_t>` buffers and dispatched back to the GTK main thread via GLib main-loop idle dispatch (`g_idle_add_full` with teardown-safe cleanup) and Pigeon GObject integration.
+On Linux, `libcurl` is the de facto system networking library, typically linked with the host distribution's TLS library (such as OpenSSL) and `nghttp2` to provide HTTP/2 multiplexing without custom protocol reimplementation. Rather than running separate `curl_easy_perform` worker threads with `CURLSH*` (which cannot multiplex concurrent HTTP/2 streams over a single TCP connection), `flutter_turbo_fetch` drives all in-flight transfers through a **single background `curl_multi` event loop** (`CURLM*` with HTTP/2 multiplexing enabled). This keeps blocking network I/O off the GTK/Flutter main loop, supports true HTTP/2 stream multiplexing across concurrent requests, and allows deterministic cross-thread cancellation without handle teardown races. Completed responses are assembled into contiguous `std::vector<uint8_t>` buffers and dispatched back to the GTK main thread via GLib main-loop idle dispatch (`g_idle_add_full` with teardown-safe cleanup) and Pigeon GObject integration.
 
 ### 3.6 Why semaphore-governed `Isolate.run` instead of persistent worker pools (`SendPort.send`)?
 
-Persistent worker pools require returning results via `SendPort.send(result)`, which performs a deep copy (**Transitive Copy**) of the entire decoded object graph across isolated heaps (consuming 25% to 40% of total parsing time). In contrast, `Isolate.run` leverages `Isolate.exit` upon worker termination, transferring memory ownership of the object graph to the Main Isolate in **$O(1)$ zero-copy (a few microseconds)**.
+Persistent worker pools require returning results via `SendPort.send(result)`, which performs a transitive deep copy of the decoded object graph across isolated heaps and adds substantial overhead on large payloads. In contrast, `Isolate.run` leverages `Isolate.exit` upon worker termination, transferring ownership of the object graph across the Isolate boundary in **$O(1)$ without deep copies**.
 
 ### 3.7 Why platform-specific native client factories and OS-specific client lifetimes?
 
@@ -77,9 +79,9 @@ Client lifetimes deliberately follow OS conventions:
 
 ### Option A: Pigeon (`StandardMessageCodec` + Type-Safe Code Generation) — **Adopted**
 
-- Returns completed byte arrays as `byte[]` on Android, `FlutterStandardTypedData(bytes: Data)` on iOS/macOS, `std::vector<uint8_t>` on Windows (C++), and `const uint8_t*` (`FlValue` uint8 list) on Linux (GObject) in a single IPC exchange.
-- Because data is transferred **once per request** rather than once per chunk, Channel serialization and copy overhead (~0.02 ms to 0.05 ms for 100KiB) is negligible.
-- Provides superior thread safety, asynchronous background callback support, and compile-time type safety.
+- Returns completed byte arrays as `byte[]` on Android, `FlutterStandardTypedData(bytes: Data)` on iOS/macOS, `std::vector<uint8_t>` on Windows (C++), and `const uint8_t*` (`FlValue` uint8 list) on Linux (GObject) in a single IPC trip per request.
+- Because the Native ⇄ Dart boundary is crossed **once per request** (single-trip) rather than once per chunk, the single Platform Channel copy remains small compared with per-chunk FFI ping-pong, while subsequent Dart Isolate handoffs stay $O(1)$ zero-copy.
+- Provides clean thread safety, asynchronous background callback support, and compile-time type safety.
 
 ### Option B: Raw FFI / JNI (`jnigen` / `ffigen`) — **Not Adopted**
 

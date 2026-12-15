@@ -5,16 +5,16 @@
 
 A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 
-`flutter_turbo_fetch` replaces traditional Dart-based HTTP streaming bottlenecks with **platform-native batch reception** (Android `OkHttp3` or optional `Cronet` / iOS & macOS `URLSession` / Windows `WinHTTP` / Linux `libcurl`) and **zero-copy Isolate offloading** (`TransferableTypedData` + semaphore-governed `Isolate.run`). It is designed to keep the UI thread unblocked and aim for silky-smooth 60/120 FPS responsiveness even under heavy parallel HTTP/2 JSON, text, or binary workloads.
+`flutter_turbo_fetch` replaces traditional Dart-based HTTP streaming bottlenecks with **platform-native single-trip batch reception** (Android `OkHttp3` or optional `Cronet` / iOS & macOS `URLSession` / Windows `WinHTTP` / Linux `libcurl`) and **`O(1)` zero-copy Isolate transfer** (`TransferableTypedData` + semaphore-governed `Isolate.run`). It is designed to keep the UI thread unblocked and aim for silky-smooth 60/120 FPS responsiveness even under heavy parallel HTTP/2 JSON, text, or binary workloads.
 
 ---
 
 ## ✨ Features
 
-- **Native HTTP/2 Batch Reception**: Zero per-chunk FFI overhead via OS-level buffering (OkHttp3 / Cronet, URLSession, WinHTTP, & libcurl).
-- **Non-Blocking UI Thread**: Helps avoid UI jank on large payloads (>= 24KiB) by offloading parsing and mapping to worker Isolates via zero-copy `TransferableTypedData` transfer.
+- **Native HTTP/2 Batch Reception**: Single-trip handoff with zero per-chunk FFI overhead via platform-native buffering (OkHttp3 / Cronet, URLSession, WinHTTP, & libcurl), using HTTP/2 when negotiated (with automatic HTTP/1.1 fallback).
+- **Non-Blocking UI Thread**: Helps avoid UI jank on large payloads (>= 24KiB) by offloading parsing and mapping to worker Isolates via `O(1)` zero-copy `TransferableTypedData` transfer.
 - **In-Worker Model Mapping**: Directly parses and instantiates domain models inside worker Isolates.
-- **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s.
+- **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s *(note: `ResponseType.stream` buffers the full body natively before returning; see Tips below for streaming/SSE guidance)*.
 - **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`), iOS/macOS (`URLSession`), Windows (`WinHTTP`), and Linux (`libcurl`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
 
 ---
@@ -63,7 +63,7 @@ dependencies:
 
 Configure a single `Dio` instance once at application startup.
 
-`TurboOptions` inherits Dio's standard `responseType = ResponseType.json` default. By passing `mapper`, JSON decoding and domain model instantiation (`.fromJson`) execute **entirely inside a Worker Isolate** for payloads >= 24KiB, returning typed objects to the UI thread in `O(1)`:
+`TurboOptions` inherits Dio's standard `responseType = ResponseType.json` default. By passing `mapper`, JSON decoding and domain model instantiation (`.fromJson`) execute **entirely inside a Worker Isolate** for payloads >= 24KiB, returning typed objects across the Isolate boundary in `O(1)` without deep copies:
 
 ```dart
 import 'package:dio/dio.dart';
@@ -149,9 +149,9 @@ sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 
 Under the controlled split-pipeline Release protocol (`N=10` trials + 1:1 server audit), `flutter_turbo_fetch` delivers:
 
-- **2.0x to 56.8x faster throughput than pure Dart HTTP/2 (`dio_http2`)** under concurrent workloads (Scenarios B & C), and **up to 3.8x faster than standard `IOHttpClientAdapter` (HTTP/1.1)** on desktop, Android, and entry-tier iOS devices (up to **1.32x** on iPhone 6s).
+- **2.0x to 56.8x faster than pure Dart HTTP/2 (`dio_http2`)** in Scenarios B & C (5–10 workers, 10–200KiB; up to **56.8x** on Linux loopback), and faster than standard `IOHttpClientAdapter` (HTTP/1.1) by up to **3.8x** on Linux/Windows loopback, **1.8x** on Android Wi-Fi LAN, and **1.32x** on iPhone 6s Wi-Fi LAN.
 - **Non-blocking background decoding**: Offloads JSON decoding and model mapping for payloads >= 24KiB to Worker Isolates to help keep the UI thread unblocked for silky-smooth 60/120 FPS responsiveness *(frame timing is recorded as `N/A` in headless Release benchmarks)*.
-- **Minimal memory footprints** via platform-native buffering (`Okio` / `Cronet` / `CFNetwork` / `WinHTTP` / `libcurl`) and zero-copy Isolate transfers.
+- **Compact memory footprints** via platform-native single-trip buffering (`Okio` / `Cronet` / `CFNetwork` / `WinHTTP` / `libcurl`) and `O(1)` zero-copy Isolate transfers.
 
 To view full empirical metrics or run benchmarks locally:
 
