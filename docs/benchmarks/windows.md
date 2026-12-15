@@ -69,7 +69,7 @@ This evaluation follows the common **Split-Pipeline Rigorous Protocol** (`Respon
 
 *RSS values are medians of ten per-trial observations in MiB, sampled via `ProcessInfo.currentRss` every 25 ms. Jank Frames and Max Frame Duration are recorded as N/A because this Release protocol does not instrument frame timing.*
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 118.57 MiB | +1.07 MiB |
 | | (2) dio_http2 | 118.09 MiB | +0.16 MiB |

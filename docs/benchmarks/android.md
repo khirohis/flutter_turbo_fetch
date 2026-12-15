@@ -86,7 +86,7 @@ Baseline drift between the two independent sessions remained minimal (`IO` media
 
 *RSS values are medians of ten per-trial observations in MiB (`ProcessInfo.currentRss`, 25 ms sampler). Jank Frames and Max Frame Duration are N/A in this Release protocol.*
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 215.26 MiB | +0.23 MiB |
 | | (2) dio_http2 | 217.38 MiB | +0.00 MiB |
@@ -132,7 +132,7 @@ Baseline drift between the two independent sessions remained minimal (`IO` media
 
 ### 4.3 Memory Footprint Observations (`Cronet`)
 
-| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Net Allocation) |
+| Scenario | Adapter | Sampled Peak RSS | RSS Delta (Peak - Start) |
 | :--- | :--- | ---: | ---: |
 | **Scenario A** | (1) IO (HTTP/1.1) | 217.00 MiB | +0.04 MiB |
 | | (2) dio_http2 | 215.28 MiB | +0.04 MiB |
@@ -183,7 +183,7 @@ Inspecting Scenario A per-payload `Parse Time` medians (identical across both en
 
 ### 5.4 Memory Stability & GC Recovery
 
-Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHttp3` / `+78.8 MiB` on `Cronet` in Scenario C), trial-by-trial inspection confirms **zero memory leaks**:
+Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHttp3` / `+78.8 MiB` on `Cronet` in Scenario C), trial-by-trial inspection shows **no memory leak symptoms**:
 
 - In `OkHttp3` Scenario C, RSS rises from `~220 MiB` to `~281 MiB` during the 10-worker 200KiB burst and returns cleanly to `~220 MiB` before subsequent trials after ART GC reclamation.
 - **Absolute `Sampled Peak RSS` matches `IO` closely** (`OkHttp3`: `281.12 MiB` vs. `IO` `281.94 MiB`; `Cronet`: `294.24 MiB` vs. `IO` `294.44 MiB`).
