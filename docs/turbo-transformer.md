@@ -19,6 +19,9 @@ This document provides architectural highlights, JSON usage examples, configurat
 - **Post-Processing & Object Mapping via `TurboOptions(mapper: ...)`**:
   Applies an optional post-processing callback to the decoded result (such as domain model instantiation via `.fromJson`, binary deserialization like Protobuf/MessagePack, or background persistence). For payloads >= 24KiB in `bytes`, `plain`, and `json`, both primary decoding and `mapper` run inside the Worker Isolate and return the final object in $O(1)$ zero-copy via `Isolate.exit`.
 
+> [!IMPORTANT]
+> **Empty Response Body Contract**: When the response body is empty (`0` bytes, e.g., HTTP `204 No Content`), `TurboTransformer` does not offload to a Worker Isolate and instead invokes `mapper` (if provided) synchronously on the Main Isolate with the empty value for the configured `ResponseType`: `null` for `ResponseType.json`, `''` for `ResponseType.plain`, and an empty `Uint8List(0)` for `ResponseType.bytes` (`ResponseType.stream` passes the `ResponseBody`). Without a `mapper`, those empty values are returned directly. On endpoints that may return an empty body, ensure your `mapper` safely handles `null` or empty input rather than assuming a non-null `Map`.
+
 ### 1.2 Threshold-Based Offloading (Default 24KiB)
 
 Spawning an Isolate via `Isolate.run` incurs a baseline overhead of approximately 0.5 ms to 1.5 ms. For small payloads (< 24KiB), direct decoding on the Main Isolate is faster (< 0.5 ms) and avoids unnecessary thread context switches. Payloads >= 24KiB are offloaded to keep the Main UI thread free of frame drops.
@@ -73,7 +76,8 @@ final UserModel user = response.data!;
 ```
 
 > [!TIP]
-> Because `mapper` executes inside `Isolate.run` for payloads >= 24KiB, it must be a top-level function, `static` method, or pure closure that does not capture mutable external state.
+> - Because `mapper` executes inside `Isolate.run` for payloads >= 24KiB, it must be a top-level function, `static` method, or pure closure that does not capture mutable external state.
+> - On endpoints that may return an empty body (e.g., HTTP `204 No Content`), guard against `null` in your JSON `mapper` (e.g., `TurboOptions.json<UserModel?>`), as `TurboTransformer` passes `null` to `mapper` for 0-byte JSON responses.
 
 ---
 

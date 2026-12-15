@@ -5,14 +5,14 @@
 
 A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 
-`flutter_turbo_fetch` replaces traditional Dart-based HTTP streaming bottlenecks with **platform-native batch reception** (Android `OkHttp3` or optional `Cronet` / iOS & macOS `URLSession` / Windows `WinHTTP` / Linux `libcurl`) and **zero-copy Isolate offloading** (`TransferableTypedData` + semaphore-governed `Isolate.run`). It guarantees a silky-smooth 60/120 FPS UI thread even under heavy parallel HTTP/2 JSON, text, or binary workloads.
+`flutter_turbo_fetch` replaces traditional Dart-based HTTP streaming bottlenecks with **platform-native batch reception** (Android `OkHttp3` or optional `Cronet` / iOS & macOS `URLSession` / Windows `WinHTTP` / Linux `libcurl`) and **zero-copy Isolate offloading** (`TransferableTypedData` + semaphore-governed `Isolate.run`). It is designed to keep the UI thread unblocked and aim for silky-smooth 60/120 FPS responsiveness even under heavy parallel HTTP/2 JSON, text, or binary workloads.
 
 ---
 
 ## ✨ Features
 
 - **Native HTTP/2 Batch Reception**: Zero per-chunk FFI overhead via OS-level buffering (OkHttp3 / Cronet, URLSession, WinHTTP, & libcurl).
-- **Non-Blocking UI Thread**: Eliminates jank on large payloads (>= 24KiB) through zero-copy `TransferableTypedData` offloading.
+- **Non-Blocking UI Thread**: Helps avoid UI jank on large payloads (>= 24KiB) by offloading parsing and mapping to worker Isolates via zero-copy `TransferableTypedData` transfer.
 - **In-Worker Model Mapping**: Directly parses and instantiates domain models inside worker Isolates.
 - **Full Dio Compatibility**: Drop-in replacement supporting all 4 standard `ResponseType`s.
 - **Native Client Customization**: Customize Android (`OkHttp3` / `Cronet`), iOS/macOS (`URLSession`), Windows (`WinHTTP`), and Linux (`libcurl`) clients for certificate pinning, mTLS, proxies, or app-shared clients.
@@ -150,7 +150,7 @@ sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 Under the controlled split-pipeline Release protocol (`N=10` trials + 1:1 server audit), `flutter_turbo_fetch` delivers:
 
 - **2.0x to 56.8x faster throughput than pure Dart HTTP/2 (`dio_http2`)** under concurrent workloads (Scenarios B & C), and **up to 3.8x faster than standard `IOHttpClientAdapter` (HTTP/1.1)** on desktop, Android, and entry-tier iOS devices (up to **1.32x** on iPhone 6s).
-- **Zero UI frame drops (60/120 FPS preserved)** during large JSON decoding and model mapping via threshold-based Worker Isolate offloading.
+- **Non-blocking background decoding**: Offloads JSON decoding and model mapping for payloads >= 24KiB to Worker Isolates to help keep the UI thread unblocked for silky-smooth 60/120 FPS responsiveness *(frame timing is recorded as `N/A` in headless Release benchmarks)*.
 - **Minimal memory footprints** via platform-native buffering (`Okio` / `Cronet` / `CFNetwork` / `WinHTTP` / `libcurl`) and zero-copy Isolate transfers.
 
 To view full empirical metrics or run benchmarks locally:
