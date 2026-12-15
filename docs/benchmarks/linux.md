@@ -154,6 +154,7 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
 
 4. **Audit, Export, and Summarize Evidence**:
    ```bash
+   cd "$(git rev-parse --show-toplevel)"
    DATE=$(date +%Y-%m-%d)
    python3 tool/benchmark/export_benchmark.py /tmp/turbo-benchmark.jsonl /tmp/turbo-linux-bench/server.jsonl "tool/benchmark/data/linux/$DATE"
    python3 tool/benchmark/summarize_benchmark.py "tool/benchmark/data/linux/$DATE-raw.csv"

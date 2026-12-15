@@ -215,10 +215,11 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
      xcrun devicectl device process launch --device <DEVICE_ID> --terminate-existing io.github.khirohis.flutterTurboFetchExample
      ```
    - **iOS 15–16 (pre-CoreDevice)**:
-     Build and install with `fvm flutter run --release -d <DEVICE_ID> -t lib/main.dart` using the same `--dart-define` flags (launch on device if needed), wait for `Complete: 90 measured trials, 9 warmups`, then download the app container via Xcode **Window > Devices and Simulators > Download Container...** and extract `AppData/tmp/turbo-benchmark.jsonl`.
+     From `example/`, build and install with `fvm flutter run --release -d <DEVICE_ID> -t lib/main.dart` using the same `--dart-define` flags (launch on device if needed), wait for `Complete: 90 measured trials, 9 warmups`, then download the app container via Xcode **Window > Devices and Simulators > Download Container...** and extract `AppData/tmp/turbo-benchmark.jsonl`.
 
 4. **Audit, Export, and Summarize**:
    ```bash
+   cd "$(git rev-parse --show-toplevel)"
    python3 tool/benchmark/export_benchmark.py /tmp/ios-device.jsonl /tmp/ios-server.jsonl tool/benchmark/data/ios/<YYYY-MM-DD>
    python3 tool/benchmark/summarize_benchmark.py tool/benchmark/data/ios/<YYYY-MM-DD>-raw.csv
    ```

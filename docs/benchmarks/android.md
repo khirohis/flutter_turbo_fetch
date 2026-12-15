@@ -232,6 +232,7 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
 
 4. **Audit, Export, and Summarize**:
    ```bash
+   cd "$(git rev-parse --show-toplevel)"
    python tool/benchmark/export_benchmark.py /tmp/okhttp-device.log /tmp/okhttp-server.jsonl tool/benchmark/data/android/<YYYY-MM-DD>-okhttp
    python tool/benchmark/summarize_benchmark.py tool/benchmark/data/android/<YYYY-MM-DD>-okhttp-raw.csv
    ```
