@@ -30,7 +30,7 @@
 | ネイティブエラー / 状態 | 共通エラーコード | 判定条件 |
 | :--- | :--- | :--- |
 | `maxResponseBytes` 上限超過 | `maxResponseBytesExceeded` | `Content-Length` または累積読み出し量が上限超過 |
-| キャンセル状態 / `ERROR_WINHTTP_OPERATION_CANCELLED` / `ERROR_INVALID_HANDLE` | `cancel` | キャンセルまたはシャットダウンに伴うハンドル中断 |
+| キャンセル状態 / `ERROR_WINHTTP_OPERATION_CANCELLED` / `ERROR_INVALID_HANDLE` | `cancel` | キャンセルまたはシャットダウンに伴うハンドル中断（リクエストハンドルは排他制御下で中断時のみ別スレッドからクローズされる前提） |
 | `ERROR_WINHTTP_TIMEOUT`（接続 / 送信 / 受信フェーズ） | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発生フェーズに応じて分類 |
 | `ERROR_WINHTTP_SECURE_FAILURE` / `ERROR_WINHTTP_CLIENT_AUTH_CERT_NEEDED` / `SEC_E_*` | `badCertificate` | 証明書検証・TLS 接続エラー |
 | `ERROR_WINHTTP_NAME_NOT_RESOLVED` / `CANNOT_CONNECT` / `CONNECTION_ERROR` / `INVALID_URL` / `UNRECOGNIZED_SCHEME` / `REDIRECT_FAILED` | `connectionError` | 接続不良・名前解決失敗・リダイレクト異常・不正 URL / ヘッダ |

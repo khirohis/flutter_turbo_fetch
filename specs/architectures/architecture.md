@@ -19,10 +19,10 @@
 
 ```text
 [ネイティブ層: FlutterTurboFetchPlugin / TurboHttpExecutor / TurboClientManager or TurboSessionManager]
-  ├─ OS バックグラウンドで HTTP/2 多重化・TLS 復号・チャンク結合を完結
+  ├─ OS バックグラウンドで HTTP/2 多重化（交渉時・HTTP/1.1 自動フォールバック）・TLS 復号・チャンク結合を完結
   ├─ maxResponseBytes 超過時は切り詰めずエラー返却（ストリーム読み出し時は即時中断）
   └─ 完成した単一の生バイト配列 (Uint8List) を 1 リクエスト 1 往復で Dart へ返却
-        │ (Pigeon)
+        │ (Pigeon: 1 リクエスト 1 回の単一コピー)
         ▼
 [Dart Adapter 層: TurboHttpAdapter] → 単一チャンクストリームの ResponseBody へラップ
         │
@@ -33,6 +33,8 @@
   └─ 閾値以上: セマフォ制御下の単発 Worker Isolate へゼロコピー転送
        → 一次デコード（plain / 中間文字列なし JSON）+ mapper 後処理 → ゼロコピー返却
 ```
+
+> **ゼロコピーの適用範囲**: Native → Dart 間は Pigeon による 1 リクエスト 1 回の単一コピーが発生し、`O(1)` ゼロコピーは Dart Main ⇄ Worker Isolate 往復（`TransferableTypedData` / `Isolate.exit`）を指す。
 
 ## 3. 設計上の絶対原則（アンチパターン防止）
 
