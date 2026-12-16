@@ -20,7 +20,7 @@
 
 - **公開 API**: `FlutterTurboFetchOkHttp.setClientFactory` / `OkHttpClientFactory`。既定の HTTP/2・接続プール・同時実行設定を適用済みの `OkHttpClient.Builder` を渡す。
 - **遅延生成と派生キャッシュ（`OkHttpClientManager`）**: 初回リクエスト時に同期的に遅延生成し、リクエスト固有設定（タイムアウト・リダイレクト・非推奨 `allowBadCertificates`）ごとの派生クライアントを有界キャッシュで共有再利用する（アイドル接続・スレッドは OkHttp 標準の自動回収に委ねる）。
-- **実行・読み出し（`OkHttpTurboHttpExecutor`）**: ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。
+- **実行・読み出し（`OkHttpTurboHttpExecutor`）**: ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。エラー判定は下表の上から順に評価する（OkHttp は独自フェーズタイマーを持たないため、例外時は `cancel` が `SocketTimeoutException` より優先）。
 
 | ネイティブ例外 / 状態 | 共通エラーコード | 判定条件 |
 | :--- | :--- | :--- |

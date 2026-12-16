@@ -28,7 +28,8 @@
         │
         ▼
 [Dart Transform 層: TurboTransformer + TurboOptions]
-  ├─ 閾値未満 or stream / mapper なし bytes: Main Isolate で O(1) 解決
+  ├─ stream / mapper なし bytes: Main Isolate で O(1) 解決（空ボディは常に Main で解決）
+  ├─ 閾値未満（plain / json / mapper あり bytes）: Main Isolate で一次デコード＋mapper 実行
   └─ 閾値以上: セマフォ制御下の単発 Worker Isolate へゼロコピー転送
        → 一次デコード（plain / 中間文字列なし JSON）+ mapper 後処理 → ゼロコピー返却
 ```
