@@ -7,6 +7,8 @@
 | **制御系（意思決定・管理）** | ユーザー対話、`AGENTS.md`、`specs/**/*.md` | **日本語** |
 | **成果物系（公開・実装）** | `docs/**/*.md`、`README.md`、`CHANGELOG.md`、`pubspec.yaml`、全ソースコード（`lib/`, `android/`, `darwin/`, `windows/`, `linux/`, `pigeons/`）、テスト・`example/`・`tool/`、Git コミット・PR | **英語（US English）** |
 
+- **仕様と公開ドキュメントの優先順位**: `specs/`（内部仕様）と `docs/`・`README.md`（公開ドキュメント）が食い違った場合は、**`specs/` および現行実装を正本**とし、公開側を追従させる。
+
 ## 2. 英語記述・表記規約
 
 - **スタイル**: 簡潔・能動態・米国英語（`behavior`, `synchronize`, `canceled` 等）。

@@ -20,7 +20,7 @@
 
 - **公開 API**: `FlutterTurboFetchOkHttp.setClientFactory` / `OkHttpClientFactory`。既定の HTTP/2・接続プール・同時実行設定を適用済みの `OkHttpClient.Builder` を渡す。
 - **遅延生成と派生キャッシュ（`OkHttpClientManager`）**: 初回リクエスト時に同期的に遅延生成し、リクエスト固有設定（タイムアウト・リダイレクト・非推奨 `allowBadCertificates`）ごとの派生クライアントを有界キャッシュで共有再利用する（アイドル接続・スレッドは OkHttp 標準の自動回収に委ねる）。
-- **実行・読み出し（`OkHttpTurboHttpExecutor`）**: ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。
+- **実行・読み出し（`OkHttpTurboHttpExecutor`）**: ボディ送信中フェーズを追跡して `sendTimeout` / `receiveTimeout` を識別し、中間バッファリングを避けてレスポンスボディを読み出す。エラー判定は下表の上から順に評価する（OkHttp は独自フェーズタイマーを持たないため、例外時は `cancel` が `SocketTimeoutException` より優先）。
 
 | ネイティブ例外 / 状態 | 共通エラーコード | 判定条件 |
 | :--- | :--- | :--- |
@@ -39,7 +39,7 @@
 - **公開 API**: `FlutterTurboFetchCronet.setEngineFactory` / `CronetEngineFactory`。既定設定（HTTP/2 有効／QUIC 無効）を適用済みの `CronetEngine.Builder` を渡す。
 - **プロバイダ責務と非ブロッキング遅延生成（`CronetClientManager`）**:
   - プラグインは Cronet API のみに依存し、プロバイダ導入（Play Services 版の事前インストール含む）はアプリ側責務とする。
-  - 初回リクエスト時にバックグラウンド非ブロッキングで遅延生成する（ファクトリ実装は UI スレッド非依存とする）。
+  - 初回リクエスト時にバックグラウンド非ブロッキングで遅延生成する（ファクトリ実装は UI スレッド非依存とする）。未生成状態で複数リクエストが同時到達した場合は `synchronized` により生成を直列化し、プロバイダ未導入やファクトリ例外等で失敗した場合は未生成のまま当該リクエストへ `unknown` を返却する（後続リクエストでの再試行が可能）。
 - **実行・固有制約（`CronetTurboHttpExecutor`）**:
   - Engine 固有リソース（タイマー・有界読み出しバッファ等）は中間コピーを抑えつつデタッチ時に解放し、再アタッチ復帰を保証する。
   - 組み込みフェーズタイムアウトを持たないため、接続・送信・受信（無通信アイドル）の独自タイマーで中断・分類する。

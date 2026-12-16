@@ -51,4 +51,16 @@
 - [ ] **6-2. 全プラットフォーム共通厳密プロトコル移行 & 再計測**: 厳密プロトコル（`tool/benchmark/`、`TURBO_BENCHMARK` / `platform`・`engine` メタデータ対応）への移行を進め、Android（`OkHttp3` / `Cronet`）・iOS・Windows・Linux の再計測およびレポート統合を完了（残課題: macOS 実機計測）。
 - [x] **6-3. 全プラットフォームネイティブ層リファクタリング**: Android（OkHttp3 / Cronet）・Windows（WinHTTP）・Linux（libcurl 単一 `curl_multi` イベントループへ刷新）・Darwin（URLSession）の全ネイティブ実装で責務分離・ホットパス最適化・並行安全性強化・決定論的単体テスト拡充を完了。
 - [ ] **6-4. TurboTransformer 閾値最適化**: Apple Silicon 等の超高速シングルコア環境向けに、24KiB 閾値のカスタマイズ（動的チューニング・オプション指定）の設計と実装。
-- [ ] **6-5. ネイティブ通信クライアント・ファクトリ段階導入**: TLS・証明書ピンニング・mTLS・共有クライアント利用に向けたプラットフォーム別静的ファクトリ導入および `allowBadCertificates` の段階廃止。Android（`OkHttp3` / `Cronet`）および iOS / macOS（`URLSession`）の実装・プロセス寿命単一保持化・`@Deprecated` 付与を完了（残課題: Windows `WinHTTP` / Linux `libcurl` C API 構成フック導入および `allowBadCertificates` 完全削除）。
+- [ ] **6-5. ネイティブ通信クライアント・ファクトリ段階導入**: TLS・証明書ピンニング・mTLS・共有クライアント利用に向けたプラットフォーム別静的ファクトリ導入および `allowBadCertificates` の段階廃止。Android（`OkHttp3` / `Cronet`）・iOS / macOS（`URLSession`）・Windows（`WinHTTP`）・Linux（`libcurl`）の全 OS ファクトリ／構成フック実装・`@Deprecated` 付与を完了（残課題: `allowBadCertificates` 完全削除）。
+
+### 残課題の優先順位と次マイルストーン
+
+1. **優先 1 — `6-5` 完了（次リリース `0.2.0` 破壊的変更: `allowBadCertificates` 完全削除）**
+   - **実施範囲**: Dart / Pigeon / 全ネイティブ実装から `allowBadCertificates` を削除し、`example/` をネイティブ設定へ移行する（Pigeon スキーマ変更に伴い、Dart・Android `OkHttp3`/`Cronet`・Darwin CI・Windows・Linux 全 OS の単体テスト修正・再通過を必須とする）。
+   - **着手前論点（`example/` Release ベンチマーク）**: Release (AOT) でローカル／LAN IP の自己署名モックサーバーへ接続するため、単純な `#if DEBUG` 限定ではベンチマークが通らない。モック証明書信頼・ビルドフラグ切替・`example/` 専用ローカル許可フックのいずれを採用するか、および `example/lib/main.dart` の UI スイッチの扱いを着手前に確定する。
+2. **優先 2 — `6-2` 完了（macOS 実機ベンチマーク計測）**
+   - macOS 実機で分割パイプライン厳密プロトコル（N=10＋サーバー監査）を計測し、実測レポートを統合する。
+3. **優先 3 — `6-4`（`TurboTransformer` 閾値最適化）**
+   - Apple Silicon 等の高速シングルコア環境向けに、24KiB 閾値の動的チューニング／オプション設計を検討・実装する。
+
+> **保留事項**: ネイティブクライアントの先行初期化（`prewarm`）および実行中のファクトリ途中入れ替えは、実需が顕在化した段階で再評価する。

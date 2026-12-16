@@ -24,7 +24,7 @@ A high-performance, non-blocking networking plugin for Flutter (`package:dio`).
 | Platform / Dependency | Supported Version | Status |
 | :--- | :--- | :--- |
 | **Flutter** | `>= 3.24.0` | Supported |
-| **Dart** | `>= 3.5.0` | Supported |
+| **Dart** | `^3.5.0` | Supported |
 | **Dio** | `^5.4.0` | Supported |
 | **Android** | `minSdk = 24` (Android 7.0+) • `OkHttp3` (default) or `Cronet` | Tested & Benchmarked (Pixel 10a, OkHttp3 & Cronet) |
 | **iOS** | `iOS 13.0+` • `URLSession` (SPM & CocoaPods) | Tested & Benchmarked (iPhone 17 & iPhone 6s, Release) |
