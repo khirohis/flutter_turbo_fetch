@@ -45,10 +45,10 @@
 
 OS 固有の制約・既定挙動の差分一覧（詳細は各プラットフォーム仕様を参照）。
 
-| プラットフォーム | リダイレクト（非追従時） | タイムアウト意味論（0/負値） | カスタマイズ境界・責任範囲 | 状態既定（Cookie / キャッシュ / プロキシ / 認証） | クライアント寿命 / 上限検証 |
+| プラットフォーム | リダイレクト（非追従時） | タイムアウト意味論（0/負値） | 公開 API・カスタマイズ境界・責任範囲 | 状態既定（Cookie / キャッシュ / プロキシ / 認証） | クライアント寿命 / 上限検証 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Android (OkHttp3)** | `http`/`https` 制限。非追従は 3xx 本文あり | 接続＝確立、送受信＝ソケット I/O アイドル（`<=0` は `0`=無制限） | `Builder`／既存共有返却可。派生でリダイレクト・明示タイムアウト・非推奨 TLS を上書き（共有設定はホスト責務） | Cookie/キャッシュ/認証ストアなし、システムプロキシ | プロセス寿命 / ストリーム即時中断 |
-| **Android (Cronet)** | `http`/`https` 制限。**非追従は 3xx 空ボディ** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`<=0` 無効） | `Builder`／既存共有エンジン返却可（プロトコル等はホスト責務） | Cookie/キャッシュ/認証ストアなし、システムプロキシ | プロセス寿命 / ストリーム即時中断 |
-| **iOS / macOS (`URLSession`)** | `http`/`https` 制限。非追従は 3xx 本文あり | 独自フェーズ経過タイマー（正値のみ有効）＋ OS 60s（>60s 時延長） | `ephemeral` インプレース構成＋認証委譲のみ（Session/デリゲート/スキーム制限は保護；構成変更はホスト責務） | キャッシュ・暗黙 Cookie 永続化・認証ストア明示無効（OS プロキシ・メモリ内 TLS 維持） | プロセス寿命 / 完了後に事後 2 段階検証 |
-| **Windows (`WinHTTP`)** | `http`/`https` 制限。非追従は 3xx 本文あり | WinHTTP 標準（既定 60s/30s、明示フェーズのみ上書き、`<=0` は `0`=無制限） | Session/Request インプレース構成後、明示タイムアウト・非追従・非推奨 TLS をプラグイン上書き | Cookie 永続化/キャッシュなし、OS 自動プロキシ（既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 |
-| **Linux (`libcurl`)** | `http`/`https` 強制・中間応答破棄。非追従は 3xx 本文あり | 接続＝経過、送受信＝独自無通信アイドル（正値のみ有効） | Request easy handle 構成後、スキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・内部コールバック等をプラグイン上書き（`CURLM*` 非露出） | Cookie/キャッシュ無効、環境変数プロキシ（libcurl 既定） | Plugin 破棄時解放 / ストリーム即時中断 |
+| **Android (OkHttp3)** | `http`/`https` 制限。非追従は 3xx 本文あり | 接続＝確立、送受信＝ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。`Builder`／既存共有返却可。派生でリダイレクト・明示タイムアウト・非推奨 TLS を上書き（共有設定はホスト責務） | Cookie/キャッシュ/認証ストアなし、システムプロキシ | プロセス寿命 / ストリーム即時中断 |
+| **Android (Cronet)** | `http`/`https` 制限。**非追従は 3xx 空ボディ** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`<=0` 無効） | `FlutterTurboFetchCronet.setEngineFactory`。`Builder`／既存共有エンジン返却可（プロトコル等はホスト責務） | Cookie/キャッシュ/認証ストアなし、システムプロキシ | プロセス寿命 / ストリーム即時中断 |
+| **iOS / macOS (`URLSession`)** | `http`/`https` 制限。非追従は 3xx 本文あり | 独自フェーズ経過タイマー（正値のみ有効）＋ OS 60s（>60s 時延長） | `FlutterTurboFetchPlugin.setSessionFactory`。`ephemeral` インプレース構成＋認証委譲のみ（Session/デリゲート/スキーム制限は保護；構成変更はホスト責務） | キャッシュ・暗黙 Cookie 永続化・認証ストア明示無効（OS プロキシ・メモリ内 TLS 維持） | プロセス寿命 / 完了後に事後 2 段階検証 |
+| **Windows (`WinHTTP`)** | `http`/`https` 制限。非追従は 3xx 本文あり | WinHTTP 標準（既定 60s/30s、明示フェーズのみ上書き、`<=0` は `0`=無制限） | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `SetRequestConfigurator`。インプレース構成後、明示タイムアウト・非追従・非推奨 TLS をプラグイン上書き | Cookie 永続化/キャッシュなし、OS 自動プロキシ（既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 |
+| **Linux (`libcurl`)** | `http`/`https` 強制・中間応答破棄。非追従は 3xx 本文あり | 接続＝経過、送受信＝独自無通信アイドル（正値のみ有効） | `flutter_turbo_fetch_curl_set_request_configurator`。easy handle 構成後、スキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・内部コールバック等をプラグイン上書き（`CURLM*` 非露出） | Cookie/キャッシュ無効、環境変数プロキシ（libcurl 既定） | Plugin 破棄時解放 / ストリーム即時中断 |
