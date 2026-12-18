@@ -21,7 +21,7 @@
 
 ## 3. `TurboTransformer`（Dio `BackgroundTransformer` 拡張）
 
-単一チャンクの `ResponseBody` から不要なコピーを避けてバイト列を取得し、データ種別と `isolateThresholdBytes`（既定 24KiB）に応じて処理する。**空ボディ（0 byte）は閾値にかかわらず常に Main Isolate で解決する**（ただし `options.responseDecoder != null` の `plain` / `json` は下記カスタムデコーダ規約に従う）。
+単一チャンクの `ResponseBody` から不要なコピーを避けてバイト列を取得し、データ種別と `isolateThresholdBytes`（既定 24KiB、`0` は空以外の全対象ペイロードをオフロード、負値は `RangeError`）に応じて処理する。**空ボディ（0 byte）は閾値にかかわらず常に Main Isolate で解決する**（ただし `options.responseDecoder != null` の `plain` / `json` は下記カスタムデコーダ規約に従う）。
 
 | `ResponseType` | 一次デコード仕様（既定: `responseDecoder == null`） | 空ボディ（0 byte・既定） | 閾値未満（Main Isolate） | 閾値以上（Worker Isolate） |
 | :--- | :--- | :--- | :--- | :--- |

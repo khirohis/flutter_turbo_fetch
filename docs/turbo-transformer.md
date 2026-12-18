@@ -98,7 +98,7 @@ final UserModel user = response.data!;
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. Values `<= 0` offload all non-empty eligible payloads. |
+| `isolateThresholdBytes` | `int` | `24 * 1024` (24KiB) | Byte threshold at or above which eligible payloads offload to a Worker Isolate via `TransferableTypedData`. Must be `>= 0` (throws `RangeError` if `< 0`; `0` offloads all non-empty eligible payloads). |
 | `maxConcurrentIsolates` | `int?` | `max(2, cores - 2)` | Maximum concurrent Worker Isolates permitted by the internal semaphore. Must be `>= 1` (throws `RangeError` if `< 1`). |
 
 ### 3.2 `TurboOptions` Parameters
