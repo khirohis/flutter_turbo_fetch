@@ -247,15 +247,18 @@ class TurboHttpAdapter implements HttpClientAdapter {
       for (final MapEntry(:key, value: rawValues) in rawHeaders.entries) {
         if (key != null && rawValues != null) {
           final normalizedKey = key.toLowerCase();
+          final values = responseHeaders.putIfAbsent(
+            normalizedKey,
+            () => <String>[],
+          );
           if (rawValues is Iterable) {
-            responseHeaders[normalizedKey] = <String>[
-              for (final e in rawValues)
-                if (e != null) e is String ? e : e.toString(),
-            ];
+            for (final e in rawValues) {
+              if (e != null) {
+                values.add(e is String ? e : e.toString());
+              }
+            }
           } else {
-            responseHeaders[normalizedKey] = <String>[
-              rawValues is String ? rawValues : rawValues.toString(),
-            ];
+            values.add(rawValues is String ? rawValues : rawValues.toString());
           }
         }
       }

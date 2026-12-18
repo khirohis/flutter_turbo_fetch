@@ -20,7 +20,7 @@ String _decodePlain(Uint8List bytes) =>
 dynamic _decodeJson(Uint8List bytes) => _jsonUtf8Decoder.convert(bytes);
 
 class TurboTransformer extends BackgroundTransformer {
-  /// Default byte threshold (24KiB) above which parsing is offloaded to a worker Isolate.
+  /// Default byte threshold (24KiB) at or above which parsing is offloaded to a worker Isolate.
   static const int defaultIsolateThresholdBytes = 24 * 1024;
 
   /// Default minimum number of concurrent worker Isolates.
@@ -29,7 +29,7 @@ class TurboTransformer extends BackgroundTransformer {
   /// Semaphore to constrain concurrent Isolates and prevent OS thread saturation.
   final _Semaphore _semaphore;
 
-  /// Byte threshold above which parsing is offloaded to a worker Isolate (default: [defaultIsolateThresholdBytes]).
+  /// Byte threshold at or above which parsing is offloaded to a worker Isolate (default: [defaultIsolateThresholdBytes]; must be non-negative, throws [RangeError] if `< 0`).
   final int isolateThresholdBytes;
 
   /// Maximum number of concurrently running worker Isolates.
@@ -52,6 +52,13 @@ class TurboTransformer extends BackgroundTransformer {
     required this.isolateThresholdBytes,
     required this.maxConcurrentIsolates,
   }) : _semaphore = _Semaphore(maxConcurrentIsolates) {
+    if (isolateThresholdBytes < 0) {
+      throw RangeError.value(
+        isolateThresholdBytes,
+        'isolateThresholdBytes',
+        'Must be non-negative',
+      );
+    }
     if (maxConcurrentIsolates < 1) {
       throw RangeError.value(
         maxConcurrentIsolates,
@@ -90,10 +97,28 @@ class TurboTransformer extends BackgroundTransformer {
         return bytes;
       }
 
+      final isJsonContent =
+          responseType == ResponseType.json && _hasJsonContentType(responseBody);
+
+      final responseDecoder = options.responseDecoder;
+      if (responseDecoder != null &&
+          (responseType == ResponseType.plain ||
+              responseType == ResponseType.json)) {
+        return await _transformWithCustomDecoder(
+          bytes: bytes,
+          options: options,
+          responseBody: responseBody,
+          responseDecoder: responseDecoder,
+          isJsonContent: isJsonContent,
+          mapper: mapper,
+        );
+      }
+
       final (_ByteDecoder? decode, Object? emptyValue) = switch (responseType) {
         ResponseType.bytes => (null, bytes),
         ResponseType.plain => (_decodePlain, ''),
-        ResponseType.json => (_decodeJson, null),
+        ResponseType.json =>
+          isJsonContent ? (_decodeJson, null) : (_decodePlain, ''),
         ResponseType.stream => throw StateError('Unreachable'),
       };
 
@@ -146,6 +171,42 @@ class TurboTransformer extends BackgroundTransformer {
       bytesBuilder.add(chunk);
     }
     return bytesBuilder.takeBytes();
+  }
+
+  static bool _hasJsonContentType(ResponseBody responseBody) {
+    final values = responseBody.headers[Headers.contentTypeHeader];
+    if (values == null || values.isEmpty) {
+      return false;
+    }
+    return Transformer.isJsonMimeType(values.first);
+  }
+
+  /// Runs a custom [ResponseDecoder] (and optional JSON decode / [mapper]) on
+  /// the Main Isolate because [RequestOptions] and [ResponseBody] cannot cross
+  /// Isolate boundaries.
+  Future<dynamic> _transformWithCustomDecoder({
+    required Uint8List bytes,
+    required RequestOptions options,
+    required ResponseBody responseBody,
+    required ResponseDecoder responseDecoder,
+    required bool isJsonContent,
+    required TurboResponseMapper<dynamic>? mapper,
+  }) async {
+    final decodedText = await responseDecoder(
+      bytes,
+      options,
+      responseBody..stream = const Stream.empty(),
+    );
+
+    final dynamic decoded;
+    if (isJsonContent) {
+      decoded = (decodedText != null && decodedText.isNotEmpty)
+          ? jsonDecode(decodedText)
+          : null;
+    } else {
+      decoded = decodedText;
+    }
+    return mapper != null ? mapper(decoded) : decoded;
   }
 
   static dynamic _applyPipeline(
