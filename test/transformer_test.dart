@@ -128,6 +128,27 @@ void main() {
         expect(mappedPlainResult, 'HELLO TURBO');
       });
 
+      test('replaces malformed UTF-8 sequences with U+FFFD for ResponseType.plain', () async {
+        final transformer = TurboTransformer(isolateThresholdBytes: 16);
+        final smallMalformed = Uint8List.fromList(<int>[0x41, 0xFF, 0xFE, 0x42]);
+        final smallResult = await transformer.transformResponse(
+          RequestOptions(path: '/malformed-small', responseType: ResponseType.plain),
+          ResponseBody.fromBytes(smallMalformed, 200),
+        );
+        expect(smallResult, 'A\uFFFD\uFFFDB');
+
+        final largeMalformed = Uint8List.fromList(<int>[
+          ...List<int>.filled(16, 0x41),
+          0xFF,
+          0x42,
+        ]);
+        final largeResult = await transformer.transformResponse(
+          RequestOptions(path: '/malformed-large', responseType: ResponseType.plain),
+          ResponseBody.fromBytes(largeMalformed, 200),
+        );
+        expect(largeResult, '${'A' * 16}\uFFFDB');
+      });
+
       test('decodes ResponseType.json with and without mapper on Main Isolate', () async {
         final transformer = TurboTransformer(isolateThresholdBytes: 24 * 1024);
         final jsonBytes = Uint8List.fromList(utf8.encode('{"status":"ok"}'));
@@ -389,6 +410,63 @@ void main() {
           nonSendablePort.close();
         }
       });
+
+      test('enforces exact < / >= isolateThresholdBytes boundaries and offloads 1-byte payload when threshold is 0', () async {
+        final mainIsolateName = Isolate.current.debugName;
+
+        // 1. Exact threshold boundary: N - 1 stays on Main, N offloads to Worker
+        const threshold = 64;
+        final boundaryTransformer = TurboTransformer(
+          isolateThresholdBytes: threshold,
+        );
+
+        final belowThresholdIsolate = await boundaryTransformer.transformResponse(
+          TurboOptions<String?>(
+            responseType: ResponseType.plain,
+            mapper: isolateNameMapper,
+          ).compose(BaseOptions(), '/below-threshold'),
+          ResponseBody.fromBytes(Uint8List.fromList(List<int>.filled(threshold - 1, 0x61)), 200),
+        );
+        expect(belowThresholdIsolate, equals(mainIsolateName));
+
+        final atThresholdIsolate = await boundaryTransformer.transformResponse(
+          TurboOptions<String?>(
+            responseType: ResponseType.plain,
+            mapper: isolateNameMapper,
+          ).compose(BaseOptions(), '/at-threshold'),
+          ResponseBody.fromBytes(Uint8List.fromList(List<int>.filled(threshold, 0x61)), 200),
+        );
+        expect(atThresholdIsolate, isNot(equals(mainIsolateName)));
+
+        // 2. Threshold 0 offloads 1-byte non-empty payloads for bytes (with mapper), plain, and json
+        final zeroThresholdTransformer = TurboTransformer(
+          isolateThresholdBytes: 0,
+        );
+        final oneByteJson = Uint8List.fromList(utf8.encode('1'));
+
+        for (final responseType in <ResponseType>[
+          ResponseType.bytes,
+          ResponseType.plain,
+          ResponseType.json,
+        ]) {
+          final isolateName = await zeroThresholdTransformer.transformResponse(
+            TurboOptions<String?>(
+              responseType: responseType,
+              mapper: isolateNameMapper,
+            ).compose(BaseOptions(), '/zero-threshold-${responseType.name}'),
+            ResponseBody.fromBytes(
+              oneByteJson,
+              200,
+              headers: responseType == ResponseType.json ? _jsonHeaders() : null,
+            ),
+          );
+          expect(
+            isolateName,
+            isNot(equals(mainIsolateName)),
+            reason: '1-byte $responseType payload must offload when isolateThresholdBytes == 0',
+          );
+        }
+      });
     });
 
     group('Concurrency & resource protection', () {
@@ -419,6 +497,33 @@ void main() {
 
         final results = await Future.wait(futures);
         expect(results, <int>[0, 1, 2, 3, 4, 5]);
+      });
+
+      test('releases semaphore permit when a Worker Isolate throws so subsequent tasks proceed', () async {
+        final transformer = TurboTransformer(
+          isolateThresholdBytes: 16,
+          maxConcurrentIsolates: 1,
+        );
+        final malformedLargeJson = Uint8List.fromList(
+          utf8.encode('{invalid-${'z' * 32}'),
+        );
+        final validLargeJson = Uint8List.fromList(
+          utf8.encode('{"ok":true,"pad":"${'a' * 32}"}'),
+        );
+
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(path: '/worker-fail', responseType: ResponseType.json),
+            ResponseBody.fromBytes(malformedLargeJson, 200, headers: _jsonHeaders()),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+
+        final nextResult = await transformer.transformResponse(
+          RequestOptions(path: '/worker-recover', responseType: ResponseType.json),
+          ResponseBody.fromBytes(validLargeJson, 200, headers: _jsonHeaders()),
+        );
+        expect(nextResult, <String, dynamic>{'ok': true, 'pad': 'a' * 32});
       });
     });
 
@@ -858,7 +963,7 @@ void main() {
         expect(jsonResult, <String, dynamic>{'empty': true});
       });
 
-      test('handles null and empty-string return values from responseDecoder per Dio semantics', () async {
+      test('normalizes null and empty-string responseDecoder results for json while preserving plain values', () async {
         final transformer = TurboTransformer();
         final sampleBytes = Uint8List.fromList(<int>[1, 2, 3]);
 

@@ -20,7 +20,7 @@ String _decodePlain(Uint8List bytes) =>
 dynamic _decodeJson(Uint8List bytes) => _jsonUtf8Decoder.convert(bytes);
 
 class TurboTransformer extends BackgroundTransformer {
-  /// Default byte threshold (24KiB) above which parsing is offloaded to a worker Isolate.
+  /// Default byte threshold (24KiB) at or above which parsing is offloaded to a worker Isolate.
   static const int defaultIsolateThresholdBytes = 24 * 1024;
 
   /// Default minimum number of concurrent worker Isolates.
@@ -29,7 +29,7 @@ class TurboTransformer extends BackgroundTransformer {
   /// Semaphore to constrain concurrent Isolates and prevent OS thread saturation.
   final _Semaphore _semaphore;
 
-  /// Byte threshold above which parsing is offloaded to a worker Isolate (default: [defaultIsolateThresholdBytes]).
+  /// Byte threshold at or above which parsing is offloaded to a worker Isolate (default: [defaultIsolateThresholdBytes]; must be non-negative, throws [RangeError] if `< 0`).
   final int isolateThresholdBytes;
 
   /// Maximum number of concurrently running worker Isolates.

@@ -31,5 +31,5 @@
 
 1. **共通エラーコード（8 種）**: [`native-layer.md`](../architectures/native-layer.md) 全 8 種のネイティブ分類および Dart 側 `DioExceptionType` 変換。
 2. **ネイティブ層共通不変条件**: [`native-layer.md`](../architectures/native-layer.md) §2 の全項目。
-3. **Dart 層境界値**: 4 種 `ResponseType`、空ボディ（0 byte）、`isolateThresholdBytes`（24KiB）境界。
+3. **Dart 層境界値**: 4 種 `ResponseType`、`Content-Type` 判定（JSON / 非 JSON MIME）、カスタム `responseDecoder`、空ボディ（0 byte）、`isolateThresholdBytes` 境界（負値拒否 / `0` / 24KiB 閾値）、レスポンスヘッダ衝突マージ。
 4. **キャンセルとライフサイクル**: `cancelFuture` 伝播、`close(force: false / true)` 後の状態遷移。
