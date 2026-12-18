@@ -90,6 +90,19 @@ class TurboTransformer extends BackgroundTransformer {
         return bytes;
       }
 
+      final responseDecoder = options.responseDecoder;
+      if (responseDecoder != null &&
+          (responseType == ResponseType.plain ||
+              responseType == ResponseType.json)) {
+        return await _transformWithCustomDecoder(
+          bytes: bytes,
+          options: options,
+          responseBody: responseBody,
+          responseDecoder: responseDecoder,
+          mapper: mapper,
+        );
+      }
+
       final (_ByteDecoder? decode, Object? emptyValue) = switch (responseType) {
         ResponseType.bytes => (null, bytes),
         ResponseType.plain => (_decodePlain, ''),
@@ -146,6 +159,33 @@ class TurboTransformer extends BackgroundTransformer {
       bytesBuilder.add(chunk);
     }
     return bytesBuilder.takeBytes();
+  }
+
+  /// Runs a custom [ResponseDecoder] (and optional JSON decode / [mapper]) on
+  /// the Main Isolate because [RequestOptions] and [ResponseBody] cannot cross
+  /// Isolate boundaries.
+  Future<dynamic> _transformWithCustomDecoder({
+    required Uint8List bytes,
+    required RequestOptions options,
+    required ResponseBody responseBody,
+    required ResponseDecoder responseDecoder,
+    required TurboResponseMapper<dynamic>? mapper,
+  }) async {
+    final decodedText = await responseDecoder(
+      bytes,
+      options,
+      responseBody..stream = const Stream.empty(),
+    );
+
+    final dynamic decoded;
+    if (options.responseType == ResponseType.json) {
+      decoded = (decodedText != null && decodedText.isNotEmpty)
+          ? jsonDecode(decodedText)
+          : null;
+    } else {
+      decoded = decodedText;
+    }
+    return mapper != null ? mapper(decoded) : decoded;
   }
 
   static dynamic _applyPipeline(

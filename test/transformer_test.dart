@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_turbo_fetch/flutter_turbo_fetch.dart';
+import 'package:flutter_turbo_fetch/src/messages.g.dart';
 import 'package:flutter_turbo_fetch/src/turbo_timeline.dart';
 
 import 'test_helpers.dart';
@@ -571,6 +572,396 @@ void main() {
         span!.finish();
         span.finish();
         expectBalancedAsyncSpan(events, 'TurboFetch.transform', 1);
+      });
+    });
+
+    group('Custom responseDecoder', () {
+      test('uses sync and async responseDecoder for plain and json with and without mapper', () async {
+        final transformer = TurboTransformer();
+        // Raw non-UTF-8 bytes (e.g., Shift-JIS "あ" = 0x82 0xA0) that UTF-8 decoding would corrupt.
+        final customBytes = Uint8List.fromList(<int>[0x82, 0xA0]);
+        List<int>? capturedBytes;
+        RequestOptions? capturedOptions;
+        bool? capturedStreamWasEmpty;
+        List<String>? capturedCharsetHeader;
+        int? capturedStatusCode;
+
+        String syncPlainDecoder(
+          List<int> responseBytes,
+          RequestOptions options,
+          ResponseBody responseBody,
+        ) {
+          capturedBytes = responseBytes;
+          capturedOptions = options;
+          capturedCharsetHeader = responseBody.headers['content-type'];
+          capturedStatusCode = responseBody.statusCode;
+          return 'decoded:${responseBytes.join(',')}';
+        }
+
+        // 1. Sync responseDecoder for plain (no mapper)
+        final plainOptions = RequestOptions(
+          path: '/custom-plain',
+          responseType: ResponseType.plain,
+          responseDecoder: (bytes, options, body) async {
+            capturedStreamWasEmpty = await body.stream.isEmpty;
+            return syncPlainDecoder(bytes, options, body);
+          },
+        );
+        final plainBody = ResponseBody.fromBytes(
+          customBytes,
+          202,
+          headers: <String, List<String>>{
+            'content-type': <String>['text/plain; charset=shift_jis'],
+          },
+        );
+        final plainResult = await transformer.transformResponse(
+          plainOptions,
+          plainBody,
+        );
+        expect(plainResult, 'decoded:130,160');
+        expect(capturedBytes, customBytes);
+        expect(identical(capturedOptions, plainOptions), isTrue);
+        expect(capturedStreamWasEmpty, isTrue);
+        expect(capturedCharsetHeader, <String>['text/plain; charset=shift_jis']);
+        expect(capturedStatusCode, 202);
+
+        // 2. Sync responseDecoder for plain with TurboOptions.plain mapper
+        final mappedPlain = await transformer.transformResponse(
+          TurboOptions<String>.plain(
+            mapper: (text) => text.toUpperCase(),
+            responseDecoder: syncPlainDecoder,
+          ).compose(BaseOptions(), '/custom-plain-mapped'),
+          ResponseBody.fromBytes(customBytes, 200),
+        );
+        expect(mappedPlain, 'DECODED:130,160');
+
+        // 3. Sync responseDecoder for json (no mapper)
+        final jsonResult = await transformer.transformResponse(
+          RequestOptions(
+            path: '/custom-json',
+            responseType: ResponseType.json,
+            responseDecoder: (bytes, _, __) =>
+                '{"hex":"${bytes.map((b) => b.toRadixString(16)).join()}"}',
+          ),
+          ResponseBody.fromBytes(customBytes, 200),
+        );
+        expect(jsonResult, <String, dynamic>{'hex': '82a0'});
+
+        // 4. Async responseDecoder for json with TurboOptions.json mapper
+        final mappedJson = await transformer.transformResponse(
+          TurboOptions<TestUser>.json(
+            mapper: (json) =>
+                TestUser((json as Map<String, dynamic>)['name'] as String),
+            responseDecoder: (bytes, _, __) async =>
+                '{"name":"async-${bytes.length}"}',
+          ).compose(BaseOptions(), '/custom-json-mapped'),
+          ResponseBody.fromBytes(customBytes, 200),
+        );
+        expect(mappedJson, const TestUser('async-2'));
+      });
+
+      test('honors BaseOptions.responseDecoder and per-request TurboOptions override via Dio', () async {
+        final rawBytes = Uint8List.fromList(<int>[0x82, 0xA0]);
+        final fakeApi = FakeTurboFetchHostApi(
+          onExecute: (_) async => TurboHttpResponse(
+            statusCode: 200,
+            body: rawBytes,
+          ),
+        );
+        final dio = createTestDio(fakeApi);
+        dio.options.responseDecoder = (bytes, _, __) =>
+            '{"source":"base","len":${bytes.length}}';
+
+        // 1. Inherits BaseOptions.responseDecoder
+        final baseResponse = await dio.get<Map<String, dynamic>>(
+          'https://example.com/base',
+        );
+        expect(baseResponse.data, <String, dynamic>{'source': 'base', 'len': 2});
+
+        // 2. Per-request TurboOptions overrides BaseOptions.responseDecoder
+        final overrideResponse = await dio.get<String>(
+          'https://example.com/override',
+          options: TurboOptions<String>(
+            responseType: ResponseType.plain,
+            responseDecoder: (bytes, _, __) => 'override:${bytes.length}',
+          ),
+        );
+        expect(overrideResponse.data, 'override:2');
+      });
+
+      test('does not invoke responseDecoder for stream or bytes and still offloads large bytes with mapper', () async {
+        final mainIsolateName = Isolate.current.debugName ?? 'main';
+        final transformer = TurboTransformer(isolateThresholdBytes: 64);
+        var decoderCalls = 0;
+        String countingDecoder(
+          List<int> bytes,
+          RequestOptions options,
+          ResponseBody body,
+        ) {
+          decoderCalls++;
+          return 'unexpected';
+        }
+
+        final baseOptions = BaseOptions(responseDecoder: countingDecoder);
+
+        // 1. ResponseType.stream ignores responseDecoder
+        final streamBody = ResponseBody.fromBytes(Uint8List(128), 200);
+        final streamResult = await transformer.transformResponse(
+          Options(responseType: ResponseType.stream).compose(baseOptions, '/s'),
+          streamBody,
+        );
+        expect(identical(streamResult, streamBody), isTrue);
+        expect(decoderCalls, 0);
+
+        // 2. ResponseType.bytes (no mapper) ignores responseDecoder
+        final rawBytes = Uint8List(128)..[0] = 55;
+        final bytesResult = await transformer.transformResponse(
+          Options(responseType: ResponseType.bytes).compose(baseOptions, '/b'),
+          ResponseBody.fromBytes(rawBytes, 200),
+        );
+        expect(bytesResult, rawBytes);
+        expect(decoderCalls, 0);
+
+        // 3. ResponseType.bytes (with mapper >= threshold) still offloads to Worker Isolate
+        final mappedBytes = await transformer.transformResponse(
+          TurboOptions<String>.bytes(
+            mapper: typedBytesIsolateMapper,
+          ).compose(baseOptions, '/b-mapped'),
+          ResponseBody.fromBytes(rawBytes, 200),
+        ) as String;
+        expect(decoderCalls, 0);
+        expect(mappedBytes, startsWith('len=128;first=55;isolate='));
+        expect(mappedBytes, isNot('len=128;first=55;isolate=$mainIsolateName'));
+      });
+
+      test('runs plain and json with responseDecoder entirely on Main Isolate regardless of isolateThresholdBytes', () async {
+        final mainIsolateName = Isolate.current.debugName;
+        final events = <TurboTimelineEvent>[];
+        debugTurboTimelineObserver = events.add;
+        addTearDown(() => debugTurboTimelineObserver = null);
+
+        final transformer = TurboTransformer(isolateThresholdBytes: 32);
+        final largePayload = Uint8List.fromList(utf8.encode('x' * 256));
+        final nonSendablePort = ReceivePort();
+
+        try {
+          // 1. Large plain with responseDecoder and non-sendable closure mapper stays on Main Isolate
+          final plainResult = await transformer.transformResponse(
+            TurboOptions<String?>.plain(
+              responseDecoder: (bytes, _, __) =>
+                  'decoded-${bytes.length}-${nonSendablePort.isBroadcast}',
+              mapper: (text) => '$text@${Isolate.current.debugName}',
+            ).compose(BaseOptions(), '/large-custom-plain'),
+            ResponseBody.fromBytes(largePayload, 200),
+          );
+          expect(plainResult, 'decoded-256-false@$mainIsolateName');
+
+          // 2. Large json with responseDecoder and non-sendable closure mapper stays on Main Isolate
+          final jsonResult = await transformer.transformResponse(
+            TurboOptions<String?>.json(
+              responseDecoder: (bytes, _, __) =>
+                  '{"size":${bytes.length},"b":${nonSendablePort.isBroadcast}}',
+              mapper: (json) {
+                final map = json as Map<String, dynamic>;
+                return '${map['size']}:${map['b']}@${Isolate.current.debugName}';
+              },
+            ).compose(BaseOptions(), '/large-custom-json'),
+            ResponseBody.fromBytes(largePayload, 200),
+          );
+          expect(jsonResult, '256:false@$mainIsolateName');
+        } finally {
+          nonSendablePort.close();
+        }
+
+        // Verify no Worker Isolate offload spans occurred and transform spans closed with offloaded=false.
+        final transformFinishes = events
+            .where((e) => e.name == 'TurboFetch.transform' && e.phase == 'finish')
+            .toList();
+        expect(transformFinishes, hasLength(2));
+        for (final event in transformFinishes) {
+          expect(event.arguments?['offloaded'], isFalse);
+        }
+        expect(
+          events.where((e) => e.name == 'TurboFetch.semaphoreWait'),
+          isEmpty,
+        );
+        expect(
+          events.where((e) => e.name == 'TurboFetch.offload'),
+          isEmpty,
+        );
+      });
+
+      test('invokes responseDecoder even for empty (0-byte) payloads on plain and json', () async {
+        final transformer = TurboTransformer(isolateThresholdBytes: 0);
+        final emptyBytes = Uint8List(0);
+        var plainCalls = 0;
+        var jsonCalls = 0;
+
+        final plainResult = await transformer.transformResponse(
+          RequestOptions(
+            path: '/empty-custom-plain',
+            responseType: ResponseType.plain,
+            responseDecoder: (bytes, _, __) {
+              plainCalls++;
+              expect(bytes, isEmpty);
+              return 'empty-decoded';
+            },
+          ),
+          ResponseBody.fromBytes(emptyBytes, 204),
+        );
+        expect(plainCalls, 1);
+        expect(plainResult, 'empty-decoded');
+
+        final jsonResult = await transformer.transformResponse(
+          RequestOptions(
+            path: '/empty-custom-json',
+            responseType: ResponseType.json,
+            responseDecoder: (bytes, _, __) {
+              jsonCalls++;
+              expect(bytes, isEmpty);
+              return '{"empty":true}';
+            },
+          ),
+          ResponseBody.fromBytes(emptyBytes, 204),
+        );
+        expect(jsonCalls, 1);
+        expect(jsonResult, <String, dynamic>{'empty': true});
+      });
+
+      test('handles null and empty-string return values from responseDecoder per Dio semantics', () async {
+        final transformer = TurboTransformer();
+        final sampleBytes = Uint8List.fromList(<int>[1, 2, 3]);
+
+        // 1. json + null decoded -> null (and mapper receives null)
+        final jsonNull = await transformer.transformResponse(
+          RequestOptions(
+            path: '/json-null',
+            responseType: ResponseType.json,
+            responseDecoder: (_, __, ___) => null,
+          ),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(jsonNull, isNull);
+
+        final jsonNullMapped = await transformer.transformResponse(
+          TurboOptions<String>.json(
+            responseDecoder: (_, __, ___) => null,
+            mapper: (data) => data == null ? 'got-null' : 'unexpected',
+          ).compose(BaseOptions(), '/json-null-mapped'),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(jsonNullMapped, 'got-null');
+
+        // 2. json + empty string decoded -> null without invoking jsonDecode
+        final jsonEmptyString = await transformer.transformResponse(
+          RequestOptions(
+            path: '/json-empty-str',
+            responseType: ResponseType.json,
+            responseDecoder: (_, __, ___) => '',
+          ),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(jsonEmptyString, isNull);
+
+        final jsonEmptyStringMapped = await transformer.transformResponse(
+          TurboOptions<String>.json(
+            responseDecoder: (_, __, ___) => '',
+            mapper: (data) => data == null ? 'empty-as-null' : 'unexpected',
+          ).compose(BaseOptions(), '/json-empty-str-mapped'),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(jsonEmptyStringMapped, 'empty-as-null');
+
+        // 3. plain + null decoded -> returns null as-is (generic mapper receives null)
+        final plainNull = await transformer.transformResponse(
+          RequestOptions(
+            path: '/plain-null',
+            responseType: ResponseType.plain,
+            responseDecoder: (_, __, ___) => null,
+          ),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(plainNull, isNull);
+
+        final plainNullGenericMapped = await transformer.transformResponse(
+          TurboOptions<String>(
+            responseType: ResponseType.plain,
+            responseDecoder: (_, __, ___) => null,
+            mapper: (data) => data == null ? 'plain-null' : 'unexpected',
+          ).compose(BaseOptions(), '/plain-null-mapped'),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(plainNullGenericMapped, 'plain-null');
+
+        // 4. plain + null decoded with TurboOptions.plain throws TypeError (mapper expects non-null String)
+        await expectLater(
+          transformer.transformResponse(
+            TurboOptions<String>.plain(
+              responseDecoder: (_, __, ___) => null,
+              mapper: (text) => text,
+            ).compose(BaseOptions(), '/plain-null-typed'),
+            ResponseBody.fromBytes(sampleBytes, 200),
+          ),
+          throwsA(isA<TypeError>()),
+        );
+      });
+
+      test('propagates decoder and jsonDecode exceptions while finishing Timeline spans', () async {
+        final events = <TurboTimelineEvent>[];
+        debugTurboTimelineObserver = events.add;
+        addTearDown(() => debugTurboTimelineObserver = null);
+
+        final transformer = TurboTransformer();
+        final sampleBytes = Uint8List.fromList(<int>[1, 2, 3]);
+
+        // 1. Sync exception from responseDecoder
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(
+              path: '/decoder-sync-error',
+              responseType: ResponseType.plain,
+              responseDecoder: (_, __, ___) => throw StateError('sync decode failed'),
+            ),
+            ResponseBody.fromBytes(sampleBytes, 200),
+          ),
+          throwsStateError,
+        );
+
+        // 2. Async error from responseDecoder
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(
+              path: '/decoder-async-error',
+              responseType: ResponseType.json,
+              responseDecoder: (_, __, ___) async =>
+                  throw StateError('async decode failed'),
+            ),
+            ResponseBody.fromBytes(sampleBytes, 200),
+          ),
+          throwsStateError,
+        );
+
+        // 3. Malformed JSON returned by responseDecoder -> FormatException
+        await expectLater(
+          transformer.transformResponse(
+            RequestOptions(
+              path: '/decoder-bad-json',
+              responseType: ResponseType.json,
+              responseDecoder: (_, __, ___) => '{not-valid-json',
+            ),
+            ResponseBody.fromBytes(sampleBytes, 200),
+          ),
+          throwsA(isA<FormatException>()),
+        );
+
+        final starts = events
+            .where((e) => e.name == 'TurboFetch.transform' && e.phase == 'start')
+            .length;
+        final finishes = events
+            .where((e) => e.name == 'TurboFetch.transform' && e.phase == 'finish')
+            .length;
+        expect(starts, 3);
+        expect(finishes, 3);
       });
     });
   });
