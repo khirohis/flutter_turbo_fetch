@@ -193,12 +193,16 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
 ## 6. Reproducing the Benchmark
 
 ### 6.1 Prerequisites
+
 1. Physical Android device (connected via USB for `adb` + same Wi-Fi LAN as the host PC, screen timeout extended) or Android Emulator.
 2. FVM Flutter `3.47.8`, Node.js, Python 3, OpenSSL, and `adb`.
 
 ### 6.2 Common Steps (`OkHttp3` Default)
 
+*Run the following steps from the repository root.*
+
 1. **Generate Temporary SAN-Enabled Local TLS Certificate** (outside the repository, e.g., `%TEMP%` or `/tmp`):
+
    ```bash
    openssl req -x509 -newkey rsa:2048 -nodes -days 7 \
      -keyout /tmp/bench-key.pem -out /tmp/bench-cert.pem \
@@ -208,6 +212,7 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
    ```
 
 2. **Start Mock Server (LAN mode with line-flushed logging)**:
+
    ```bash
    HOST=<LAN_IP> PORT=8444 REQUIRE_TLS=1 BENCHMARK_LOG=1 \
      CERT_PATH=/tmp/bench-cert.pem KEY_PATH=/tmp/bench-key.pem \
@@ -215,6 +220,7 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
    ```
 
 3. **Build Release APK & Run on Device**:
+
    ```bash
    SHA=$(git rev-parse HEAD)
    cd example
@@ -231,13 +237,15 @@ Although `TurboFetch` reports higher per-trial `RSS Delta` (`+60.4 MiB` on `OkHt
    ```
 
 4. **Audit, Export, and Summarize**:
+
    ```bash
    cd "$(git rev-parse --show-toplevel)"
-   python tool/benchmark/export_benchmark.py /tmp/okhttp-device.log /tmp/okhttp-server.jsonl tool/benchmark/data/android/<YYYY-MM-DD>-okhttp
-   python tool/benchmark/summarize_benchmark.py tool/benchmark/data/android/<YYYY-MM-DD>-okhttp-raw.csv
+   python3 tool/benchmark/export_benchmark.py /tmp/okhttp-device.log /tmp/okhttp-server.jsonl tool/benchmark/data/android/<YYYY-MM-DD>-okhttp
+   python3 tool/benchmark/summarize_benchmark.py tool/benchmark/data/android/<YYYY-MM-DD>-okhttp-raw.csv
    ```
 
 ### 6.3 Reproducing `Cronet`
+
 Temporarily configure `flutter_turbo_fetch.androidEngine=cronet` in `example/android/gradle.properties`, add `org.chromium.net:cronet-embedded:143.7445.0` to `example/android/app/build.gradle.kts`, register the temporary SAN certificate via Android Network Security Config (`network_security_config.xml`), build with `--dart-define=BENCHMARK_LOCAL_TLS=false` (keeping local TLS bypass for `IO` / `dio_http2` only) and `--dart-define=BENCHMARK_ENGINE=cronet`, and revert all temporary changes after exporting `tool/benchmark/data/android/<YYYY-MM-DD>-cronet-*.csv`.
 
 ---

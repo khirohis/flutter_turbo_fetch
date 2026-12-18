@@ -116,12 +116,16 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
 ## 4. Reproducing the Benchmark
 
 ### 4.1 Prerequisites
+
 1. 64-bit Linux (`linux-x64`) with GTK 3 development headers, CMake, Ninja, `libcurl` (`libcurl4-openssl-dev` with HTTP/2 support), and a C++17 compiler.
 2. FVM Flutter `3.47.8`, Node.js, Python 3, and OpenSSL.
 
 ### 4.2 Steps
 
+*Run the following steps from the repository root.*
+
 1. **Generate Temporary Local TLS Certificate (with loopback SAN)**:
+
    ```bash
    mkdir -p /tmp/turbo-linux-bench
    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 \
@@ -132,6 +136,7 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
    ```
 
 2. **Start Mock Server (in a separate terminal)**:
+
    ```bash
    HOST=127.0.0.1 PORT=8443 REQUIRE_TLS=1 BENCHMARK_LOG=1 \
      CERT_PATH=/tmp/turbo-linux-bench/cert.pem \
@@ -140,6 +145,7 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
    ```
 
 3. **Build and Run Linux Release Binary**:
+
    ```bash
    SHA=$(git rev-parse HEAD)
    cd example
@@ -150,9 +156,11 @@ Comparing isolated `Parse Time` across payload steps illustrates the trade-off b
      --dart-define=BENCHMARK_SOURCE_SHA="$SHA"
    ./build/linux/x64/release/bundle/flutter_turbo_fetch_example
    ```
+
    Wait until the app displays `Complete: 90 measured trials, 9 warmups` (or `/tmp/turbo-benchmark.jsonl` records `"type":"session_complete"`), then close both the app and the mock server.
 
 4. **Audit, Export, and Summarize Evidence**:
+
    ```bash
    cd "$(git rev-parse --show-toplevel)"
    DATE=$(date +%Y-%m-%d)

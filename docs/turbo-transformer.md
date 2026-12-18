@@ -9,7 +9,7 @@ This document provides architectural highlights, JSON usage examples, configurat
 ### 1.1 Full Support for All 4 Dio ResponseTypes + Typed Model Mapping
 
 - **`ResponseType.stream` (`ResponseBody`)**:
-  `TurboHttpAdapter` receives and concatenates response bytes natively in the background, wrapping the result in a single-chunk `ResponseBody.fromBytes` (backed by `Stream.value(bytes)`). `TurboTransformer` returns this `ResponseBody` directly in $O(1)$ without falling back to a separate adapter or draining the stream, preserving Dio type compatibility. *Because the full body is buffered before returning, use a separate `Dio` instance with standard `IOHttpClientAdapter` for SSE / infinite streams or very large downloads requiring incremental `onReceiveProgress`.*
+  `TurboHttpAdapter` receives and concatenates response bytes natively in the background, wrapping the result in a single-chunk `ResponseBody.fromBytes` (backed by `Stream.value(bytes)`). `TurboTransformer` returns this `ResponseBody` directly in $O(1)$ without falling back to a separate adapter or draining the stream (applying `mapper` synchronously on the Main Isolate if provided), preserving Dio type compatibility. *Because the full body is buffered before returning, use a separate `Dio` instance with standard `IOHttpClientAdapter` for SSE / infinite streams or very large downloads requiring incremental `onReceiveProgress`.*
 - **`ResponseType.bytes` (`Uint8List`)**:
   Because the native layer yields a pre-assembled byte array in a single chunk, `TurboTransformer` extracts the buffer via `BytesBuilder(copy: false)` with zero re-allocation. If `TurboOptions(mapper: ...)` is provided (e.g., custom binary decoders/protobuf), mapping is automatically offloaded to a Worker Isolate for payloads meeting or exceeding the size threshold.
 - **`ResponseType.plain` (`String`)**:
@@ -28,6 +28,7 @@ This document provides architectural highlights, JSON usage examples, configurat
 #### Remaining Differences from Standard Dio
 
 - **Charset handling (default)**: When `responseDecoder` is `null`, `plain` and `json` always decode as UTF-8 and ignore any `charset` parameter in `Content-Type`. Provide a custom `responseDecoder` (or `TurboOptions.bytes(mapper: ...)`) for non-UTF-8 encodings.
+- **Empty string from custom `responseDecoder` on JSON**: When `ResponseType.json` has a JSON MIME `Content-Type` and a custom `responseDecoder` returns `''`, `TurboTransformer` normalizes the result to `null` (consistent with 0-byte JSON responses), whereas standard Dio returns `''`.
 - **Redirects**: `TurboHttpAdapter` forwards `followRedirects` (`true`/`false`), while `maxRedirects` is not forwarded and remains governed by each platform's native HTTP client defaults.
 - **Streaming**: `ResponseType.stream` buffers the full response natively before returning a single-chunk `ResponseBody`.
 
@@ -87,6 +88,7 @@ final UserModel user = response.data!;
 ```
 
 > [!TIP]
+>
 > - Because `mapper` executes inside `Isolate.run` for payloads >= 24KiB, it must be a top-level function, `static` method, or pure closure that does not capture mutable external state.
 > - On endpoints that may return an empty or non-JSON body (e.g., HTTP `204 No Content` or HTML error pages), guard against `null` / `String` input in your JSON `mapper` (e.g., `TurboOptions.json<UserModel?>`), as `TurboTransformer` passes `null` for 0-byte JSON responses and decoded `String` (or `''` for 0-byte) when `Content-Type` is missing or non-JSON.
 

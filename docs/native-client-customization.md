@@ -76,7 +76,7 @@ flutter_turbo_fetch.androidEngine=cronet
   - `implementation("com.google.android.gms:play-services-cronet:<version>")`
   - Call `CronetProviderInstaller.installProvider(context)` on app startup and wait for its asynchronous `Task` to complete before issuing requests (requires Google Play Services).
 - **Standalone Embedded (works without GMS, larger APK size)**:
-  - `implementation("org.chromium.net:cronet-embedded:<version>")` (or `cronet-bundled` for newer `500.x` artifacts). Use this if your app targets devices without Google Play Services.
+  - `implementation("org.chromium.net:cronet-embedded:143.7445.0")` (match the `cronet-api` version above, or use `cronet-bundled` for newer `500.x` artifacts). Use this if your app targets devices without Google Play Services.
 
 ### 3.2 Customizing `CronetEngine` (`FlutterTurboFetchCronet.setEngineFactory`)
 
@@ -303,6 +303,9 @@ TLS trust overrides for local development should be scoped strictly to debug bui
       completionHandler(.performDefaultHandling, nil)
     }
   }
+
+  // Register once on startup (e.g., AppDelegate / MainFlutterWindow) before the first HTTP request:
+  try? FlutterTurboFetchPlugin.setSessionFactory(LocalDevSessionFactory())
   #endif
   ```
 
@@ -326,6 +329,10 @@ TLS trust overrides for local development should be scoped strictly to debug bui
     }
     return true;
   }
+
+  // Register once on startup (e.g., wWinMain / FlutterWindow::OnCreate) before the first HTTP request:
+  FlutterTurboFetchWinHttpSetRequestConfigurator(
+      &ConfigureLocalDevWinHttpRequest, nullptr);
   #endif
   ```
 
@@ -351,5 +358,9 @@ TLS trust overrides for local development should be scoped strictly to debug bui
     }
     return true;
   }
+
+  // Register once on startup (e.g., main.cc / my_application_activate) before the first HTTP request:
+  flutter_turbo_fetch_curl_set_request_configurator(
+      &ConfigureLocalDevCurlRequest, nullptr);
   #endif
   ```

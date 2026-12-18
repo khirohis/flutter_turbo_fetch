@@ -115,12 +115,16 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
 ## 4. Reproducing the Benchmark
 
 ### 4.1 Prerequisites
+
 1. Windows 10 (1809+) or Windows 11 64-bit (`windows-x64`) with Visual Studio C++ desktop build tools.
 2. FVM Flutter `3.47.8`, Node.js, Python 3, and OpenSSL (e.g. Git for Windows `openssl.exe`).
 
 ### 4.2 Steps
 
+*Run the following steps from the repository root.*
+
 1. **Generate Temporary Local TLS Certificate (with loopback SAN)**:
+
    ```powershell
    New-Item -ItemType Directory -Force -Path "$env:TEMP\turbo-win-bench" | Out-Null
    & "C:\Program Files\Git\usr\bin\openssl.exe" req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 `
@@ -129,6 +133,7 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
    ```
 
 2. **Start Mock Server (in a separate terminal)**:
+
    ```powershell
    $env:HOST = "127.0.0.1"
    $env:PORT = "8443"
@@ -140,6 +145,7 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
    ```
 
 3. **Build and Run Windows Release Binary**:
+
    ```powershell
    $sha = git rev-parse HEAD
    Set-Location example
@@ -150,9 +156,11 @@ Comparing `Parse Time` in isolation highlights the exact behavior of `TurboTrans
      --dart-define=BENCHMARK_SOURCE_SHA=$sha
    .\build\windows\x64\runner\Release\flutter_turbo_fetch_example.exe
    ```
+
    Wait until the app displays `Complete: 90 measured trials, 9 warmups`, then close both the app and the mock server.
 
 4. **Audit, Export, and Summarize Evidence**:
+
    ```powershell
    Set-Location (git rev-parse --show-toplevel)
    $date = Get-Date -Format "yyyy-MM-dd"

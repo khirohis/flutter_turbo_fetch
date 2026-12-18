@@ -134,6 +134,8 @@ On Debian/Ubuntu, install `libcurl` and OpenSSL development headers on your buil
 sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
 ```
 
+Because `libcurl` is dynamically linked, target Linux machines also require the `libcurl` runtime library (e.g., `libcurl4` / `libcurl4t64`, preinstalled on most desktop distributions).
+
 ---
 
 ## 🔧 Configuration & Customization
@@ -151,7 +153,7 @@ Under the controlled split-pipeline Release protocol (`N=10` trials + 1:1 server
 
 - **2.0x to 56.8x faster than pure Dart HTTP/2 (`dio_http2`)** in Scenarios B & C (5–10 workers, 10–200KiB; up to **56.8x** on Linux loopback), and faster than standard `IOHttpClientAdapter` (HTTP/1.1) by up to **3.8x** on Linux/Windows loopback, **1.8x** on Android Wi-Fi LAN, and **1.32x** on iPhone 6s Wi-Fi LAN.
 - **Non-blocking background decoding**: Offloads JSON decoding and model mapping for payloads >= 24KiB to Worker Isolates to help keep the UI thread unblocked for silky-smooth 60/120 FPS responsiveness *(frame timing is recorded as `N/A` in headless Release benchmarks)*.
-- **Compact memory footprints** via platform-native single-trip buffering (`Okio` / `Cronet` / `CFNetwork` / `WinHTTP` / `libcurl`) and `O(1)` zero-copy Isolate transfers.
+- **Stable peak memory footprints**: Absolute peak RSS tracks `IOHttpClientAdapter` closely across trials with clean GC reclamation (burst trials can show temporary per-trial RSS deltas from native single-trip buffering) while avoiding deep Dart heap copies via `O(1)` Isolate transfers.
 
 To view full empirical metrics or run benchmarks locally:
 
