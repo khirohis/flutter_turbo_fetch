@@ -17,19 +17,25 @@
 
 - `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリ `.json` / `.bytes` / `.plain` を提供する。
 - `maxResponseBytes`（未指定時は無制限）を含む設定はリクエスト単位で独立伝達し、並列リクエスト間で干渉させない。
-- 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある。
+- 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある（`plain` / `json` で `options.responseDecoder` を指定した場合は常に Main Isolate 実行）。
 
 ## 3. `TurboTransformer`（Dio `BackgroundTransformer` 拡張）
 
-単一チャンクの `ResponseBody` から不要なコピーを避けてバイト列を取得し、データ種別と `isolateThresholdBytes`（既定 24KiB）に応じて処理する。**空ボディ（0 byte）は閾値にかかわらず常に Main Isolate で解決する。**
+単一チャンクの `ResponseBody` から不要なコピーを避けてバイト列を取得し、データ種別と `isolateThresholdBytes`（既定 24KiB）に応じて処理する。**空ボディ（0 byte）は閾値にかかわらず常に Main Isolate で解決する**（ただし `options.responseDecoder != null` の `plain` / `json` は下記カスタムデコーダ規約に従う）。
 
-| `ResponseType` | 一次デコード仕様 | 空ボディ（0 byte） | 閾値未満（Main Isolate） | 閾値以上（Worker Isolate） |
+| `ResponseType` | 一次デコード仕様（既定: `responseDecoder == null`） | 空ボディ（0 byte・既定） | 閾値未満（Main Isolate） | 閾値以上（Worker Isolate） |
 | :--- | :--- | :--- | :--- | :--- |
 | **`stream`** | 消費なし（`ResponseBody` 維持） | そのまま（or `mapper`） | Main で `O(1)`（＋`mapper`） | オフロードしない（常に Main で `O(1)`） |
 | **`bytes`** | 生バイト配列のゼロコピー取得 | `Uint8List(0)`（or `mapper`） | Main で `O(1)`（＋`mapper`） | `mapper` 未指定時は Main で `O(1)`。指定時のみ Worker で `mapper` 実行 |
 | **`plain`** | UTF-8 固定デコード（`charset` 無視・不正バイト列許容） | `''`（or `mapper('')`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |
 | **`json`** | 中間 `String` なしの厳格 UTF-8 固定 → JSON（`charset` 無視） | `null`（or `mapper(null)`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |
 
+- **カスタム `responseDecoder`（`options.responseDecoder != null`）**:
+  - **適用範囲**: `ResponseType.plain` / `ResponseType.json` のみに適用する（`ResponseType.stream` / `ResponseType.bytes` では Dio 標準通り呼び出さない）。
+  - **実行 Isolate（Dio `FusedTransformer` 準拠）**: `ResponseDecoder` は Isolate 転送不可な `RequestOptions` / `ResponseBody` を受け取るため、ペイロードサイズ（`isolateThresholdBytes`）にかかわらず、一次デコードから `jsonDecode`・`mapper` まで **すべて Main Isolate で完結**させる（Worker Isolate へオフロードしない）。
+  - **呼び出し・戻り値規約（Dio 標準準拠）**: 空ボディ（0 byte）であっても `await options.responseDecoder!(bytes, options, responseBody..stream = const Stream.empty())` を呼び出す（同期 `String?` / 非同期 `Future<String?>` 双方対応）。
+    - **`plain`**: `responseDecoder` の戻り値（`String?`）をそのまま一次デコード結果とする（`mapper` 指定時は `mapper(decoded)` を返す。`responseDecoder` が `null` を返す場合、`TurboOptions.plain` の非 null `mapper(String)` 併用時は `TypeError` となる）。
+    - **`json`**: 戻り値が `null` または空文字 `''` の場合は JSON デコードを行わず `null` とし、非空文字列の場合のみ `jsonDecode(decoded)` を実行する（`mapper` 指定時はその結果へ `mapper` を適用）。
 - **ゼロコピー往復転送**: オフロード時は Dart Main ⇄ Worker Isolate 間で入力バイト列を `TransferableTypedData` によりゼロコピー転送し、一次デコードと `mapper` を同一 Worker 内で完結させて最終成果物のみを `Isolate.exit` でゼロコピー返却する。
 - **並列数制限（`maxConcurrentIsolates`）**: FIFO セマフォで同時実行数を制限する。既定値は `max(2, Platform.numberOfProcessors - 2)`（UI / Raster 用に 2 コアを残しつつ最小 `2` を保証）とし、`1` 未満は `RangeError` をスローする。Worker 異常終了時も `finally` で確実にパーミットを解放する（セマフォ待機中のキャンセルには非対応）。
 

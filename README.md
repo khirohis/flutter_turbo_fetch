@@ -100,7 +100,7 @@ print('User: ${user.name}');
 > - **In-Isolate Mapper**: To run inside worker Isolates, `mapper` should be a top-level function, `static` method, or pure closure without capturing external mutable state.
 > - **Typed Factories**: Use `TurboOptions.json`, `TurboOptions.bytes`, or `TurboOptions.plain` to automatically bind `responseType` and type `mapper` parameters (e.g. `Uint8List` for Protobuf/FlatBuffers).
 > - **Defensive Payload Guard**: Terminate oversized responses early with `TurboOptions(maxResponseBytes: 10 * 1024 * 1024)` (throws `DioExceptionType.unknown` when exceeded).
-> - **Standard Dio Features**: Supports Dio's `CancelToken`, `connectTimeout`, `sendTimeout`, `receiveTimeout`, and `followRedirects`.
+> - **Standard Dio Features**: Supports Dio's `CancelToken`, `connectTimeout`, `sendTimeout`, `receiveTimeout`, `followRedirects`, and `responseDecoder`.
 > - **When Not to Use**: Because responses are buffered natively in full before returning (even for `ResponseType.stream`), use a separate `Dio` instance with standard `IOHttpClientAdapter` for SSE / infinite streams or very large file downloads requiring incremental `onReceiveProgress`.
 
 ---
