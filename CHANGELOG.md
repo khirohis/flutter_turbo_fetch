@@ -1,3 +1,11 @@
+## 0.2.0
+
+* **Breaking Change — Dio-Aligned `Content-Type` Handling for `ResponseType.json`**: `TurboTransformer` now checks the response `Content-Type` header via Dio's `Transformer.isJsonMimeType` (`application/json`, `text/json`, `*/*+json`) before decoding JSON, falling back to UTF-8 text decoding (`''` for 0-byte bodies) when `Content-Type` is missing or non-JSON (such as HTML 502 error pages). When upgrading from `0.1.x`, ensure JSON endpoints return a JSON MIME `Content-Type` (or guard against `String` / `null` in `TurboOptions.json` mappers).
+* **Breaking Change — Non-Negative `isolateThresholdBytes` Validation**: `TurboTransformer(isolateThresholdBytes: ...)` now throws a `RangeError` for negative values (`< 0`), symmetric with `maxConcurrentIsolates < 1` (`0` continues to offload all non-empty eligible payloads).
+* **Custom `responseDecoder` Support**: Added support for Dio's `RequestOptions.responseDecoder` / `BaseOptions.responseDecoder` (sync and async) on `ResponseType.plain` and `ResponseType.json`. Consistent with Dio's `FusedTransformer`, requests specifying a custom `responseDecoder` run on the Main Isolate regardless of `isolateThresholdBytes` (invoked even on 0-byte payloads; empty-string `''` results on JSON MIME responses normalize to `null`), while leaving the default fused UTF-8 → JSON zero-copy Worker Isolate fast path unchanged.
+* **Defensive Response Header Merging**: `TurboHttpAdapter` now merges values into a list instead of overwriting if response header keys collide when lowercased.
+* **Documentation & Guide Refinements**: Clarified Dio compatibility differences, empty-body mapper contracts, debug-only native TLS registration examples, Linux `libcurl` runtime requirements, benchmark attribution, and reproduction steps across `README.md` and `docs/`.
+
 ## 0.1.6
 
 * **Windows `WinHTTP` Native Configurator C API**: Added `FlutterTurboFetchWinHttpSetSessionConfigurator` and `FlutterTurboFetchWinHttpSetRequestConfigurator` in `flutter_turbo_fetch_plugin_c_api.h` (with CMake `PUBLIC` `winhttp` linkage, `TurboWinHttpHandle`, `TurboWinHttpRequestInfo`, and fail-closed one-way initialization locking), enabling custom TLS protocols, mTLS client certificates, proxies, and debug-only trust overrides while preserving default session timeouts and plugin per-request invariants.
