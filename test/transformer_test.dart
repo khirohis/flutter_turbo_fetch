@@ -49,6 +49,21 @@ void main() {
           1,
         );
       });
+
+      test('rejects isolateThresholdBytes < 0 with RangeError and accepts 0', () {
+        expect(
+          () => TurboTransformer(isolateThresholdBytes: -1),
+          throwsRangeError,
+        );
+        expect(
+          () => TurboTransformer(isolateThresholdBytes: -1024),
+          throwsRangeError,
+        );
+        expect(
+          TurboTransformer(isolateThresholdBytes: 0).isolateThresholdBytes,
+          0,
+        );
+      });
     });
 
     group('ResponseType decoding (below threshold & streaming)', () {

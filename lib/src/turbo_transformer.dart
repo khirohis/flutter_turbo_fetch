@@ -52,6 +52,13 @@ class TurboTransformer extends BackgroundTransformer {
     required this.isolateThresholdBytes,
     required this.maxConcurrentIsolates,
   }) : _semaphore = _Semaphore(maxConcurrentIsolates) {
+    if (isolateThresholdBytes < 0) {
+      throw RangeError.value(
+        isolateThresholdBytes,
+        'isolateThresholdBytes',
+        'Must be non-negative',
+      );
+    }
     if (maxConcurrentIsolates < 1) {
       throw RangeError.value(
         maxConcurrentIsolates,
