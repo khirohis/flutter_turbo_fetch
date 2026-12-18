@@ -1,6 +1,6 @@
 # flutter_turbo_fetch Documentation (`docs/`)
 
-This directory contains public-facing technical references, architectural rationales, and benchmark evaluation reports for `flutter_turbo_fetch`.
+This directory contains public-facing guides, technical references, architectural rationales, and benchmark evaluation reports for `flutter_turbo_fetch`.
 
 For quick start, installation, and usage instructions, please refer to the project root [`README.md`](../README.md).  
 For internal specifications and agent instructions (maintained in Japanese), refer to [`../specs/`](../specs/README.md) and [`../AGENTS.md`](../AGENTS.md).

@@ -181,12 +181,16 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
 ## 6. Reproducing the Benchmark
 
 ### 6.1 Prerequisites
+
 1. Physical iPhone connected to the same Wi-Fi LAN (`<LAN_IP>`) as the host Mac.
 2. FVM Flutter `3.47.8`, Xcode 15+, Node.js, Python 3, and OpenSSL.
 
 ### 6.2 Steps
 
+*Run the following steps from the repository root.*
+
 1. **Generate Temporary SAN-Enabled Local TLS Certificate**:
+
    ```bash
    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 7 \
      -keyout /tmp/ios-benchmark-key.pem -out /tmp/ios-benchmark-cert.pem \
@@ -196,6 +200,7 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
    ```
 
 2. **Start Mock Server**:
+
    ```bash
    HOST=<LAN_IP> PORT=8444 REQUIRE_TLS=1 BENCHMARK_LOG=1 \
      CERT_PATH=/tmp/ios-benchmark-cert.pem KEY_PATH=/tmp/ios-benchmark-key.pem \
@@ -204,6 +209,7 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
 
 3. **Build and Run on Device**:
    - **iOS 17+ (`xcrun devicectl`)**:
+
      ```bash
      cd example
      fvm flutter build ios --release -t lib/main.dart \
@@ -214,10 +220,12 @@ Comparing iPhone 6s and iPhone 17 directly explains how `flutter_turbo_fetch`'s 
      xcrun devicectl device install app --device <DEVICE_ID> build/ios/iphoneos/Runner.app
      xcrun devicectl device process launch --device <DEVICE_ID> --terminate-existing io.github.khirohis.flutterTurboFetchExample
      ```
+
    - **iOS 15–16 (pre-CoreDevice)**:
      From `example/`, build and install with `fvm flutter run --release -d <DEVICE_ID> -t lib/main.dart` using the same `--dart-define` flags (launch on device if needed), wait for `Complete: 90 measured trials, 9 warmups`, then download the app container via Xcode **Window > Devices and Simulators > Download Container...** and extract `AppData/tmp/turbo-benchmark.jsonl`.
 
 4. **Audit, Export, and Summarize**:
+
    ```bash
    cd "$(git rev-parse --show-toplevel)"
    python3 tool/benchmark/export_benchmark.py /tmp/ios-device.jsonl /tmp/ios-server.jsonl tool/benchmark/data/ios/<YYYY-MM-DD>

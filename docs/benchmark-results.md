@@ -24,6 +24,8 @@ All benchmark scenarios evaluate three adapter and transformer combinations back
 | **(2) dio_http2** | `Http2Adapter` | `BackgroundTransformer` | Pure Dart HTTP/2 (`package:http2`, 64KiB default receive window, single-isolate frame parsing). |
 | **(3) TurboFetch** | **`TurboHttpAdapter`** | **`TurboTransformer`** | **Platform-native background HTTP/2 batch reception + 24KiB hybrid threshold zero-copy Isolate decoding.** |
 
+*Note: End-to-end totals compare paired adapter + transformer stacks (`TurboHttpAdapter` + `TurboTransformer` vs. baseline adapters + `BackgroundTransformer`). Refer to [§2.2](#22-phase-latency-breakdown-per-request-median-network-time-vs-parse-time) for isolated `Network Time` vs. `Parse Time` attribution.*
+
 > [!NOTE]
 > **Why `native_dio_adapter` is excluded**:
 > `native_dio_adapter` (`cronet_http` / `cupertino_http`) falls back to standard `IOHttpClientAdapter` on desktop platforms (Windows and Linux) and does not support `allowBadCertificates` on Android Cronet, making it unsuitable for a uniform cross-platform benchmark matrix against standard Dio adapters. For an architectural analysis of `native_dio_adapter`, see [`docs/design-rationale.md`](design-rationale.md).
