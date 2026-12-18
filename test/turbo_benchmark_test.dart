@@ -222,7 +222,13 @@ void main() {
         runner: (bytes) async {
           final raw = await turboTransformer.transformResponse(
             RequestOptions(path: '/bench', responseType: ResponseType.json),
-            ResponseBody.fromBytes(bytes, 200),
+            ResponseBody.fromBytes(
+              bytes,
+              200,
+              headers: <String, List<String>>{
+                Headers.contentTypeHeader: <String>[Headers.jsonContentType],
+              },
+            ),
           );
           return BenchmarkPayloadModel.fromJson(raw);
         },
@@ -243,7 +249,13 @@ void main() {
         runner: (bytes) async {
           final model = await turboTransformer.transformResponse(
             turboMapperOptions,
-            ResponseBody.fromBytes(bytes, 200),
+            ResponseBody.fromBytes(
+              bytes,
+              200,
+              headers: <String, List<String>>{
+                Headers.contentTypeHeader: <String>[Headers.jsonContentType],
+              },
+            ),
           );
           return model as BenchmarkPayloadModel;
         },

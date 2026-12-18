@@ -11,6 +11,12 @@ import 'package:flutter_turbo_fetch/src/turbo_timeline.dart';
 
 import 'test_helpers.dart';
 
+Map<String, List<String>> _jsonHeaders([
+  String contentType = Headers.jsonContentType,
+]) => <String, List<String>>{
+  Headers.contentTypeHeader: <String>[contentType],
+};
+
 void main() {
   group('TurboTransformer', () {
     group('Default configurations', () {
@@ -113,7 +119,7 @@ void main() {
 
         final jsonResult = await transformer.transformResponse(
           RequestOptions(path: '/j', responseType: ResponseType.json),
-          ResponseBody.fromBytes(jsonBytes, 200),
+          ResponseBody.fromBytes(jsonBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonResult, <String, dynamic>{'status': 'ok'});
 
@@ -122,7 +128,7 @@ void main() {
             responseType: ResponseType.json,
             mapper: (data) => (data as Map<String, dynamic>)['status'] as String,
           ).compose(BaseOptions(), '/j'),
-          ResponseBody.fromBytes(jsonBytes, 200),
+          ResponseBody.fromBytes(jsonBytes, 200, headers: _jsonHeaders()),
         );
         expect(mappedJsonResult, 'ok');
       });
@@ -163,10 +169,10 @@ void main() {
         );
         expect(plainEmptyMapped, 'empty:true');
 
-        // 4. json empty payload
+        // 4. json empty payload (with JSON MIME Content-Type)
         final jsonEmpty = await transformer.transformResponse(
           RequestOptions(path: '/j', responseType: ResponseType.json),
-          ResponseBody.fromBytes(emptyBytes, 204),
+          ResponseBody.fromBytes(emptyBytes, 204, headers: _jsonHeaders()),
         );
         expect(jsonEmpty, isNull);
 
@@ -175,7 +181,7 @@ void main() {
             responseType: ResponseType.json,
             mapper: (data) => data == null ? 'null_payload' : 'non_null',
           ).compose(BaseOptions(), '/j'),
-          ResponseBody.fromBytes(emptyBytes, 204),
+          ResponseBody.fromBytes(emptyBytes, 204, headers: _jsonHeaders()),
         );
         expect(jsonEmptyMapped, 'null_payload');
       });
@@ -195,7 +201,11 @@ void main() {
               responseType: responseType,
               mapper: isolateNameMapper,
             ).compose(BaseOptions(), '/empty-${responseType.name}'),
-            ResponseBody.fromBytes(emptyBytes, 200),
+            ResponseBody.fromBytes(
+              emptyBytes,
+              200,
+              headers: responseType == ResponseType.json ? _jsonHeaders() : null,
+            ),
           );
           expect(
             isolateName,
@@ -240,6 +250,7 @@ void main() {
         final multiChunkJson = ResponseBody(
           Stream.fromIterable([chunkJson1, chunkJson2]),
           200,
+          headers: _jsonHeaders(),
         );
         final jsonResult = await transformer.transformResponse(
           RequestOptions(path: '/j', responseType: ResponseType.json),
@@ -293,7 +304,7 @@ void main() {
             responseType: ResponseType.json,
             mapper: jsonIsolateInspectorMapper,
           ).compose(BaseOptions(), '/large-json'),
-          ResponseBody.fromBytes(largeJsonBytes, 200),
+          ResponseBody.fromBytes(largeJsonBytes, 200, headers: _jsonHeaders()),
         ) as Map<String, Object?>;
 
         expect(jsonMapped['count'], 60);
@@ -387,7 +398,7 @@ void main() {
               responseType: ResponseType.json,
               mapper: slowWorkerMapper,
             ).compose(BaseOptions(), '/seq/$index'),
-            ResponseBody.fromBytes(payload, 200),
+            ResponseBody.fromBytes(payload, 200, headers: _jsonHeaders()),
           );
         });
 
@@ -447,7 +458,7 @@ void main() {
             responseType: ResponseType.json,
             headers: <String, Object?>{'Authorization': 'Bearer secret-hdr'},
           ),
-          ResponseBody.fromBytes(bytes, 200),
+          ResponseBody.fromBytes(bytes, 200, headers: _jsonHeaders()),
         );
 
         expect(result, <String, dynamic>{'secret': 'do-not-log-this'});
@@ -490,7 +501,7 @@ void main() {
                 path: 'https://example.com/offload?apiKey=secret-key',
                 responseType: ResponseType.json,
               ),
-              ResponseBody.fromBytes(payload, 200),
+              ResponseBody.fromBytes(payload, 200, headers: _jsonHeaders()),
             ),
           ),
         );
@@ -516,6 +527,7 @@ void main() {
             ResponseBody.fromBytes(
               Uint8List.fromList(utf8.encode('{invalid')),
               200,
+              headers: _jsonHeaders(),
             ),
           ),
           throwsA(isA<FormatException>()),
@@ -532,7 +544,7 @@ void main() {
         await expectLater(
           transformer.transformResponse(
             RequestOptions(path: '/bad-large', responseType: ResponseType.json),
-            ResponseBody.fromBytes(invalidLarge, 200),
+            ResponseBody.fromBytes(invalidLarge, 200, headers: _jsonHeaders()),
           ),
           throwsA(isA<FormatException>()),
         );
@@ -643,7 +655,7 @@ void main() {
             responseDecoder: (bytes, _, __) =>
                 '{"hex":"${bytes.map((b) => b.toRadixString(16)).join()}"}',
           ),
-          ResponseBody.fromBytes(customBytes, 200),
+          ResponseBody.fromBytes(customBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonResult, <String, dynamic>{'hex': '82a0'});
 
@@ -655,7 +667,7 @@ void main() {
             responseDecoder: (bytes, _, __) async =>
                 '{"name":"async-${bytes.length}"}',
           ).compose(BaseOptions(), '/custom-json-mapped'),
-          ResponseBody.fromBytes(customBytes, 200),
+          ResponseBody.fromBytes(customBytes, 200, headers: _jsonHeaders()),
         );
         expect(mappedJson, const TestUser('async-2'));
       });
@@ -665,6 +677,9 @@ void main() {
         final fakeApi = FakeTurboFetchHostApi(
           onExecute: (_) async => TurboHttpResponse(
             statusCode: 200,
+            headers: <String?, Object?>{
+              'content-type': <String>['application/json'],
+            },
             body: rawBytes,
           ),
         );
@@ -766,7 +781,7 @@ void main() {
                 return '${map['size']}:${map['b']}@${Isolate.current.debugName}';
               },
             ).compose(BaseOptions(), '/large-custom-json'),
-            ResponseBody.fromBytes(largePayload, 200),
+            ResponseBody.fromBytes(largePayload, 200, headers: _jsonHeaders()),
           );
           expect(jsonResult, '256:false@$mainIsolateName');
         } finally {
@@ -822,7 +837,7 @@ void main() {
               return '{"empty":true}';
             },
           ),
-          ResponseBody.fromBytes(emptyBytes, 204),
+          ResponseBody.fromBytes(emptyBytes, 204, headers: _jsonHeaders()),
         );
         expect(jsonCalls, 1);
         expect(jsonResult, <String, dynamic>{'empty': true});
@@ -839,7 +854,7 @@ void main() {
             responseType: ResponseType.json,
             responseDecoder: (_, __, ___) => null,
           ),
-          ResponseBody.fromBytes(sampleBytes, 200),
+          ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonNull, isNull);
 
@@ -848,7 +863,7 @@ void main() {
             responseDecoder: (_, __, ___) => null,
             mapper: (data) => data == null ? 'got-null' : 'unexpected',
           ).compose(BaseOptions(), '/json-null-mapped'),
-          ResponseBody.fromBytes(sampleBytes, 200),
+          ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonNullMapped, 'got-null');
 
@@ -859,7 +874,7 @@ void main() {
             responseType: ResponseType.json,
             responseDecoder: (_, __, ___) => '',
           ),
-          ResponseBody.fromBytes(sampleBytes, 200),
+          ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonEmptyString, isNull);
 
@@ -868,7 +883,7 @@ void main() {
             responseDecoder: (_, __, ___) => '',
             mapper: (data) => data == null ? 'empty-as-null' : 'unexpected',
           ).compose(BaseOptions(), '/json-empty-str-mapped'),
-          ResponseBody.fromBytes(sampleBytes, 200),
+          ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
         );
         expect(jsonEmptyStringMapped, 'empty-as-null');
 
@@ -936,7 +951,7 @@ void main() {
               responseDecoder: (_, __, ___) async =>
                   throw StateError('async decode failed'),
             ),
-            ResponseBody.fromBytes(sampleBytes, 200),
+            ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
           ),
           throwsStateError,
         );
@@ -949,7 +964,7 @@ void main() {
               responseType: ResponseType.json,
               responseDecoder: (_, __, ___) => '{not-valid-json',
             ),
-            ResponseBody.fromBytes(sampleBytes, 200),
+            ResponseBody.fromBytes(sampleBytes, 200, headers: _jsonHeaders()),
           ),
           throwsA(isA<FormatException>()),
         );
@@ -962,6 +977,174 @@ void main() {
             .length;
         expect(starts, 3);
         expect(finishes, 3);
+      });
+    });
+
+    group('Content-Type MIME handling for ResponseType.json', () {
+      test('decodes JSON for application/json, text/json, and +json subtypes on Main and Worker Isolate', () async {
+        final transformer = TurboTransformer(isolateThresholdBytes: 64);
+        final smallJson = Uint8List.fromList(utf8.encode('{"ok":true}'));
+        final largeJson = Uint8List.fromList(
+          utf8.encode(jsonEncode(<String, Object>{'pad': 'a' * 128})),
+        );
+
+        for (final mime in <String>[
+          'application/json',
+          'application/json; charset=utf-8',
+          'text/json',
+          'application/problem+json',
+          'application/vnd.api+json; charset=utf-8',
+        ]) {
+          final smallResult = await transformer.transformResponse(
+            RequestOptions(path: '/mime-small', responseType: ResponseType.json),
+            ResponseBody.fromBytes(smallJson, 200, headers: _jsonHeaders(mime)),
+          );
+          expect(smallResult, <String, dynamic>{'ok': true}, reason: mime);
+
+          final largeResult = await transformer.transformResponse(
+            RequestOptions(path: '/mime-large', responseType: ResponseType.json),
+            ResponseBody.fromBytes(largeJson, 200, headers: _jsonHeaders(mime)),
+          );
+          expect(
+            largeResult,
+            <String, dynamic>{'pad': 'a' * 128},
+            reason: mime,
+          );
+        }
+      });
+
+      test('falls back to UTF-8 String when Content-Type is non-JSON, missing, empty list, or malformed MIME', () async {
+        final mainIsolateName = Isolate.current.debugName ?? 'main';
+        final transformer = TurboTransformer(isolateThresholdBytes: 64);
+        final htmlBytes = Uint8List.fromList(
+          utf8.encode('<html><body>502 Bad Gateway</body></html>'),
+        );
+
+        // 1. Small non-JSON Content-Type cases stay on Main Isolate and return String
+        final nonJsonHeadersCases = <Map<String, List<String>>?>[
+          <String, List<String>>{
+            Headers.contentTypeHeader: <String>['text/html; charset=utf-8'],
+          },
+          <String, List<String>>{
+            Headers.contentTypeHeader: <String>['text/plain'],
+          },
+          null,
+          <String, List<String>>{
+            Headers.contentTypeHeader: <String>[],
+          },
+          <String, List<String>>{
+            Headers.contentTypeHeader: <String>['not-a-valid-mime///'],
+          },
+        ];
+
+        for (final headers in nonJsonHeadersCases) {
+          final result = await transformer.transformResponse(
+            RequestOptions(path: '/non-json', responseType: ResponseType.json),
+            ResponseBody.fromBytes(htmlBytes, 502, headers: headers),
+          );
+          expect(result, '<html><body>502 Bad Gateway</body></html>');
+        }
+
+        // 2. Large non-JSON body with ResponseType.json offloads plain decoding + mapper to Worker Isolate
+        final largeHtmlBytes = Uint8List.fromList(
+          utf8.encode('<html>${'E' * 128}</html>'),
+        );
+        final mappedLargeHtml = await transformer.transformResponse(
+          TurboOptions<String>(
+            responseType: ResponseType.json,
+            mapper: plainSummaryMapper,
+          ).compose(BaseOptions(), '/large-non-json'),
+          ResponseBody.fromBytes(
+            largeHtmlBytes,
+            502,
+            headers: <String, List<String>>{
+              Headers.contentTypeHeader: <String>['text/html'],
+            },
+          ),
+        ) as String;
+        expect(mappedLargeHtml, startsWith('len=141;isolate='));
+        expect(mappedLargeHtml, isNot('len=141;isolate=$mainIsolateName'));
+      });
+
+      test('allows validateStatus to receive HTML 502 error pages as String via Dio with default ResponseType.json', () async {
+        const htmlError = '<html><body>502 Bad Gateway</body></html>';
+        final fakeApi = FakeTurboFetchHostApi(
+          onExecute: (_) async => TurboHttpResponse(
+            statusCode: 502,
+            statusMessage: 'Bad Gateway',
+            headers: <String?, Object?>{
+              'content-type': <String>['text/html; charset=utf-8'],
+            },
+            body: Uint8List.fromList(utf8.encode(htmlError)),
+          ),
+        );
+        final dio = createTestDio(fakeApi);
+
+        final response = await dio.get<dynamic>(
+          'https://example.com/upstream-down',
+          options: TurboOptions<dynamic>(
+            validateStatus: (status) => status != null && status < 600,
+          ),
+        );
+        expect(response.statusCode, 502);
+        expect(response.data, htmlError);
+      });
+
+      test('returns empty String for 0-byte ResponseType.json when Content-Type is missing or non-JSON', () async {
+        final transformer = TurboTransformer();
+        final emptyBytes = Uint8List(0);
+
+        final missingHeaderResult = await transformer.transformResponse(
+          RequestOptions(path: '/204-no-ct', responseType: ResponseType.json),
+          ResponseBody.fromBytes(emptyBytes, 204),
+        );
+        expect(missingHeaderResult, '');
+
+        final textPlainMapped = await transformer.transformResponse(
+          TurboOptions<String>(
+            responseType: ResponseType.json,
+            mapper: (data) => 'type=${data.runtimeType};val="$data"',
+          ).compose(BaseOptions(), '/204-text'),
+          ResponseBody.fromBytes(
+            emptyBytes,
+            204,
+            headers: <String, List<String>>{
+              Headers.contentTypeHeader: <String>['text/plain'],
+            },
+          ),
+        );
+        expect(textPlainMapped, 'type=String;val=""');
+      });
+
+      test('skips jsonDecode for custom responseDecoder when ResponseType.json has non-JSON Content-Type', () async {
+        final transformer = TurboTransformer();
+        final sampleBytes = Uint8List.fromList(<int>[0x82, 0xA0]);
+
+        final textResult = await transformer.transformResponse(
+          RequestOptions(
+            path: '/custom-non-json',
+            responseType: ResponseType.json,
+            responseDecoder: (_, __, ___) => '<html>Shift-JIS error</html>',
+          ),
+          ResponseBody.fromBytes(
+            sampleBytes,
+            502,
+            headers: <String, List<String>>{
+              Headers.contentTypeHeader: <String>['text/html; charset=shift_jis'],
+            },
+          ),
+        );
+        expect(textResult, '<html>Shift-JIS error</html>');
+
+        final missingHeaderNull = await transformer.transformResponse(
+          RequestOptions(
+            path: '/custom-missing-ct',
+            responseType: ResponseType.json,
+            responseDecoder: (_, __, ___) => '',
+          ),
+          ResponseBody.fromBytes(sampleBytes, 200),
+        );
+        expect(missingHeaderNull, '');
       });
     });
   });

@@ -92,6 +92,9 @@ void main() {
             if (req.url.endsWith('/api/user')) {
               return TurboHttpResponse(
                 statusCode: 200,
+                headers: <String?, Object?>{
+                  'content-type': <String>['application/json'],
+                },
                 body: Uint8List.fromList(utf8.encode('{"name":"Alice"}')),
               );
             } else if (req.url.endsWith('/static/note.txt')) {

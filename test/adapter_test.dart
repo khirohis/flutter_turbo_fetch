@@ -112,6 +112,37 @@ void main() {
         expect(responseBody.headers['server'], <String>['TurboServer/1.0']);
       });
 
+      test('merges response headers when keys collide differing only by case', () async {
+        final fakeApi = FakeTurboFetchHostApi(
+          onExecute: (_) async => TurboHttpResponse(
+            statusCode: 200,
+            headers: <String?, Object?>{
+              'Set-Cookie': <String>['a=1', 'b=2'],
+              'set-cookie': <String>['c=3'],
+              'X-Dup': 'first',
+              'x-dup': <Object?>['second', null, 3],
+            },
+            body: Uint8List(0),
+          ),
+        );
+        final adapter = TurboHttpAdapter(hostApi: fakeApi);
+
+        final responseBody = await adapter.fetch(
+          RequestOptions(path: 'https://example.com/header-merge'),
+          null,
+          null,
+        );
+
+        expect(
+          responseBody.headers['set-cookie'],
+          <String>['a=1', 'b=2', 'c=3'],
+        );
+        expect(
+          responseBody.headers['x-dup'],
+          <String>['first', 'second', '3'],
+        );
+      });
+
       test('handles null/non-string header entries and null response body safely', () async {
         final fakeApi = FakeTurboFetchHostApi(
           onExecute: (_) async => TurboHttpResponse(

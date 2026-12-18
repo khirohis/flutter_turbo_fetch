@@ -90,6 +90,9 @@ class TurboTransformer extends BackgroundTransformer {
         return bytes;
       }
 
+      final isJsonContent =
+          responseType == ResponseType.json && _hasJsonContentType(responseBody);
+
       final responseDecoder = options.responseDecoder;
       if (responseDecoder != null &&
           (responseType == ResponseType.plain ||
@@ -99,6 +102,7 @@ class TurboTransformer extends BackgroundTransformer {
           options: options,
           responseBody: responseBody,
           responseDecoder: responseDecoder,
+          isJsonContent: isJsonContent,
           mapper: mapper,
         );
       }
@@ -106,7 +110,8 @@ class TurboTransformer extends BackgroundTransformer {
       final (_ByteDecoder? decode, Object? emptyValue) = switch (responseType) {
         ResponseType.bytes => (null, bytes),
         ResponseType.plain => (_decodePlain, ''),
-        ResponseType.json => (_decodeJson, null),
+        ResponseType.json =>
+          isJsonContent ? (_decodeJson, null) : (_decodePlain, ''),
         ResponseType.stream => throw StateError('Unreachable'),
       };
 
@@ -161,6 +166,14 @@ class TurboTransformer extends BackgroundTransformer {
     return bytesBuilder.takeBytes();
   }
 
+  static bool _hasJsonContentType(ResponseBody responseBody) {
+    final values = responseBody.headers[Headers.contentTypeHeader];
+    if (values == null || values.isEmpty) {
+      return false;
+    }
+    return Transformer.isJsonMimeType(values.first);
+  }
+
   /// Runs a custom [ResponseDecoder] (and optional JSON decode / [mapper]) on
   /// the Main Isolate because [RequestOptions] and [ResponseBody] cannot cross
   /// Isolate boundaries.
@@ -169,6 +182,7 @@ class TurboTransformer extends BackgroundTransformer {
     required RequestOptions options,
     required ResponseBody responseBody,
     required ResponseDecoder responseDecoder,
+    required bool isJsonContent,
     required TurboResponseMapper<dynamic>? mapper,
   }) async {
     final decodedText = await responseDecoder(
@@ -178,7 +192,7 @@ class TurboTransformer extends BackgroundTransformer {
     );
 
     final dynamic decoded;
-    if (options.responseType == ResponseType.json) {
+    if (isJsonContent) {
       decoded = (decodedText != null && decodedText.isNotEmpty)
           ? jsonDecode(decodedText)
           : null;
