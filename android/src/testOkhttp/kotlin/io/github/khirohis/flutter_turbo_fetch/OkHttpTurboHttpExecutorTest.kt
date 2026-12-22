@@ -10,17 +10,25 @@ import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
 import okio.Buffer
 import okio.BufferedSource
 import okio.Sink
 import okio.Source
 import okio.Timeout
 import okio.buffer
+import java.io.BufferedReader
+import java.io.EOFException
 import java.io.IOException
+import java.io.InputStreamReader
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.ProtocolException
+import java.net.ServerSocket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -1552,6 +1560,141 @@ internal class OkHttpTurboHttpExecutorTest {
                 "maxResponseBytesExceeded must take priority over cancel"
             )
             assertNull(response.body)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S1): Extended Connection Error Classification & Priority Order
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun classifyException_classifiesEofAndHttp2StreamErrorsAsConnectionError_andCancelTakesPriority() {
+        val executor = OkHttpTurboHttpExecutor()
+        val activeCall = createDummyCall(canceled = false)
+        val canceledCall = createDummyCall(canceled = true)
+
+        assertEquals("connectionError", executor.classifyException(activeCall, EOFException("Unexpected EOF"), false))
+        assertEquals(
+            "connectionError",
+            executor.classifyException(activeCall, StreamResetException(ErrorCode.CANCEL), false)
+        )
+        assertEquals(
+            "connectionError",
+            executor.classifyException(activeCall, ConnectionShutdownException(), false)
+        )
+
+        // Cancel priority over timeout / SSL / connection errors
+        assertEquals("cancel", executor.classifyException(canceledCall, SocketTimeoutException("read timed out"), false))
+        assertEquals("cancel", executor.classifyException(canceledCall, SSLException("Handshake failed"), false))
+        assertEquals("cancel", executor.classifyException(canceledCall, EOFException("EOF"), false))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S4): Redirect Scheme Fail-Closed (Policy 2-B) & 307/308 Body Resend
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_followRedirectsTrue_stopsOnDisallowedSchemeAndResendsBodyOn307() {
+        val receivedTargetBody = AtomicReference<String?>()
+        val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
+        val serverPool = Executors.newSingleThreadExecutor()
+
+        try {
+            serverPool.execute {
+                // Handle 2 sequential HTTP/1.1 requests:
+                // 1) /bad-redir -> 302 Location: ftp://example.com/secret
+                // 2) /redir-307 -> 307 Location: /final-307 -> 200 OK echoing received body
+                repeat(3) {
+                    val socket = try {
+                        server.accept()
+                    } catch (_: IOException) {
+                        return@execute
+                    }
+                    socket.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.ISO_8859_1))
+                        val requestLine = reader.readLine() ?: return@use
+                        val path = requestLine.split(' ').getOrNull(1) ?: "/"
+                        var contentLength = 0
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val bodyChars = CharArray(contentLength)
+                        var readSoFar = 0
+                        while (readSoFar < contentLength) {
+                            val n = reader.read(bodyChars, readSoFar, contentLength - readSoFar)
+                            if (n == -1) break
+                            readSoFar += n
+                        }
+                        val bodyText = String(bodyChars, 0, readSoFar)
+
+                        val out = s.getOutputStream()
+                        val rawResponse = when (path) {
+                            "/bad-redir" ->
+                                "HTTP/1.1 302 Found\r\n" +
+                                    "Location: ftp://example.com/secret\r\n" +
+                                    "Content-Length: 4\r\n" +
+                                    "Connection: close\r\n\r\n" +
+                                    "stop"
+                            "/redir-307" ->
+                                "HTTP/1.1 307 Temporary Redirect\r\n" +
+                                    "Location: /final-307\r\n" +
+                                    "Content-Length: 0\r\n" +
+                                    "Connection: close\r\n\r\n"
+                            "/final-307" -> {
+                                receivedTargetBody.set(bodyText)
+                                "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Length: ${bodyText.length}\r\n" +
+                                    "Connection: close\r\n\r\n" +
+                                    bodyText
+                            }
+                            else ->
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        }
+                        out.write(rawResponse.toByteArray(Charsets.ISO_8859_1))
+                        out.flush()
+                    }
+                }
+            }
+
+            val executor = OkHttpTurboHttpExecutor(OkHttpClientManager())
+            val port = server.localPort
+
+            // 1. Disallowed redirect scheme (ftp://): OkHttp3 fails closed by stopping and returning 302 (Policy 2-B)
+            val badRedirRes = executeSync(
+                executor,
+                createRequest(
+                    requestId = "okhttp-ftp-redir",
+                    url = "http://127.0.0.1:$port/bad-redir",
+                    method = "GET"
+                )
+            )
+            assertNull(badRedirRes.errorCode)
+            assertEquals(302L, badRedirRes.statusCode)
+            assertEquals(listOf("ftp://example.com/secret"), badRedirRes.headers?.get("location"))
+
+            // 2. 307 Temporary Redirect resends the POST request body intact to the redirect target
+            val payload = "resend-307-payload"
+            val redir307Res = executeSync(
+                executor,
+                createRequest(
+                    requestId = "okhttp-307-redir",
+                    url = "http://127.0.0.1:$port/redir-307",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = payload.encodeToByteArray()
+                )
+            )
+            assertNull(redir307Res.errorCode)
+            assertEquals(200L, redir307Res.statusCode)
+            assertEquals(payload, receivedTargetBody.get())
+            assertEquals(payload, redir307Res.body?.decodeToString())
+        } finally {
+            runCatching { server.close() }
+            serverPool.shutdownNow()
         }
     }
 }

@@ -2,6 +2,8 @@ package io.github.khirohis.flutter_turbo_fetch
 
 import android.content.Context
 import org.chromium.net.CronetEngine
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Lazily initialized, process-lifetime [CronetEngine] manager supporting optional host-provided
@@ -15,11 +17,16 @@ import org.chromium.net.CronetEngine
 internal class CronetClientManager(
     private val defaultRawBuilderProvider: (Context) -> CronetEngine.Builder = ::createRawBuilder
 ) {
+    private val stateLock = ReentrantLock()
+    private val initCondition = stateLock.newCondition()
+
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
     private var engine: CronetEngine? = null
+
+    private var initializingThread: Thread? = null
 
     private var customFactory: CronetEngineFactory? = null
 
@@ -34,15 +41,16 @@ internal class CronetClientManager(
         }
     }
 
-    @Synchronized
     fun setEngineFactory(factory: CronetEngineFactory?) {
-        if (engine != null) {
-            throw IllegalStateException(
-                "CronetEngine has already been initialized. " +
-                    "Call FlutterTurboFetchCronet.setEngineFactory() in Application.onCreate() before the first request."
-            )
+        stateLock.withLock {
+            if (engine != null || initializingThread != null) {
+                throw IllegalStateException(
+                    "CronetEngine has already been initialized or is currently initializing. " +
+                        "Call FlutterTurboFetchCronet.setEngineFactory() in Application.onCreate() before the first request."
+                )
+            }
+            customFactory = factory
         }
-        customFactory = factory
     }
 
     fun tryAcquireIfInitialized(): CronetEngine? = engine
@@ -50,32 +58,76 @@ internal class CronetClientManager(
     fun acquireEngine(): CronetEngine {
         engine?.let { return it }
 
-        synchronized(this) {
-            engine?.let { return it }
+        val activeFactory: CronetEngineFactory
+        val rawBuilderProvider: (Context) -> CronetEngine.Builder
+        var interrupted = false
+        stateLock.withLock {
+            while (true) {
+                engine?.let {
+                    if (interrupted) Thread.currentThread().interrupt()
+                    return it
+                }
+                val currentInitThread = initializingThread
+                if (currentInitThread == null) {
+                    initializingThread = Thread.currentThread()
+                    activeFactory = customFactory ?: defaultEngineFactory
+                    rawBuilderProvider = rawBuilderProviderOverride ?: defaultRawBuilderProvider
+                    break
+                }
+                if (currentInitThread === Thread.currentThread()) {
+                    throw IllegalStateException(
+                        "Reentrant CronetEngine initialization detected inside CronetEngineFactory.create()."
+                    )
+                }
+                try {
+                    initCondition.await()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
 
+        // Run builder & host factory outside stateLock so concurrent/reentrant setEngineFactory never deadlocks.
+        val created = try {
             val ctx = appContext
                 ?: throw IllegalStateException("CronetClientManager is not initialized with a Context.")
-
-            val rawBuilder = (rawBuilderProviderOverride ?: defaultRawBuilderProvider).invoke(ctx)
+            val rawBuilder = rawBuilderProvider.invoke(ctx)
             val configuredBuilder = configureDefaultBuilder(rawBuilder)
-            val activeFactory = customFactory ?: defaultEngineFactory
-            val created = activeFactory.create(configuredBuilder)
+            activeFactory.create(configuredBuilder)
+        } catch (t: Throwable) {
+            stateLock.withLock {
+                initializingThread = null
+                initCondition.signalAll()
+            }
+            throw t
+        }
+
+        stateLock.withLock {
             engine = created
-            return created
+            initializingThread = null
+            initCondition.signalAll()
+        }
+        return created
+    }
+
+    internal fun setRawBuilderProviderForTesting(provider: ((Context) -> CronetEngine.Builder)?) {
+        stateLock.withLock {
+            rawBuilderProviderOverride = provider
         }
     }
 
-    @Synchronized
-    internal fun setRawBuilderProviderForTesting(provider: ((Context) -> CronetEngine.Builder)?) {
-        rawBuilderProviderOverride = provider
-    }
-
-    @Synchronized
     internal fun resetForTesting() {
-        engine = null
-        customFactory = null
-        appContext = null
-        rawBuilderProviderOverride = null
+        stateLock.withLock {
+            engine = null
+            initializingThread = null
+            customFactory = null
+            appContext = null
+            rawBuilderProviderOverride = null
+            initCondition.signalAll()
+        }
     }
 
     companion object {

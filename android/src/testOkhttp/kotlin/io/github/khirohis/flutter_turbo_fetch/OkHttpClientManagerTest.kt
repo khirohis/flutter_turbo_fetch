@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -305,5 +306,93 @@ internal class OkHttpClientManagerTest {
         assertEquals(16, manager.derivedClientCacheSize)
         assertSame(secondClient, manager.acquireClient(createRequest(connectTimeoutMs = 200L)))
         assertNotSame(firstClient, manager.acquireClient(createRequest(connectTimeoutMs = 100L)))
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S5): Factory Reentrancy Safety & Lock-Free Hook Invocation
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun setClientFactory_reentrantFromInsideFactoryCreate_throwsIllegalStateExceptionWithoutOverwriting() {
+        lateinit var manager: OkHttpClientManager
+        val reentrantSetError = AtomicReference<Throwable?>()
+        val createdClient = OkHttpClient.Builder().build()
+
+        manager = OkHttpClientManager()
+        manager.setClientFactory { _ ->
+            try {
+                manager.setClientFactory { builder -> builder.build() }
+            } catch (t: Throwable) {
+                reentrantSetError.set(t)
+            }
+            createdClient
+        }
+
+        val acquired = manager.ensureClient()
+        assertSame(createdClient, acquired)
+        assertIs<IllegalStateException>(
+            reentrantSetError.get(),
+            "Reentrant setClientFactory() inside create() must fail with IllegalStateException"
+        )
+    }
+
+    @Test
+    fun ensureClient_reentrantFromInsideFactoryCreate_throwsIllegalStateExceptionWithoutStackOverflow() {
+        lateinit var manager: OkHttpClientManager
+        val reentrantAcquireError = AtomicReference<Throwable?>()
+        val createdClient = OkHttpClient.Builder().build()
+
+        manager = OkHttpClientManager()
+        manager.setClientFactory { _ ->
+            try {
+                manager.ensureClient()
+            } catch (t: Throwable) {
+                reentrantAcquireError.set(t)
+            }
+            createdClient
+        }
+
+        val acquired = manager.ensureClient()
+        assertSame(createdClient, acquired)
+        assertIs<IllegalStateException>(
+            reentrantAcquireError.get(),
+            "Reentrant ensureClient() inside create() must fail with IllegalStateException instead of StackOverflowError"
+        )
+    }
+
+    @Test
+    fun setClientFactory_concurrentWhileFactoryIsRunning_failsImmediatelyWithoutBlockingOnFactoryLock() {
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            builder.build()
+        })
+
+        val pool = Executors.newSingleThreadExecutor()
+        val initDone = CountDownLatch(1)
+        try {
+            pool.execute {
+                try {
+                    manager.ensureClient()
+                } finally {
+                    initDone.countDown()
+                }
+            }
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+            // While factory is blocked, setClientFactory() on another thread must fail immediately
+            // (proving factory executes outside the registration lock without deadlock).
+            assertFailsWith<IllegalStateException> {
+                manager.setClientFactory { builder -> builder.build() }
+            }
+
+            releaseFactory.countDown()
+            assertTrue(initDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            releaseFactory.countDown()
+            pool.shutdownNow()
+        }
     }
 }

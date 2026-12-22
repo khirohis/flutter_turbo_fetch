@@ -11,8 +11,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okhttp3.internal.http.HttpMethod
+import okhttp3.internal.http2.ConnectionShutdownException
+import okhttp3.internal.http2.StreamResetException
 import okio.BufferedSink
 import okio.BufferedSource
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -568,6 +571,9 @@ internal class OkHttpTurboHttpExecutor(
             is ConnectException,
             is NoRouteToHostException,
             is SocketException,
+            is EOFException,
+            is StreamResetException,
+            is ConnectionShutdownException,
             is ProtocolException,
             is UnknownServiceException -> "connectionError"
             else -> {

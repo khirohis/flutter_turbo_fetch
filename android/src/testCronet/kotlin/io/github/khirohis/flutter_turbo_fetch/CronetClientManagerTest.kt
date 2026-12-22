@@ -198,4 +198,94 @@ internal class CronetClientManagerTest {
             pool.shutdownNow()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S5): Factory Reentrancy Safety & Lock-Free Hook Invocation
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun setEngineFactory_reentrantFromInsideFactoryCreate_throwsIllegalStateExceptionWithoutOverwriting() {
+        val createdEngine = FakeCronetEngine()
+        val reentrantSetError = AtomicReference<Throwable?>()
+        val manager = createTestCronetClientManager { FakeCronetEngine() }
+        manager.ensureReady(Mockito.mock(Context::class.java))
+
+        manager.setEngineFactory { _ ->
+            try {
+                manager.setEngineFactory { builder -> builder.build() }
+            } catch (t: Throwable) {
+                reentrantSetError.set(t)
+            }
+            createdEngine
+        }
+
+        val acquired = manager.acquireEngine()
+        assertSame(createdEngine, acquired)
+        assertIs<IllegalStateException>(
+            reentrantSetError.get(),
+            "Reentrant setEngineFactory() inside create() must fail with IllegalStateException"
+        )
+    }
+
+    @Test
+    fun acquireEngine_reentrantFromInsideFactoryCreate_throwsIllegalStateExceptionWithoutStackOverflow() {
+        val createdEngine = FakeCronetEngine()
+        val reentrantAcquireError = AtomicReference<Throwable?>()
+        val manager = createTestCronetClientManager { FakeCronetEngine() }
+        manager.ensureReady(Mockito.mock(Context::class.java))
+
+        manager.setEngineFactory { _ ->
+            try {
+                manager.acquireEngine()
+            } catch (t: Throwable) {
+                reentrantAcquireError.set(t)
+            }
+            createdEngine
+        }
+
+        val acquired = manager.acquireEngine()
+        assertSame(createdEngine, acquired)
+        assertIs<IllegalStateException>(
+            reentrantAcquireError.get(),
+            "Reentrant acquireEngine() inside create() must fail with IllegalStateException instead of StackOverflowError"
+        )
+    }
+
+    @Test
+    fun setEngineFactory_concurrentWhileFactoryIsRunning_failsImmediatelyWithoutBlockingOnFactoryLock() {
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val createdEngine = FakeCronetEngine()
+        val manager = createTestCronetClientManager {
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            createdEngine
+        }
+        manager.ensureReady(Mockito.mock(Context::class.java))
+
+        val pool = Executors.newSingleThreadExecutor()
+        val initDone = CountDownLatch(1)
+        try {
+            pool.execute {
+                try {
+                    manager.acquireEngine()
+                } finally {
+                    initDone.countDown()
+                }
+            }
+            assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+            // While factory is blocked, setEngineFactory() on another thread must fail immediately
+            // (proving factory executes outside the registration lock without deadlock).
+            assertFailsWith<IllegalStateException> {
+                manager.setEngineFactory { builder -> builder.build() }
+            }
+
+            releaseFactory.countDown()
+            assertTrue(initDone.await(5, TimeUnit.SECONDS))
+        } finally {
+            releaseFactory.countDown()
+            pool.shutdownNow()
+        }
+    }
 }

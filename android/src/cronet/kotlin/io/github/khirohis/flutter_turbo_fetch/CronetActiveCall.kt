@@ -34,6 +34,7 @@ internal class CronetActiveCall(
     private var starting = false
     private var started = false
     private var currentTimer: CronetTimerHandle? = null
+    private var receiveWatchdogActive = false
 
     @Volatile
     private var phase: RequestPhase = RequestPhase.CONNECTING
@@ -43,6 +44,7 @@ internal class CronetActiveCall(
 
     private val bodyAccumulator = ResponseBodyAccumulator()
     private val maxResponseBytes: Long? = request.maxResponseBytes?.coerceAtLeast(0L)
+    private val hasInitialBody: Boolean = request.body != null && request.body.isNotEmpty()
 
     val isCompleted: Boolean
         get() = completed.get()
@@ -63,11 +65,7 @@ internal class CronetActiveCall(
             } else {
                 urlRequestRef.set(urlRequest)
                 starting = true
-                schedulePhaseTimer(
-                    delayMs = request.connectTimeoutMs,
-                    errorCode = "connectionTimeout",
-                    message = "Connection timed out after ${request.connectTimeoutMs}ms."
-                )
+                armConnectOrTtfbTimer(expectBodyUpload = hasInitialBody)
                 true
             }
         }
@@ -108,12 +106,15 @@ internal class CronetActiveCall(
     fun createUploadProvider(bodyBytes: ByteArray): UploadDataProvider =
         TrackingUploadDataProvider(bodyBytes)
 
-    private fun replaceTimer(delayMs: Long?, onTimeout: () -> Unit) {
+    private fun replaceTimer(delayMs: Long?, isReceiveWatchdog: Boolean = false, onTimeout: () -> Unit) {
         synchronized(timerLock) {
             currentTimer?.cancel()
             currentTimer = null
             if (!completed.get() && delayMs != null && delayMs > 0L) {
+                receiveWatchdogActive = isReceiveWatchdog
                 currentTimer = timerScheduler.schedule(delayMs, onTimeout)
+            } else {
+                receiveWatchdogActive = false
             }
         }
     }
@@ -123,24 +124,53 @@ internal class CronetActiveCall(
     }
 
     fun schedulePhaseTimer(delayMs: Long?, errorCode: String, message: String) {
-        replaceTimer(delayMs) {
+        replaceTimer(delayMs, isReceiveWatchdog = false) {
             fail(errorCode, message)
             urlRequestRef.get()?.cancel()
         }
     }
 
-    fun startReceiveWatchdog() {
+    private fun armConnectOrTtfbTimer(expectBodyUpload: Boolean) {
+        phase = RequestPhase.CONNECTING
+        val connectMs = request.connectTimeoutMs
+        if (connectMs != null && connectMs > 0L) {
+            schedulePhaseTimer(
+                delayMs = connectMs,
+                errorCode = "connectionTimeout",
+                message = "Connection timed out after ${connectMs}ms."
+            )
+            return
+        }
+        if (!expectBodyUpload) {
+            // Policy 3-A: bodyless request (or body-dropping redirect hop) with unset connectTimeout
+            // arms receiveTimeout up-front to prevent indefinite TTFB hang.
+            startReceiveWatchdog(forceRearm = true)
+        } else {
+            cancelTimer()
+        }
+    }
+
+    fun startReceiveWatchdog(forceRearm: Boolean = false) {
         val timeoutMs = request.receiveTimeoutMs
         if (timeoutMs == null || timeoutMs <= 0L) {
             cancelTimer()
             return
         }
         lastReceiveActivityMs = timerScheduler.nowMs()
+        if (!forceRearm) {
+            synchronized(timerLock) {
+                if (receiveWatchdogActive && currentTimer != null) {
+                    // Reuse already-armed receive watchdog (e.g. pre-armed for bodyless TTFB)
+                    // without unnecessary cancel/reschedule churn.
+                    return
+                }
+            }
+        }
         scheduleReceiveWatchdog(timeoutMs, timeoutMs)
     }
 
     private fun scheduleReceiveWatchdog(timeoutMs: Long, delayMs: Long) {
-        replaceTimer(delayMs) {
+        replaceTimer(delayMs, isReceiveWatchdog = true) {
             if (completed.get()) {
                 return@replaceTimer
             }
@@ -214,26 +244,34 @@ internal class CronetActiveCall(
             if (abortIfCompleted(urlRequest)) {
                 return
             }
-            if (request.followRedirects) {
-                if (!CronetRequestValidator.isAllowedHttpUrl(newLocationUrl)) {
-                    failAndCancel(
-                        urlRequest,
-                        "connectionError",
-                        "Disallowed redirect target URL."
+            try {
+                if (request.followRedirects) {
+                    if (!CronetRequestValidator.isAllowedHttpUrl(newLocationUrl)) {
+                        failAndCancel(
+                            urlRequest,
+                            "connectionError",
+                            "Disallowed redirect target URL."
+                        )
+                        return
+                    }
+                    // Rearm CONNECTING phase and hop timer; 301/302/303 may drop request body on the next hop.
+                    val preservesBody = hasInitialBody && (info.httpStatusCode == 307 || info.httpStatusCode == 308)
+                    armConnectOrTtfbTimer(expectBodyUpload = preservesBody)
+                    urlRequest.followRedirect()
+                } else {
+                    finish(
+                        TurboHttpResponse(
+                            statusCode = info.httpStatusCode.toLong(),
+                            statusMessage = TurboResponseUtils.sanitizePigeonText(info.httpStatusText),
+                            headers = normalizeHeaders(info),
+                            body = ByteArray(0)
+                        )
                     )
-                    return
+                    urlRequest.cancel()
                 }
-                urlRequest.followRedirect()
-            } else {
-                finish(
-                    TurboHttpResponse(
-                        statusCode = info.httpStatusCode.toLong(),
-                        statusMessage = TurboResponseUtils.sanitizePigeonText(info.httpStatusText),
-                        headers = normalizeHeaders(info),
-                        body = ByteArray(0)
-                    )
-                )
-                urlRequest.cancel()
+            } catch (t: Throwable) {
+                releaseResources()
+                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to handle Cronet redirect.")
             }
         }
 
@@ -241,32 +279,37 @@ internal class CronetActiveCall(
             if (abortIfCompleted(urlRequest)) {
                 return
             }
-            phase = RequestPhase.RECEIVING
+            try {
+                phase = RequestPhase.RECEIVING
 
-            val maxBytes = maxResponseBytes
-            if (maxBytes != null &&
-                !TurboResponseUtils.shouldSkipContentLengthPreCheck(normalizedMethod, info.httpStatusCode)
-            ) {
-                val contentLength = extractStrictContentLength(info)
-                if (contentLength != null && contentLength > maxBytes) {
-                    failAndCancel(
-                        urlRequest,
-                        "maxResponseBytesExceeded",
-                        TurboResponseUtils.formatMaxResponseBytesExceededMessage(
-                            maxBytes = maxBytes,
-                            observedBytes = contentLength,
-                            isDeclaredContentLength = true
+                val maxBytes = maxResponseBytes
+                if (maxBytes != null &&
+                    !TurboResponseUtils.shouldSkipContentLengthPreCheck(normalizedMethod, info.httpStatusCode)
+                ) {
+                    val contentLength = extractStrictContentLength(info)
+                    if (contentLength != null && contentLength > maxBytes) {
+                        failAndCancel(
+                            urlRequest,
+                            "maxResponseBytesExceeded",
+                            TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                                maxBytes = maxBytes,
+                                observedBytes = contentLength,
+                                isDeclaredContentLength = true
+                            )
                         )
-                    )
-                    return
+                        return
+                    }
                 }
+
+                startReceiveWatchdog()
+
+                val readBuffer = bufferPool.acquire()
+                leasedBufferRef.set(readBuffer)
+                urlRequest.read(readBuffer)
+            } catch (t: Throwable) {
+                releaseResources()
+                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to start reading Cronet response.")
             }
-
-            startReceiveWatchdog()
-
-            val readBuffer = bufferPool.acquire()
-            leasedBufferRef.set(readBuffer)
-            urlRequest.read(readBuffer)
         }
 
         override fun onReadCompleted(
@@ -278,36 +321,41 @@ internal class CronetActiveCall(
                 return
             }
 
-            byteBuffer.flip()
-            val bytesRead = byteBuffer.remaining()
-            val maxBytes = maxResponseBytes
-            if (maxBytes != null && bytesRead.toLong() > maxBytes - bodyAccumulator.totalBytes) {
-                val observedBytes = bodyAccumulator.totalBytes + bytesRead.toLong()
-                // Cronet has yielded ownership of byteBuffer in onReadCompleted before the next read().
-                releaseResources()
-                failAndCancel(
-                    urlRequest,
-                    "maxResponseBytesExceeded",
-                    TurboResponseUtils.formatMaxResponseBytesExceededMessage(
-                        maxBytes = maxBytes,
-                        observedBytes = observedBytes,
-                        isDeclaredContentLength = false
+            try {
+                byteBuffer.flip()
+                val bytesRead = byteBuffer.remaining()
+                val maxBytes = maxResponseBytes
+                if (maxBytes != null && bytesRead.toLong() > maxBytes - bodyAccumulator.totalBytes) {
+                    val observedBytes = bodyAccumulator.totalBytes + bytesRead.toLong()
+                    // Cronet has yielded ownership of byteBuffer in onReadCompleted before the next read().
+                    releaseResources()
+                    failAndCancel(
+                        urlRequest,
+                        "maxResponseBytesExceeded",
+                        TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                            maxBytes = maxBytes,
+                            observedBytes = observedBytes,
+                            isDeclaredContentLength = false
+                        )
                     )
-                )
-                return
-            }
+                    return
+                }
 
-            if (bytesRead > 0 && !bodyAccumulator.append(byteBuffer, bytesRead)) {
+                if (bytesRead > 0 && !bodyAccumulator.append(byteBuffer, bytesRead)) {
+                    releaseResources()
+                    failAndCancel(urlRequest, "unknown", "Response body exceeds maximum ByteArray size")
+                    return
+                }
+                byteBuffer.clear()
+
+                // Record activity timestamp without canceling/re-scheduling timer on every chunk.
+                lastReceiveActivityMs = timerScheduler.nowMs()
+
+                urlRequest.read(byteBuffer)
+            } catch (t: Throwable) {
                 releaseResources()
-                failAndCancel(urlRequest, "unknown", "Response body exceeds maximum ByteArray size")
-                return
+                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to process Cronet response chunk.")
             }
-            byteBuffer.clear()
-
-            // Record activity timestamp without canceling/re-scheduling timer on every chunk.
-            lastReceiveActivityMs = timerScheduler.nowMs()
-
-            urlRequest.read(byteBuffer)
         }
 
         override fun onSucceeded(urlRequest: UrlRequest, info: UrlResponseInfo) {
@@ -375,8 +423,22 @@ internal class CronetActiveCall(
 
             if (offset >= bytes.size) {
                 uploadStarted = true
-                phase = RequestPhase.RECEIVING
-                startReceiveWatchdog()
+                val receiveMs = request.receiveTimeoutMs
+                if (receiveMs != null && receiveMs > 0L) {
+                    // Policy 3-B1: once all bytes are supplied, transition to receiveTimeout when
+                    // configured so slow TTFB after a small body does not false-trigger sendTimeout.
+                    phase = RequestPhase.RECEIVING
+                    startReceiveWatchdog(forceRearm = true)
+                } else {
+                    // Policy 3-B1: when receiveTimeout is unset, keep sendTimeout armed so stalled
+                    // small-body transmission never hangs indefinitely.
+                    phase = RequestPhase.SENDING_BODY
+                    schedulePhaseTimer(
+                        delayMs = request.sendTimeoutMs,
+                        errorCode = "sendTimeout",
+                        message = "Request send timed out after ${request.sendTimeoutMs}ms."
+                    )
+                }
             } else if (!uploadStarted) {
                 uploadStarted = true
                 phase = RequestPhase.SENDING_BODY
