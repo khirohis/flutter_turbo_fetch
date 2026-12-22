@@ -52,12 +52,13 @@
   - リダイレクト追従有効時の `Location` なし最終 `3xx` は、最終応答確定時点で第 1 段を必ず評価する（延期したまま終了させない）。
   - HTTP/1.1・HTTP/2 のトレーラはヘッダ収集および第 1 段検証の対象外とする。
   - 不正値（非数値・負値・カンマ区切り・オーバーフロー）および値が不一致の重複 `Content-Length` は事前検証の宣言長として採用せず、第 2 段の実データ量検証で確実に上限を強制する。
+  - 透過解凍後も元の `Content-Encoding` / `Content-Length` が残存する OS では、`Content-Encoding` の有無にかかわらず残存する `Content-Length` 宣言値（圧縮後サイズ）で第 1 段を判定する。
 - **第 2 段（実データ量検証）**: 透過解凍後のアプリ受領バイト数ベースで検証し、超過時は切り詰めず `maxResponseBytesExceeded` を返却する（ストリーム読み出し OS は検知時点で即時中断、Darwin は一括完了型タスクのため受領後に事後検証）。エラーメッセージには **上限値と観測値（宣言長または実読み出し量）** を必ず含める。
 - **事前確保上限（OOM 防御）**: 未信頼の `Content-Length` 申告値のみを根拠に大容量バッファを事前確保しない（動的成長、または単一読み出しチャンク相当の小上限以下に抑制する）。
 
 ### 2.5 リダイレクト安全性・既定状態・構成フック境界
 
-- **リダイレクト共通保証と OS 委譲**: 追従時はリダイレクト先スキームを `http` / `https` のみに制限（フェイルクローズ）し、**`307` / `308` でのリクエストボディ再送** と **非追従時の `3xx` 返却** を全 OS で保証する。最大回数・HTTPS→HTTP ダウングレード・クロスオリジン `Authorization` 転送・`301`/`302`/`303` のメソッド書換細目は OS 標準既定に委ね、§6 差分表に明記する。
+- **リダイレクト共通保証と OS 委譲**: 追従時は非 `http` / `https` スキームへ追従しないこと（フェイルクローズ）、**`307` / `308` でのリクエストボディ再送**、および **非追従時の `3xx` 返却** を全 OS で保証する。非 `http` / `https` 追従停止時の返却形式（`connectionError` か元 `3xx` 返却か）・最大回数・HTTPS→HTTP ダウングレード・クロスオリジン `Authorization` 転送・`301`/`302`/`303` のメソッド書換細目は OS 標準既定に委ね、§6 差分表に明記する。
 - **既定状態（ステートレス統一）**: 全 OS 既定で HTTP キャッシュ無効・**自動 Cookie 保存／送信無効**・暗黙認証ストア無効とし、プロキシのみ OS／環境既定に従う。
 - **構成フック境界と登録不可逆性**:
   - 登録 API は初回クライアント／セッション生成成功でプロセス寿命の不可逆ロックへ遷移し、以後の再登録は失敗させる（生成失敗時は未ロックのまま再試行可能、途中入れ替え非サポート）。フック実行中からの再入登録もデッドロックせず不可逆エラーで拒否し、フック内からの再入生成もデッドロックさせない。
@@ -137,10 +138,10 @@
 
 OS 固有の制約・既定挙動の差分一覧（全 OS 共通のステートレス既定＝キャッシュ・Cookie・認証ストア無効、および `307`/`308` ボディ再送保証は §2.5 参照）。
 
-| プラットフォーム | リダイレクト差分（最大回数 / HTTPS→HTTP / `Authorization` / 非追従・メソッド） | タイムアウト既定・構造制約 | 公開 API・再強制境界 | プロキシ既定 | クライアント寿命 / 上限検証 / ヘッダ制約 |
+| プラットフォーム | リダイレクト差分（最大回数 / HTTPS→HTTP / `Authorization` / 非 HTTP/S 追従停止時 / 非追従・メソッド） | タイムアウト既定・構造制約 | 公開 API・再強制境界 | プロキシ既定 | クライアント寿命 / 上限検証 / ヘッダ制約 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Android (OkHttp3)** | 20 回 / 許可 / クロスオリジン除去 / 非追従は 3xx 本文あり | `null` はベース既定（10s）継承。ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。派生でリダイレクト・明示タイムアウト・非推奨 TLS を再上書き | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時 `content-encoding` 除去 |
-| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / **非追従は 3xx 空ボディ** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時元ヘッダ残存あり |
-| **iOS / macOS (`URLSession`)** | 20 回 / 許可 / CFNetwork 既定 / 非追従は 3xx 本文あり | 独自経過タイマー（正値のみ有効）＋ **OS 既定 60s（無制限化不可、>60s 時延長）**。ボディなし TTFB は `countOfBytesSent == 0` 制約あり | `FlutterTurboFetchPlugin.setSessionFactory`。`ephemeral` インプレース構成＋認証委譲（Session/デリゲート/スキーム制限を保護） | OS プロキシ | プロセス寿命 / 完了後に事後 2 段階検証 / **複数 `Set-Cookie` カンマ結合（CFNetwork 制約）** |
-| **Windows (`WinHTTP`)** | 10 回 / **ダウングレード禁止** / クロスオリジン未除去 / 非追従は 3xx 本文あり | WinHTTP 標準（`null` は 60s/30s 継承、`<=0` は `0`=無制限）。`connect` は Resolve+Connect 双方適用、リダイレクト次ホップは `receiveTimeout` 合流 | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `SetRequestConfigurator`。フック後に `WINHTTP_DISABLE_COOKIES`・明示タイムアウト・非追従・非推奨 TLS を上書き | OS 自動プロキシ（既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 / 接続キャッシュ有界管理 |
-| **Linux (`libcurl`)** | 20 回 / 許可 / libcurl 既定（7.58+ 除去） / 非追従は 3xx 本文あり（`PUT`/`PATCH`/`DELETE` の 303 は `CUSTOMREQUEST` 維持） | 接続＝経過（`<=0` は `0L` 明示無効）、送受信＝独自無通信アイドル（正値のみ有効） | `flutter_turbo_fetch_curl_set_request_configurator`。フック後にスキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・接続タイムアウト・内部コールバックを上書き（`CURLM*` 非露出） | 環境変数プロキシ | Plugin 破棄時解放 / ストリーム即時中断 / `HEADERFUNCTION` ステートでトレーラ分離 |
+| **Android (OkHttp3)** | 20 回 / 許可 / クロスオリジン除去 / 元 3xx 返却 / 非追従は 3xx 本文あり | `null` はベース既定（10s）継承。ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。派生でリダイレクト・明示タイムアウト・非推奨 TLS を再上書き | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時 `content-encoding` 除去 |
+| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / `connectionError` / **非追従は 3xx 空ボディ** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効）。ボディなし `connect` 有効時は `onResponseStarted` まで `connect` 担当（未指定時は `receive` 事前武装）、小ボディ供給完了後は `receive` 優先（`receive` 未指定時のみ `send` 維持） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時元ヘッダ残存あり |
+| **iOS / macOS (`URLSession`)** | 20 回 / 許可 / CFNetwork 既定 / 元 3xx 返却 / 非追従は 3xx 本文あり | 独自経過タイマー（正値のみ有効）＋ **OS 既定 60s（無制限化不可、>60s 時延長）**。ボディなし TTFB は `countOfBytesSent == 0` 制約あり | `FlutterTurboFetchPlugin.setSessionFactory`。`ephemeral` インプレース構成＋認証委譲（Session/デリゲート/スキーム制限を保護） | OS プロキシ | プロセス寿命 / 完了後に事後 2 段階検証 / **複数 `Set-Cookie` カンマ結合（CFNetwork 制約）** |
+| **Windows (`WinHTTP`)** | 10 回 / **ダウングレード禁止** / クロスオリジン未除去 / `connectionError` / 非追従は 3xx 本文あり | WinHTTP 標準（`null` は 60s/30s 継承、`<=0` は `0`=無制限）。`connect` は Resolve+Connect 双方適用、リダイレクト次ホップは `receiveTimeout` 合流 | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `SetRequestConfigurator`。フック後に `WINHTTP_DISABLE_COOKIES`・明示タイムアウト・非追従・非推奨 TLS を上書き | OS 自動プロキシ（既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 / 接続キャッシュ有界管理 |
+| **Linux (`libcurl`)** | 20 回 / 許可 / libcurl 既定（7.58+ 除去） / `connectionError` / 非追従は 3xx 本文あり（`PUT`/`PATCH`/`DELETE` の 303 は `CUSTOMREQUEST` 維持） | 接続＝経過（`<=0` は `0L` 明示無効）、送受信＝独自無通信アイドル（正値のみ有効） | `flutter_turbo_fetch_curl_set_request_configurator`。フック後にスキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・接続タイムアウト・内部コールバックを上書き（`CURLM*` 非露出） | 環境変数プロキシ | Plugin 破棄時解放 / ストリーム即時中断 / `HEADERFUNCTION` ステートでトレーラ分離 |

@@ -30,6 +30,8 @@ This document provides architectural highlights, JSON usage examples, configurat
 - **Charset handling (default)**: When `responseDecoder` is `null`, `plain` and `json` always decode as UTF-8 and ignore any `charset` parameter in `Content-Type`. Provide a custom `responseDecoder` (or `TurboOptions.bytes(mapper: ...)`) for non-UTF-8 encodings.
 - **Empty string from custom `responseDecoder` on JSON**: When `ResponseType.json` has a JSON MIME `Content-Type` and a custom `responseDecoder` returns `''`, `TurboTransformer` normalizes the result to `null` (consistent with 0-byte JSON responses), whereas standard Dio returns `''`.
 - **Redirects**: `TurboHttpAdapter` forwards `followRedirects` (`true`/`false`), while `maxRedirects` is not forwarded and remains governed by each platform's native HTTP client defaults.
+- **`GET` / `HEAD` request bodies**: Empty bodies (`null` or 0 bytes) are allowed, while non-empty bodies (`>= 1` byte) on `GET` / `HEAD` are rejected pre-flight with `DioExceptionType.connectionError` (unlike `IOHttpClientAdapter`, native mobile clients cannot transmit `GET`/`HEAD` bodies and payloads are never silently dropped).
+- **URL `userinfo` credentials**: URLs containing `userinfo` (`user:pass@host`) are rejected pre-flight with `DioExceptionType.connectionError`; send credentials via the `Authorization` header instead.
 - **Streaming**: `ResponseType.stream` buffers the full response natively before returning a single-chunk `ResponseBody`.
 
 ### 1.2 Threshold-Based Offloading (Default 24KiB)

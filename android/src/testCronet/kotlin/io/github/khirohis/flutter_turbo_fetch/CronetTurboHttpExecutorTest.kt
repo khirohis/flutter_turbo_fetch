@@ -3,8 +3,11 @@ package io.github.khirohis.flutter_turbo_fetch
 import android.content.Context
 import org.chromium.net.NetworkException
 import org.mockito.Mockito
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
@@ -725,7 +728,18 @@ internal class CronetTurboHttpExecutorTest {
         harness.executor.shutdown()
         assertEquals(0, harness.executor.pooledBufferCount)
 
-        runAndAssertOnce(harness.executor, createCronetRequest(requestId = "pool-3"))
+        // Irreversible executor contract: shutdown executor rejects new requests with cancel and allocates no buffer.
+        val afterShutdown = runAndAssertOnce(harness.executor, createCronetRequest(requestId = "pool-3-after-shutdown"))
+        assertEquals("cancel", afterShutdown.errorCode)
+        assertEquals(0, harness.executor.pooledBufferCount)
+
+        // A fresh executor (created on re-attach) allocates a new buffer and continues sharing the live engine.
+        val freshExecutor = CronetTurboHttpExecutor(
+            clientManager = harness.clientManager,
+            callbackExecutor = DirectExecutor(),
+            timerScheduler = ManualTimerScheduler()
+        )
+        runAndAssertOnce(freshExecutor, createCronetRequest(requestId = "pool-3"))
         val thirdBuffer = harness.engine.createdRequests[2].readBuffers.first()
         assertNotSame(firstBuffer, thirdBuffer, "Pool must be cleared on shutdown and allocate fresh buffer on recovery")
     }
@@ -980,7 +994,13 @@ internal class CronetTurboHttpExecutorTest {
 
     @Test
     fun execute_followRedirectsTrue_rejectsNonHttpRedirectSchemeWithConnectionError() {
-        for (disallowedTarget in listOf("file:///etc/passwd", "javascript:alert(1)", "http://")) {
+        for (disallowedTarget in listOf(
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://",
+            "https://user:secretpass@example.com/next",
+            "https://secretuser@example.com/next"
+        )) {
             val harness = createHarness()
             val redirectInfo = FakeUrlResponseInfo(
                 statusCode = 302,
@@ -1005,6 +1025,11 @@ internal class CronetTurboHttpExecutorTest {
                 createCronetRequest(requestId = "bad-redirect-$disallowedTarget", followRedirects = true)
             )
             assertEquals("connectionError", response.errorCode, "Expected connectionError for $disallowedTarget")
+            assertFalse(
+                response.errorMessage?.contains("secretpass") == true ||
+                    response.errorMessage?.contains("secretuser") == true,
+                "Redirect error message must not leak userinfo credentials"
+            )
             assertFalse(followCalled, "Must fail closed without calling followRedirect() for $disallowedTarget")
             assertEquals(1, harness.engine.createdRequests.single().cancelCount)
         }
@@ -1042,5 +1067,1175 @@ internal class CronetTurboHttpExecutorTest {
         assertEquals("unknown", response.errorCode)
         assertEquals("Corrupted Cronet headers", response.errorMessage)
         assertEquals(1, harness.executor.pooledBufferCount, "DirectByteBuffer must be returned to pool on failure")
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M1): Shutdown, Duplicate requestId, Pre-flight Order & Reentrancy
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shutdown_makesExecutorIrreversible_andReturnsCancelBeforeValidationAndUnsupportedCheck() {
+        val factoryCalls = AtomicInteger(0)
+        val clientManager = createTestCronetClientManager {
+            factoryCalls.incrementAndGet()
+            FakeCronetEngine()
+        }
+        val executor = CronetTurboHttpExecutor(
+            clientManager = clientManager,
+            callbackExecutor = DirectExecutor(),
+            timerScheduler = ManualTimerScheduler()
+        )
+        executor.ensureReady(Mockito.mock(Context::class.java))
+
+        executor.shutdown()
+        executor.shutdown()
+
+        for (request in listOf(
+            createCronetRequest(requestId = "", url = "ftp://invalid", allowBadCertificates = true),
+            createCronetRequest(requestId = "after-shutdown-badcert", allowBadCertificates = true),
+            createCronetRequest(requestId = "after-shutdown-invalid", url = "https://user:pass@example.com/"),
+            createCronetRequest(requestId = "after-shutdown-valid")
+        )) {
+            val response = runAndAssertOnce(executor, request)
+            assertEquals("cancel", response.errorCode, "Shutdown executor must return cancel first")
+            assertNull(response.body)
+        }
+        assertEquals(0, factoryCalls.get(), "Engine factory must never be called after shutdown")
+    }
+
+    @Test
+    fun execute_preFlightEvaluationOrder_validatesBeforeAllowBadCertificatesUnsupportedCheck() {
+        val harness = createHarness()
+
+        val badUrlWithBadCert = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "order-bad-url",
+                url = "ftp://example.com/file",
+                allowBadCertificates = true
+            )
+        )
+        assertEquals(
+            "connectionError",
+            badUrlWithBadCert.errorCode,
+            "Pre-flight validation must run before engine unsupported-feature check"
+        )
+
+        val emptyIdWithBadCert = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "",
+                allowBadCertificates = true
+            )
+        )
+        assertEquals("connectionError", emptyIdWithBadCert.errorCode)
+        assertEquals(0, harness.engine.createdRequests.size)
+    }
+
+    @Test
+    fun execute_duplicateRequestIds_cancelAndShutdownAffectAllEntriesWithoutOrphaning() {
+        // 1. cancel(id) cancels both entries sharing the same requestId.
+        run {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+            val results = mutableListOf<TurboHttpResponse>()
+            harness.executor.execute(createCronetRequest(requestId = "dup-cancel")) { results.add(it) }
+            harness.executor.execute(createCronetRequest(requestId = "dup-cancel")) { results.add(it) }
+
+            assertEquals(2, harness.executor.activeCallCount)
+            harness.executor.cancel("dup-cancel")
+
+            assertEquals(2, results.size)
+            assertTrue(results.all { it.errorCode == "cancel" })
+            assertEquals(0, harness.executor.activeCallCount)
+            assertFalse(harness.executor.hasActiveCall("dup-cancel"))
+        }
+
+        // 2. First duplicate entry completing must not remove the second entry.
+        run {
+            val harness = createHarness()
+            val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+            val created = mutableListOf<FakeUrlRequest>()
+            harness.engine.onBuildRequest = { req ->
+                created.add(req)
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val firstResponse = AtomicReference<TurboHttpResponse?>()
+            val secondResponse = AtomicReference<TurboHttpResponse?>()
+            harness.executor.execute(createCronetRequest(requestId = "dup-partial")) { firstResponse.set(it) }
+            harness.executor.execute(createCronetRequest(requestId = "dup-partial")) { secondResponse.set(it) }
+            assertEquals(2, harness.executor.activeCallCount)
+
+            // Finish first request normally
+            created[0].callback.onResponseStarted(created[0], okInfo)
+            created[0].callback.onSucceeded(created[0], okInfo)
+            assertNull(firstResponse.get()?.errorCode)
+            assertEquals(200L, firstResponse.get()?.statusCode)
+            assertEquals(1, harness.executor.activeCallCount)
+            assertTrue(harness.executor.hasActiveCall("dup-partial"))
+
+            // Cancel remaining second entry
+            harness.executor.cancel("dup-partial")
+            assertEquals("cancel", secondResponse.get()?.errorCode)
+            assertEquals(0, harness.executor.activeCallCount)
+        }
+
+        // 3. shutdown() cancels all duplicate entries.
+        run {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+            val results = mutableListOf<TurboHttpResponse>()
+            harness.executor.execute(createCronetRequest(requestId = "dup-shutdown")) { results.add(it) }
+            harness.executor.execute(createCronetRequest(requestId = "dup-shutdown")) { results.add(it) }
+
+            harness.executor.shutdown()
+            assertEquals(2, results.size)
+            assertTrue(results.all { it.errorCode == "cancel" })
+            assertEquals(0, harness.executor.activeCallCount)
+        }
+    }
+
+    @Test
+    fun cancel_emptyRequestId_isNoOpAndDoesNotAffectInFlightRequests() {
+        val harness = createHarness()
+        val info = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        var reqRef: FakeUrlRequest? = null
+        harness.engine.onBuildRequest = { req ->
+            reqRef = req
+            req.onRead = { _, _ ->
+                req.done = true
+                req.callback.onSucceeded(req, info)
+            }
+        }
+
+        val response = runAndAssertOnce(harness.executor, createCronetRequest(requestId = "keep-alive")) {
+            harness.executor.cancel("")
+            assertTrue(harness.executor.hasActiveCall("keep-alive"))
+            val req = assertNotNull(reqRef)
+            req.callback.onResponseStarted(req, info)
+        }
+
+        assertNull(response.errorCode)
+        assertEquals(200L, response.statusCode)
+    }
+
+    @Test
+    fun shutdown_concurrentCallsWaitForInFlightCompletion_andCallbackReentrantShutdownDoesNotDeadlock() {
+        val fakeEngine = FakeCronetEngine()
+        val requestStarted = CountDownLatch(1)
+        val allowOnCanceled = CountDownLatch(1)
+        val callbackCompleted = AtomicBoolean(false)
+
+        fakeEngine.onBuildRequest = { req ->
+            req.onStart = { requestStarted.countDown() }
+            req.onCancel = {
+                req.callbackExecutor.execute {
+                    allowOnCanceled.await(5, TimeUnit.SECONDS)
+                    req.callback.onCanceled(req, null)
+                }
+            }
+        }
+
+        val executor = CronetTurboHttpExecutor(
+            clientManager = createTestCronetClientManager { fakeEngine },
+            timerScheduler = ManualTimerScheduler()
+        )
+        executor.ensureReady(Mockito.mock(Context::class.java))
+
+        val callbackLatch = CountDownLatch(1)
+        val responseRef = AtomicReference<TurboHttpResponse?>()
+        executor.execute(createCronetRequest(requestId = "reentrant-cronet")) { response ->
+            responseRef.set(response)
+            // Reentrant shutdown from inside completion callback must not deadlock
+            executor.shutdown()
+            callbackCompleted.set(true)
+            callbackLatch.countDown()
+        }
+
+        assertTrue(requestStarted.await(5, TimeUnit.SECONDS))
+
+        val pool = Executors.newFixedThreadPool(2)
+        val shutdownReturned = CountDownLatch(2)
+        val bothSawCompleted = AtomicBoolean(true)
+        try {
+            repeat(2) {
+                pool.execute {
+                    try {
+                        executor.shutdown()
+                        if (!callbackCompleted.get()) {
+                            bothSawCompleted.set(false)
+                        }
+                    } finally {
+                        shutdownReturned.countDown()
+                    }
+                }
+            }
+            allowOnCanceled.countDown()
+            assertTrue(callbackLatch.await(5, TimeUnit.SECONDS), "Reentrant shutdown inside callback must not deadlock")
+            assertTrue(shutdownReturned.await(5, TimeUnit.SECONDS), "Concurrent shutdown calls must all return")
+            assertTrue(bothSawCompleted.get(), "Concurrent shutdown callers must wait until in-flight callbacks drain")
+            assertEquals("cancel", responseRef.get()?.errorCode)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M2): maxResponseBytes Boundary Cases
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_maxResponseBytesNegativeAndZero_allowEmptyBodyAndRejectNonEmptyWithObservedValues() {
+        for (limit in listOf(-1L, 0L)) {
+            // Empty body succeeds
+            val emptyHarness = createHarness()
+            val emptyInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+            emptyHarness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, emptyInfo) }
+                req.onRead = { _, _ ->
+                    req.done = true
+                    req.callback.onSucceeded(req, emptyInfo)
+                }
+            }
+            val emptyRes = runAndAssertOnce(
+                emptyHarness.executor,
+                createCronetRequest(requestId = "empty-$limit", maxResponseBytes = limit)
+            )
+            assertNull(emptyRes.errorCode)
+            assertEquals(0, emptyRes.body?.size)
+
+            // 1-byte body fails with limit (0) and observed size (1)
+            val overHarness = createHarness()
+            val overInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+            overHarness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, overInfo) }
+                req.onRead = { _, buffer ->
+                    buffer.put(0x41.toByte())
+                    req.callback.onReadCompleted(req, overInfo, buffer)
+                }
+                req.onCancel = { req.callback.onCanceled(req, overInfo) }
+            }
+            val overRes = runAndAssertOnce(
+                overHarness.executor,
+                createCronetRequest(requestId = "one-$limit", maxResponseBytes = limit)
+            )
+            assertEquals("maxResponseBytesExceeded", overRes.errorCode)
+            val msg = assertNotNull(overRes.errorMessage)
+            assertTrue(msg.contains("0"), "Error message must include normalized limit 0: $msg")
+            assertTrue(msg.contains("1"), "Error message must include observed bytes 1: $msg")
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_excludesHead1xx204And304FromStage1ContentLengthCheck() {
+        val cases = listOf(
+            Triple("HEAD", 200, "OK"),
+            Triple("GET", 103, "Early Hints"),
+            Triple("GET", 204, "No Content"),
+            Triple("GET", 304, "Not Modified")
+        )
+        for ((method, statusCode, statusText) in cases) {
+            val harness = createHarness()
+            val info = FakeUrlResponseInfo(
+                statusCode = statusCode,
+                statusText = statusText,
+                headersList = listOf("Content-Length" to "1000")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, info) }
+                req.onRead = { _, _ ->
+                    req.done = true
+                    req.callback.onSucceeded(req, info)
+                }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "exclude-$method-$statusCode",
+                    method = method,
+                    maxResponseBytes = 10L
+                )
+            )
+            assertNull(response.errorCode, "Stage 1 must exclude $method $statusCode")
+            assertEquals(statusCode.toLong(), response.statusCode)
+            assertEquals(0, response.body?.size)
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_excludesRedirectIntermediateResponseAndEnforcesFinal3xxWithoutLocation() {
+        // 1. Intermediate 302 with oversized Content-Length, final 200 within limit -> succeeds
+        run {
+            val harness = createHarness()
+            val redirectInfo = FakeUrlResponseInfo(
+                statusCode = 302,
+                statusText = "Found",
+                headersList = listOf("Location" to "https://example.com/final", "Content-Length" to "1000")
+            )
+            val finalInfo = FakeUrlResponseInfo(
+                statusCode = 200,
+                statusText = "OK",
+                headersList = listOf("Content-Length" to "2")
+            )
+            var sent = false
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onRedirectReceived(req, redirectInfo, "https://example.com/final") }
+                req.onFollowRedirect = { req.callback.onResponseStarted(req, finalInfo) }
+                req.onRead = { _, buffer ->
+                    if (!sent) {
+                        sent = true
+                        buffer.put("ok".encodeToByteArray())
+                        req.callback.onReadCompleted(req, finalInfo, buffer)
+                    } else {
+                        req.done = true
+                        req.callback.onSucceeded(req, finalInfo)
+                    }
+                }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "redir-intermediate", followRedirects = true, maxResponseBytes = 10L)
+            )
+            assertNull(response.errorCode)
+            assertEquals("ok", response.body?.decodeToString())
+        }
+
+        // 2. Final 3xx without Location and oversized Content-Length -> Stage 1 rejects
+        run {
+            val harness = createHarness()
+            val final3xx = FakeUrlResponseInfo(
+                statusCode = 302,
+                statusText = "Found",
+                headersList = listOf("Content-Length" to "100")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, final3xx) }
+                req.onCancel = { req.callback.onCanceled(req, final3xx) }
+            }
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "final-3xx", followRedirects = true, maxResponseBytes = 10L)
+            )
+            assertEquals("maxResponseBytesExceeded", response.errorCode)
+            val msg = assertNotNull(response.errorMessage)
+            assertTrue(msg.contains("10"))
+            assertTrue(msg.contains("100"))
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_conflictingOrInvalidContentLengthFallsBackToStage2AndCompressedEnforcesStage1() {
+        val invalidHeaderCases: List<Pair<String, List<Pair<String, String>>>> = listOf(
+            "conflicting" to listOf("Content-Length" to "10", "Content-Length" to "100"),
+            "non-numeric" to listOf("Content-Length" to "abc"),
+            "negative" to listOf("Content-Length" to "-5"),
+            "comma-separated" to listOf("Content-Length" to "100, 100"),
+            "overflow" to listOf("Content-Length" to "99999999999999999999999999999")
+        )
+
+        for ((label, headers) in invalidHeaderCases) {
+            // Within limit -> succeeds
+            val okHarness = createHarness()
+            val okPayload = ByteArray(4) { 1 }
+            val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK", headersList = headers)
+            var okRead = false
+            okHarness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+                req.onRead = { _, buffer ->
+                    if (!okRead) {
+                        okRead = true
+                        buffer.put(okPayload)
+                        req.callback.onReadCompleted(req, okInfo, buffer)
+                    } else {
+                        req.done = true
+                        req.callback.onSucceeded(req, okInfo)
+                    }
+                }
+            }
+            val okRes = runAndAssertOnce(
+                okHarness.executor,
+                createCronetRequest(requestId = "cl-ok-$label", maxResponseBytes = 5L)
+            )
+            assertNull(okRes.errorCode, "Stage 1 must skip invalid/conflicting Content-Length ($label)")
+            assertContentEquals(okPayload, okRes.body)
+
+            // Over limit -> Stage 2 rejects with limit and observed bytes
+            val overHarness = createHarness()
+            val overPayload = ByteArray(12) { 2 }
+            val overInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK", headersList = headers)
+            overHarness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, overInfo) }
+                req.onRead = { _, buffer ->
+                    buffer.put(overPayload)
+                    req.callback.onReadCompleted(req, overInfo, buffer)
+                }
+                req.onCancel = { req.callback.onCanceled(req, overInfo) }
+            }
+            val overRes = runAndAssertOnce(
+                overHarness.executor,
+                createCronetRequest(requestId = "cl-over-$label", maxResponseBytes = 5L)
+            )
+            assertEquals("maxResponseBytesExceeded", overRes.errorCode)
+            val msg = assertNotNull(overRes.errorMessage)
+            assertTrue(msg.contains("5"), "Stage 2 message must include limit ($label): $msg")
+            assertTrue(msg.contains("12"), "Stage 2 message must include observed bytes ($label): $msg")
+        }
+
+        // Duplicate identical Content-Length -> Stage 1 rejects before read()
+        run {
+            val harness = createHarness()
+            val info = FakeUrlResponseInfo(
+                statusCode = 200,
+                statusText = "OK",
+                headersList = listOf("Content-Length" to "100", "Content-Length" to "100")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, info) }
+                req.onCancel = { req.callback.onCanceled(req, info) }
+            }
+            val res = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "cl-dup-same", maxResponseBytes = 50L)
+            )
+            assertEquals("maxResponseBytesExceeded", res.errorCode)
+            assertEquals(0, harness.engine.createdRequests.single().readBuffers.size)
+        }
+
+        // Retained Content-Encoding + Content-Length -> Stage 1 still enforces declared Content-Length (Policy 5-A)
+        run {
+            val harness = createHarness()
+            val info = FakeUrlResponseInfo(
+                statusCode = 200,
+                statusText = "OK",
+                headersList = listOf("Content-Encoding" to "gzip", "Content-Length" to "100")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, info) }
+                req.onCancel = { req.callback.onCanceled(req, info) }
+            }
+            val res = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "cl-compressed", maxResponseBytes = 50L)
+            )
+            assertEquals("maxResponseBytesExceeded", res.errorCode)
+            assertEquals(0, harness.engine.createdRequests.single().readBuffers.size)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M3): Shared Pre-flight Validation Test Vectors
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_preFlightValidation_rejectsAllCommonInvalidVectorsWithoutStartingRequest() {
+        val harness = createHarness()
+
+        fun assertRejected(label: String, request: TurboHttpRequest, forbiddenSubstrings: List<String> = emptyList()) {
+            val response = runAndAssertOnce(harness.executor, request)
+            assertEquals("connectionError", response.errorCode, "Expected connectionError for $label")
+            val msg = assertNotNull(response.errorMessage, "Expected error message for $label")
+            for (secret in forbiddenSubstrings) {
+                assertFalse(msg.contains(secret), "Error message must not leak '$secret' for $label: $msg")
+            }
+        }
+
+        // Empty requestId
+        assertRejected("empty requestId", createCronetRequest(requestId = ""))
+
+        // Invalid HTTP methods (no trim, strict RFC 9110 tchar)
+        for (badMethod in listOf("", " GET", "GET ", "G T", "GET\r\n", "G:T", "G(T)", "GÉ")) {
+            assertRejected("method '$badMethod'", createCronetRequest(requestId = "bad-method", method = badMethod))
+        }
+
+        // Disallowed URL schemes
+        for (badScheme in listOf("", "ftp://example.com", "file:///etc/passwd", "ws://example.com", "wss://example.com")) {
+            assertRejected("scheme '$badScheme'", createCronetRequest(requestId = "bad-scheme", url = badScheme))
+        }
+
+        // Malformed URL structure / host / port / whitespace / control chars
+        for (badUrl in listOf(
+            "https://",
+            "https:///path",
+            "https://example.com:/",
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://999.999.999.999/",
+            "https://[not-ipv6]/",
+            "https://ex ample.com/",
+            "https://example.com/\r\n"
+        )) {
+            assertRejected("url '$badUrl'", createCronetRequest(requestId = "bad-url", url = badUrl))
+        }
+
+        // URL userinfo must be rejected without leaking credentials
+        assertRejected(
+            "userinfo user:pass",
+            createCronetRequest(requestId = "userinfo-1", url = "https://user:secretpass@example.com/"),
+            forbiddenSubstrings = listOf("user", "secretpass")
+        )
+        assertRejected(
+            "userinfo user",
+            createCronetRequest(requestId = "userinfo-2", url = "https://secretuser@example.com/"),
+            forbiddenSubstrings = listOf("secretuser")
+        )
+
+        // Invalid header names (strict tchar)
+        for (badHeaderName in listOf("", "X Foo", "X:Foo", ":path", "X(Foo)", "X\r\n", "X-日本語")) {
+            assertRejected(
+                "header name '$badHeaderName'",
+                createCronetRequest(requestId = "bad-hname", headers = mapOf(badHeaderName to "ok"))
+            )
+        }
+
+        // Invalid header values (printable ASCII + HTAB only)
+        for (badHeaderValue in listOf("a\r\nb", "a\nb", "a\u0000b", "a\u0001b", "a\u007fb", "日本語")) {
+            assertRejected(
+                "header value '$badHeaderValue'",
+                createCronetRequest(requestId = "bad-hval", headers = mapOf("X-Test" to badHeaderValue))
+            )
+        }
+
+        // Non-empty body for GET / HEAD (both with and without Content-Type)
+        assertRejected(
+            "GET with non-empty body and Content-Type",
+            createCronetRequest(
+                requestId = "get-body-ct",
+                method = "GET",
+                headers = mapOf("Content-Type" to "text/plain"),
+                body = byteArrayOf(1)
+            )
+        )
+        assertRejected(
+            "HEAD with non-empty body and Content-Type",
+            createCronetRequest(
+                requestId = "head-body-ct",
+                method = "HEAD",
+                headers = mapOf("Content-Type" to "text/plain"),
+                body = byteArrayOf(1)
+            )
+        )
+
+        assertEquals(0, harness.engine.createdRequests.size, "Pre-flight failures must never build UrlRequest")
+    }
+
+    @Test
+    fun execute_preFlightValidation_acceptsValidVectorsNormalizesMethodStripsFragmentAndPreservesEmptyHeaders() {
+        val harness = createHarness()
+        val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+            req.onRead = { _, _ ->
+                req.done = true
+                req.callback.onSucceeded(req, okInfo)
+            }
+        }
+
+        // Lowercase method + fragment stripping + empty & HTAB header values + null entries skipped + empty GET body
+        val res1 = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "valid-1",
+                url = "https://example.com/a?b=1#sec",
+                method = "get",
+                headers = mapOf(
+                    "X-Empty" to "",
+                    "X-Tab" to "a\tb",
+                    null to "ignored",
+                    "X-Null-Val" to null
+                ),
+                body = ByteArray(0)
+            )
+        )
+        assertNull(res1.errorCode)
+        val req1 = harness.engine.createdRequests[0]
+        assertEquals("GET", req1.httpMethod)
+        assertEquals("https://example.com/a?b=1", req1.url)
+        assertTrue(req1.headers.contains("X-Empty" to ""))
+        assertTrue(req1.headers.contains("X-Tab" to "a\tb"))
+        assertFalse(req1.headers.any { it.first == "X-Null-Val" })
+
+        // Custom tchar method + @ in path/query (not userinfo)
+        val res2 = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "valid-2",
+                url = "https://example.com/users/@alice?email=a@b.com",
+                method = "CUSTOM-METHOD_1",
+                body = null
+            )
+        )
+        assertNull(res2.errorCode)
+        assertEquals("CUSTOM-METHOD_1", harness.engine.createdRequests[1].httpMethod)
+
+        // Normal IPv6 + HEAD with empty body
+        val res3 = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "valid-3",
+                url = "https://[::1]:8443/path",
+                method = "HEAD",
+                body = ByteArray(0)
+            )
+        )
+        assertNull(res3.errorCode)
+        assertEquals("HEAD", harness.engine.createdRequests[2].httpMethod)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M4): Response Header & statusMessage NUL / Lone Surrogate Sanitization
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_responseHeadersAndStatusMessage_sanitizeEmbeddedNullAndLoneSurrogates() {
+        val harness = createHarness()
+        val dirtyInfo = FakeUrlResponseInfo(
+            statusCode = 200,
+            statusText = "OK\u0000\uD800Msg",
+            headersList = listOf(
+                "X-Null\u0000Key" to "val\u0000with\uD800lone\uDC00surrogate"
+            )
+        )
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = { req.callback.onResponseStarted(req, dirtyInfo) }
+            req.onRead = { _, _ ->
+                req.done = true
+                req.callback.onSucceeded(req, dirtyInfo)
+            }
+        }
+
+        val response = runAndAssertOnce(harness.executor, createCronetRequest(requestId = "sanitize-cronet"))
+        assertNull(response.errorCode)
+
+        fun assertSafeText(label: String, text: String) {
+            assertFalse(text.contains('\u0000'), "$label must not contain embedded NUL")
+            var i = 0
+            while (i < text.length) {
+                val ch = text[i]
+                if (ch.isHighSurrogate()) {
+                    assertTrue(i + 1 < text.length && text[i + 1].isLowSurrogate(), "$label must not contain lone high surrogate")
+                    i += 2
+                } else {
+                    assertFalse(ch.isLowSurrogate(), "$label must not contain lone low surrogate")
+                    i += 1
+                }
+            }
+        }
+
+        assertSafeText("statusMessage", assertNotNull(response.statusMessage))
+        val headers = assertNotNull(response.headers)
+        assertTrue(headers.isNotEmpty())
+        for ((k, v) in headers) {
+            assertSafeText("header key", assertNotNull(k))
+            @Suppress("UNCHECKED_CAST")
+            val values = v as List<String>
+            for (item in values) {
+                assertSafeText("header value", item)
+            }
+        }
+    }
+
+    @Test
+    fun cancel_duringUrlRequestStart_defersUrlRequestCancelUntilStartReturns() {
+        val harness = createHarness()
+        val enteredStart = CountDownLatch(1)
+        val cancelInvoked = CountDownLatch(1)
+        val canceledInsideStart = AtomicBoolean(false)
+        val pool = Executors.newSingleThreadExecutor()
+
+        try {
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    enteredStart.countDown()
+                    assertTrue(cancelInvoked.await(5, TimeUnit.SECONDS))
+                    // urlRequest.cancel() must not be invoked before urlRequest.start() returns.
+                    if (req.cancelCount > 0) {
+                        canceledInsideStart.set(true)
+                    }
+                }
+                req.onCancel = {
+                    req.callback.onCanceled(req, null)
+                }
+            }
+
+            pool.execute {
+                assertTrue(enteredStart.await(5, TimeUnit.SECONDS))
+                harness.executor.cancel("cancel-during-start")
+                cancelInvoked.countDown()
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "cancel-during-start")
+            )
+            assertFalse(canceledInsideStart.get(), "urlRequest.cancel() must not run before urlRequest.start() returns")
+            assertEquals("cancel", response.errorCode)
+            assertEquals(1, harness.engine.createdRequests.single().cancelCount)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun shutdown_afterFinishThenCancel_keepsOwnedExecutorAliveUntilNativeOnCanceledAndPreventsBufferReturn() {
+        val fakeEngine = FakeCronetEngine()
+        val redirectInfo = FakeUrlResponseInfo(
+            statusCode = 302,
+            statusText = "Found",
+            headersList = listOf("Location" to "https://example.com/next")
+        )
+        val cancelCalled = CountDownLatch(1)
+        val allowDelayedOnCanceled = CountDownLatch(1)
+        val onCanceledCompleted = CountDownLatch(1)
+        val delayedExecutorRef = AtomicReference<java.util.concurrent.Executor>()
+        val delayedReqRef = AtomicReference<FakeUrlRequest>()
+        val rejected = AtomicBoolean(false)
+
+        fakeEngine.onBuildRequest = { req ->
+            delayedExecutorRef.set(req.callbackExecutor)
+            delayedReqRef.set(req)
+            req.onStart = {
+                req.callback.onRedirectReceived(req, redirectInfo, "https://example.com/next")
+            }
+            req.onCancel = {
+                cancelCalled.countDown()
+            }
+        }
+
+        val executor = CronetTurboHttpExecutor(
+            clientManager = createTestCronetClientManager { fakeEngine },
+            timerScheduler = ManualTimerScheduler()
+        )
+        executor.ensureReady(Mockito.mock(Context::class.java))
+
+        val responseLatch = CountDownLatch(1)
+        val responseRef = AtomicReference<TurboHttpResponse?>()
+        executor.execute(createCronetRequest(requestId = "redir-delayed-cancel", followRedirects = false)) {
+            responseRef.set(it)
+            responseLatch.countDown()
+        }
+
+        assertTrue(responseLatch.await(5, TimeUnit.SECONDS))
+        assertTrue(cancelCalled.await(5, TimeUnit.SECONDS))
+        assertEquals(302L, responseRef.get()?.statusCode)
+
+        // Shutdown immediately after 302 finishes, before native Cronet posts onCanceled.
+        executor.shutdown()
+        assertFalse(
+            executor.isOwnedCallbackExecutorShutdown,
+            "Owned callback executor must remain open until delayed native onCanceled drains"
+        )
+
+        // Now deliver the delayed onCanceled on the owned callback executor.
+        allowDelayedOnCanceled.countDown()
+        try {
+            val req = assertNotNull(delayedReqRef.get())
+            assertNotNull(delayedExecutorRef.get()).execute {
+                try {
+                    req.callback.onCanceled(req, redirectInfo)
+                } finally {
+                    onCanceledCompleted.countDown()
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            rejected.set(true)
+            onCanceledCompleted.countDown()
+        }
+
+        assertTrue(onCanceledCompleted.await(5, TimeUnit.SECONDS))
+        assertFalse(rejected.get(), "Delayed onCanceled must not fail with RejectedExecutionException")
+        assertTrue(
+            executor.isOwnedCallbackExecutorShutdown,
+            "Owned callback executor must shut down once delayed native onCanceled finishes"
+        )
+        assertEquals(0, executor.pooledBufferCount)
+    }
+
+    @Test
+    fun shutdown_afterStage2Exceed_keepsBufferPoolEmptyEvenWhenDelayedOnCanceledArrives() {
+        val harness = createHarness()
+        val info = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        val reqRef = AtomicReference<FakeUrlRequest>()
+
+        harness.engine.onBuildRequest = { req ->
+            reqRef.set(req)
+            req.onStart = { req.callback.onResponseStarted(req, info) }
+            req.onRead = { _, buffer ->
+                buffer.put(ByteArray(32) { 1 })
+                req.callback.onReadCompleted(req, info, buffer)
+            }
+            // Deliberately defer onCanceled until after shutdown()
+            req.onCancel = {}
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(requestId = "exceed-delayed-cancel", maxResponseBytes = 10L)
+        )
+        assertEquals("maxResponseBytesExceeded", response.errorCode)
+
+        harness.executor.shutdown()
+        assertEquals(0, harness.executor.pooledBufferCount)
+
+        // Deliver delayed onCanceled after shutdown: pool must remain closed & empty.
+        val req = assertNotNull(reqRef.get())
+        req.callback.onCanceled(req, info)
+        assertEquals(0, harness.executor.pooledBufferCount, "Closed buffer pool must not accept buffers after shutdown")
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S1): Path-Independent Error Priority & Callback Exception Handling
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_errorPriority_phaseTimerBeatsLaterFailureAndCallbackExceptionsReturnUnknown() {
+        // 1. Phase timer firing beats subsequent onFailed(NetworkException)
+        run {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = {
+                    req.callback.onFailed(
+                        req,
+                        null,
+                        FakeNetworkException("Connection reset", NetworkException.ERROR_CONNECTION_RESET)
+                    )
+                }
+            }
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "timer-beats-failed", connectTimeoutMs = 1000L)
+            ) {
+                assertTrue(harness.timerScheduler.fireNextActive())
+            }
+            assertEquals("connectionTimeout", response.errorCode)
+        }
+
+        // 2. Unexpected exception in onResponseStarted returns unknown and cleans up
+        run {
+            val harness = createHarness()
+            val brokenInfo = Mockito.mock(org.chromium.net.UrlResponseInfo::class.java)
+            Mockito.`when`(brokenInfo.httpStatusCode).thenReturn(200)
+            Mockito.`when`(brokenInfo.allHeadersAsList).thenThrow(RuntimeException("Broken response info"))
+
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = { req.callback.onResponseStarted(req, brokenInfo) }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "on-response-started-throw", maxResponseBytes = 100L)
+            )
+            assertEquals("unknown", response.errorCode)
+            assertEquals("Broken response info", response.errorMessage)
+            assertEquals(0, harness.timerScheduler.pendingCount)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase B (S2 & S4): Cronet Phase Timer Policies (3-A + 3-B1) & Redirect Rearm
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_bodylessWithoutConnectTimeout_armsReceiveTimeoutToPreventIndefiniteTtfbHang() {
+        for (connectTimeout in listOf(null, 0L, -100L)) {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "bodyless-ttfb-$connectTimeout",
+                    method = "GET",
+                    connectTimeoutMs = connectTimeout,
+                    sendTimeoutMs = null,
+                    receiveTimeoutMs = 2000L
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(2000L, active.delayMs, "Must arm receiveTimeout for bodyless TTFB when connectTimeout=$connectTimeout")
+                harness.timerScheduler.advanceTimeBy(2000L)
+                active.fire()
+            }
+            assertEquals("receiveTimeout", response.errorCode)
+            assertEquals(1, harness.engine.createdRequests.single().cancelCount)
+            assertEquals(0, harness.timerScheduler.pendingCount)
+        }
+    }
+
+    @Test
+    fun execute_zeroAndNegativeTimeouts_disableAllTimers() {
+        for (disabled in listOf(0L, -1L)) {
+            val harness = createHarness()
+            val info = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    assertEquals(0, harness.timerScheduler.pendingCount)
+                    req.callback.onResponseStarted(req, info)
+                }
+                req.onRead = { _, _ ->
+                    assertEquals(0, harness.timerScheduler.pendingCount)
+                    req.done = true
+                    req.callback.onSucceeded(req, info)
+                }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "disabled-$disabled",
+                    connectTimeoutMs = disabled,
+                    sendTimeoutMs = disabled,
+                    receiveTimeoutMs = disabled
+                )
+            )
+            assertNull(response.errorCode)
+            assertEquals(0, harness.timerScheduler.handles.size)
+        }
+    }
+
+    @Test
+    fun execute_smallBodyUpload_transitionsToReceiveWhenConfiguredOrKeepsSendWhenReceiveUnset() {
+        // Case 1 (Policy 3-B1): small body with both send=2000 and receive=5000 ->
+        // transitions to receiveTimeout (5000ms) once all bytes are supplied, avoiding false sendTimeout on slow TTFB.
+        run {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    // Entire 5-byte payload fits in a single read() call
+                    FakeUploadDataSink(provider, chunkBufferSize = 64).readAll()
+                }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "small-body-both",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "hello".encodeToByteArray(),
+                    connectTimeoutMs = 1000L,
+                    sendTimeoutMs = 2000L,
+                    receiveTimeoutMs = 5000L
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(5000L, active.delayMs)
+                harness.timerScheduler.advanceTimeBy(5000L)
+                active.fire()
+            }
+            assertEquals("receiveTimeout", response.errorCode)
+        }
+
+        // Case 2 (Policy 3-B1): small body with send=2000 and receive=null/0 ->
+        // keeps sendTimeout (2000ms) armed so stalled send never hangs indefinitely.
+        for (receiveUnset in listOf(null, 0L, -10L)) {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    FakeUploadDataSink(provider, chunkBufferSize = 64).readAll()
+                }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "small-body-send-only-$receiveUnset",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "hello".encodeToByteArray(),
+                    connectTimeoutMs = 1000L,
+                    sendTimeoutMs = 2000L,
+                    receiveTimeoutMs = receiveUnset
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(
+                    2000L,
+                    active.delayMs,
+                    "Small body with receiveTimeout=$receiveUnset must keep sendTimeout armed"
+                )
+                active.fire()
+            }
+            assertEquals("sendTimeout", response.errorCode)
+        }
+    }
+
+    @Test
+    fun execute_followRedirect_rearmsConnectTimerAndHandles303BodyDropAnd307BodyRewind() {
+        // 1. Standard 302 redirect cancels hop-1 timer and rearms hop-2 connectTimeout
+        run {
+            val harness = createHarness()
+            val redirectInfo = FakeUrlResponseInfo(
+                statusCode = 302,
+                statusText = "Found",
+                headersList = listOf("Location" to "https://example.com/hop2")
+            )
+            var hop1Handle: ManualTimerHandle? = null
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    hop1Handle = harness.timerScheduler.activeHandles.single()
+                    req.callback.onRedirectReceived(req, redirectInfo, "https://example.com/hop2")
+                }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "redir-rearm-connect",
+                    connectTimeoutMs = 1500L,
+                    receiveTimeoutMs = 3000L,
+                    followRedirects = true
+                )
+            ) {
+                val first = assertNotNull(hop1Handle)
+                assertTrue(first.canceled, "Hop-1 connect timer must be canceled on redirect")
+                val hop2 = harness.timerScheduler.activeHandles.single()
+                assertNotSame(first, hop2, "Hop-2 must schedule a fresh connect timer")
+                assertEquals(1500L, hop2.delayMs)
+                hop2.fire()
+            }
+            assertEquals("connectionTimeout", response.errorCode)
+        }
+
+        // 2. POST -> 303 See Other (body dropped on next hop) with connectTimeout=null, receiveTimeout=2500 ->
+        // must pre-arm receiveTimeout on hop 2 to prevent indefinite TTFB hang.
+        run {
+            val harness = createHarness()
+            val redirect303 = FakeUrlResponseInfo(
+                statusCode = 303,
+                statusText = "See Other",
+                headersList = listOf("Location" to "https://example.com/result")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    FakeUploadDataSink(provider, chunkBufferSize = 64).readAll()
+                    req.callback.onRedirectReceived(req, redirect303, "https://example.com/result")
+                }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "redir-303-body-drop",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "payload".encodeToByteArray(),
+                    connectTimeoutMs = null,
+                    sendTimeoutMs = 1000L,
+                    receiveTimeoutMs = 2500L,
+                    followRedirects = true
+                )
+            ) {
+                val hop2 = harness.timerScheduler.activeHandles.single()
+                assertEquals(2500L, hop2.delayMs, "303 redirect without connectTimeout must arm receiveTimeout")
+                harness.timerScheduler.advanceTimeBy(2500L)
+                hop2.fire()
+            }
+            assertEquals("receiveTimeout", response.errorCode)
+        }
+
+        // 3. POST -> 307 Temporary Redirect rewinds upload provider, rearms timers, and resends full body
+        run {
+            val harness = createHarness()
+            val payload = "307-cronet-resend-payload".encodeToByteArray()
+            val redirect307 = FakeUrlResponseInfo(
+                statusCode = 307,
+                statusText = "Temporary Redirect",
+                headersList = listOf("Location" to "https://example.com/hop2")
+            )
+            val finalInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+            val firstHopUploaded = AtomicReference<ByteArray>()
+            val secondHopUploaded = AtomicReference<ByteArray>()
+            var readDone = false
+
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    firstHopUploaded.set(FakeUploadDataSink(provider, chunkBufferSize = 8).readAll())
+                    req.callback.onRedirectReceived(req, redirect307, "https://example.com/hop2")
+                }
+                req.onFollowRedirect = {
+                    // Connect timer must be rearmed for hop 2 before upload rewind starts
+                    val connectHandle = harness.timerScheduler.activeHandles.single()
+                    assertEquals(1000L, connectHandle.delayMs)
+
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    val sink = FakeUploadDataSink(provider, chunkBufferSize = 8)
+                    provider.rewind(sink)
+                    // Read first partial chunk -> must transition back to SENDING_BODY and arm sendTimeout (2000ms)
+                    sink.readOneChunk()
+                    assertEquals(2000L, harness.timerScheduler.activeHandles.single().delayMs)
+                    secondHopUploaded.set(sink.readAll())
+                    req.callback.onResponseStarted(req, finalInfo)
+                }
+                req.onRead = { _, _ ->
+                    if (!readDone) {
+                        readDone = true
+                        req.done = true
+                        req.callback.onSucceeded(req, finalInfo)
+                    }
+                }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "redir-307-rewind",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = payload,
+                    connectTimeoutMs = 1000L,
+                    sendTimeoutMs = 2000L,
+                    receiveTimeoutMs = 3000L,
+                    followRedirects = true
+                )
+            )
+            assertNull(response.errorCode)
+            assertEquals(200L, response.statusCode)
+            assertContentEquals(payload, firstHopUploaded.get())
+            assertContentEquals(payload, secondHopUploaded.get())
+        }
+    }
+
+    @Test
+    fun timeout_duringUrlRequestStart_defersUrlRequestCancelUntilStartReturns() {
+        val harness = createHarness()
+        val canceledInsideStart = AtomicBoolean(false)
+
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = {
+                // Simulate connect timeout firing before urlRequest.start() returns
+                assertTrue(harness.timerScheduler.fireNextActive())
+                if (req.cancelCount > 0) {
+                    canceledInsideStart.set(true)
+                }
+            }
+            req.onCancel = {
+                req.callback.onCanceled(req, null)
+            }
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(requestId = "timeout-during-start", connectTimeoutMs = 500L)
+        )
+        assertFalse(canceledInsideStart.get(), "Timeout must not call urlRequest.cancel() before urlRequest.start() returns")
+        assertEquals("connectionTimeout", response.errorCode)
+        assertEquals(1, harness.engine.createdRequests.single().cancelCount)
     }
 }

@@ -8,11 +8,13 @@ import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
+import kotlin.concurrent.withLock
 
 /**
  * Lazily initialized, process-lifetime OkHttp client manager responsible for maintaining
@@ -64,8 +66,13 @@ internal class OkHttpClientManager(
         val derivedClients: DerivedClientCache = DerivedClientCache(MAX_DERIVED_CLIENTS)
     )
 
+    private val stateLock = ReentrantLock()
+    private val initCondition = stateLock.newCondition()
+
     @Volatile
     private var state: ClientState? = null
+
+    private var initializingThread: Thread? = null
 
     private var customFactory: OkHttpClientFactory? = null
 
@@ -75,27 +82,69 @@ internal class OkHttpClientManager(
     internal val derivedClientCacheSize: Int
         get() = state?.derivedClients?.size ?: 0
 
-    @Synchronized
     fun setClientFactory(factory: OkHttpClientFactory?) {
-        if (state != null) {
-            throw IllegalStateException(
-                "OkHttpClient has already been initialized. " +
-                    "Call FlutterTurboFetchOkHttp.setClientFactory() in Application.onCreate() before the first request."
-            )
+        stateLock.withLock {
+            if (state != null || initializingThread != null) {
+                throw IllegalStateException(
+                    "OkHttpClient has already been initialized or is currently initializing. " +
+                        "Call FlutterTurboFetchOkHttp.setClientFactory() in Application.onCreate() before the first request."
+                )
+            }
+            customFactory = factory
         }
-        customFactory = factory
     }
 
     private fun ensureState(): ClientState {
         state?.let { return it }
-        synchronized(this) {
-            state?.let { return it }
-            val activeFactory = customFactory ?: defaultFactory
-            val createdClient = activeFactory.create(createDefaultBaseClientBuilder())
-            val createdState = ClientState(baseClient = createdClient)
-            state = createdState
-            return createdState
+
+        val activeFactory: OkHttpClientFactory
+        var interrupted = false
+        stateLock.withLock {
+            while (true) {
+                state?.let {
+                    if (interrupted) Thread.currentThread().interrupt()
+                    return it
+                }
+                val currentInitThread = initializingThread
+                if (currentInitThread == null) {
+                    initializingThread = Thread.currentThread()
+                    activeFactory = customFactory ?: defaultFactory
+                    break
+                }
+                if (currentInitThread === Thread.currentThread()) {
+                    throw IllegalStateException(
+                        "Reentrant OkHttpClient initialization detected inside OkHttpClientFactory.create()."
+                    )
+                }
+                try {
+                    initCondition.await()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
         }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
+
+        // Run host factory outside stateLock so concurrent/reentrant setClientFactory never deadlocks.
+        val createdState = try {
+            val createdClient = activeFactory.create(createDefaultBaseClientBuilder())
+            ClientState(baseClient = createdClient)
+        } catch (t: Throwable) {
+            stateLock.withLock {
+                initializingThread = null
+                initCondition.signalAll()
+            }
+            throw t
+        }
+
+        stateLock.withLock {
+            state = createdState
+            initializingThread = null
+            initCondition.signalAll()
+        }
+        return createdState
     }
 
     fun ensureReady() {
@@ -128,10 +177,13 @@ internal class OkHttpClientManager(
         }
     }
 
-    @Synchronized
     internal fun resetForTesting() {
-        state = null
-        customFactory = null
+        stateLock.withLock {
+            state = null
+            initializingThread = null
+            customFactory = null
+            initCondition.signalAll()
+        }
     }
 
     private fun buildDerivedClient(

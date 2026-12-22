@@ -151,4 +151,72 @@ internal class FlutterTurboFetchPluginTest {
         assertTrue(shutdownCalled, "shutdown must be invoked on engine detach")
         assertNull(fakeMessenger.handlers["dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi.executeRequest"])
     }
+
+    @Test
+    fun engineLifecycle_reattachAfterDetach_replacesShutdownExecutorWithFreshActiveExecutor() {
+        val fakeMessenger = object : BinaryMessenger {
+            val handlers = mutableMapOf<String, BinaryMessenger.BinaryMessageHandler?>()
+
+            override fun send(channel: String, message: ByteBuffer?) {}
+            override fun send(channel: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) {}
+            override fun setMessageHandler(channel: String, handler: BinaryMessenger.BinaryMessageHandler?) {
+                handlers[channel] = handler
+            }
+            override fun makeBackgroundTaskQueue(options: BinaryMessenger.TaskQueueOptions?): BinaryMessenger.TaskQueue? = null
+        }
+
+        val mockContext = Mockito.mock(Context::class.java)
+        val constructor = FlutterPlugin.FlutterPluginBinding::class.java.declaredConstructors[0]
+        constructor.isAccessible = true
+        val args = arrayOfNulls<Any>(constructor.parameterCount)
+        val contextIndex = constructor.parameterTypes.indexOfFirst { it == Context::class.java }
+        if (contextIndex != -1) {
+            args[contextIndex] = mockContext
+        }
+        val messengerIndex = constructor.parameterTypes.indexOfFirst { it == BinaryMessenger::class.java }
+        if (messengerIndex != -1) {
+            args[messengerIndex] = fakeMessenger
+        }
+        val binding = constructor.newInstance(*args) as FlutterPlugin.FlutterPluginBinding
+
+        val plugin = FlutterTurboFetchPlugin()
+
+        fun executeInvalidRequestSync(requestId: String): TurboHttpResponse {
+            val responseRef = AtomicReference<TurboHttpResponse?>()
+            val invalidRequest = TurboHttpRequest(
+                requestId = requestId,
+                url = "ftp://example.com/disallowed",
+                method = "GET",
+                headers = emptyMap(),
+                body = null,
+                connectTimeoutMs = 5000L,
+                receiveTimeoutMs = 5000L,
+                sendTimeoutMs = 5000L,
+                followRedirects = true,
+                allowBadCertificates = false,
+                maxResponseBytes = null
+            )
+            plugin.executeRequest(invalidRequest) { result ->
+                responseRef.set(result.getOrNull())
+            }
+            return assertNotNull(responseRef.get())
+        }
+
+        // First attach: active executor runs pre-flight validation -> connectionError
+        plugin.onAttachedToEngine(binding)
+        assertEquals("connectionError", executeInvalidRequestSync("attach-1").errorCode)
+
+        // Detach: executor transitions to irreversible shutdown -> cancel precedes validation
+        plugin.onDetachedFromEngine(binding)
+        assertEquals("cancel", executeInvalidRequestSync("after-detach-1").errorCode)
+
+        // Re-attach same plugin instance: must swap to a fresh active executor
+        plugin.onAttachedToEngine(binding)
+        assertNotNull(fakeMessenger.handlers["dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi.executeRequest"])
+        assertEquals("connectionError", executeInvalidRequestSync("attach-2").errorCode)
+
+        // Second detach shuts down the newly created executor as well
+        plugin.onDetachedFromEngine(binding)
+        assertEquals("cancel", executeInvalidRequestSync("after-detach-2").errorCode)
+    }
 }
