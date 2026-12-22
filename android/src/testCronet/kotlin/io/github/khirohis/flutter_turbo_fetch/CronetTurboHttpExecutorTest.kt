@@ -2211,4 +2211,31 @@ internal class CronetTurboHttpExecutorTest {
             assertContentEquals(payload, secondHopUploaded.get())
         }
     }
+
+    @Test
+    fun timeout_duringUrlRequestStart_defersUrlRequestCancelUntilStartReturns() {
+        val harness = createHarness()
+        val canceledInsideStart = AtomicBoolean(false)
+
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = {
+                // Simulate connect timeout firing before urlRequest.start() returns
+                assertTrue(harness.timerScheduler.fireNextActive())
+                if (req.cancelCount > 0) {
+                    canceledInsideStart.set(true)
+                }
+            }
+            req.onCancel = {
+                req.callback.onCanceled(req, null)
+            }
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(requestId = "timeout-during-start", connectTimeoutMs = 500L)
+        )
+        assertFalse(canceledInsideStart.get(), "Timeout must not call urlRequest.cancel() before urlRequest.start() returns")
+        assertEquals("connectionTimeout", response.errorCode)
+        assertEquals(1, harness.engine.createdRequests.single().cancelCount)
+    }
 }

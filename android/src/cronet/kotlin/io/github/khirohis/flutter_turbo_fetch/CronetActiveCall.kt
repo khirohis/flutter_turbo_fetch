@@ -126,7 +126,7 @@ internal class CronetActiveCall(
     fun schedulePhaseTimer(delayMs: Long?, errorCode: String, message: String) {
         replaceTimer(delayMs, isReceiveWatchdog = false) {
             fail(errorCode, message)
-            urlRequestRef.get()?.cancel()
+            requestCancelUrlRequest()
         }
     }
 
@@ -180,14 +180,19 @@ internal class CronetActiveCall(
                 scheduleReceiveWatchdog(timeoutMs, remainingMs)
             } else {
                 fail("receiveTimeout", "Response receive timed out after ${timeoutMs}ms.")
-                urlRequestRef.get()?.cancel()
+                requestCancelUrlRequest()
             }
         }
     }
 
-    fun cancel() {
+    /**
+     * Marks the request canceled and cancels the underlying [UrlRequest] only after
+     * `urlRequest.start()` has returned (deferring cancellation while `starting == true`).
+     * Returns `true` when the request had not yet entered `start()` and must be failed immediately.
+     */
+    private fun requestCancelUrlRequest(): Boolean {
         var reqToCancel: UrlRequest? = null
-        var failImmediately = false
+        var notYetStarted = false
         synchronized(lifecycleLock) {
             cancelRequested = true
             cancelTimer()
@@ -196,12 +201,15 @@ internal class CronetActiveCall(
                 starting -> {
                     // urlRequest.start() is currently in flight and will cancel immediately upon return.
                 }
-                else -> failImmediately = true
+                else -> notYetStarted = true
             }
         }
-        if (reqToCancel != null) {
-            reqToCancel.cancel()
-        } else if (failImmediately) {
+        reqToCancel?.cancel()
+        return notYetStarted
+    }
+
+    fun cancel() {
+        if (requestCancelUrlRequest()) {
             failAndRelease("cancel", "Request was cancelled.")
         }
     }
