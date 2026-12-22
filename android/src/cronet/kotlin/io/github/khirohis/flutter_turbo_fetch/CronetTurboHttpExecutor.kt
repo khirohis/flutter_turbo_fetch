@@ -29,8 +29,9 @@ internal class CronetTurboHttpExecutor(
     private val activeCalls = HashMap<String, MutableList<CronetActiveCall>>()
     private val bufferPool = CronetDirectByteBufferPool(READ_BUFFER_SIZE, MAX_POOLED_BUFFERS)
     private var shuttingDown: Boolean = false
-    private var resourcesReleased: Boolean = false
+    private var timerAndPoolClosed: Boolean = false
     private var inFlightCompletions: Int = 0
+    private var inFlightNativeCallbacks: Int = 0
     private var ownedCallbackExecutor: ExecutorService? = null
     private val callbackThreadDepth = ThreadLocal<Int>()
 
@@ -41,6 +42,11 @@ internal class CronetTurboHttpExecutor(
 
     internal val pooledBufferCount: Int
         get() = bufferPool.size
+
+    internal val isOwnedCallbackExecutorShutdown: Boolean
+        get() = lifecycleLock.withLock {
+            ownedCallbackExecutor?.isShutdown ?: true
+        }
 
     internal fun hasActiveCall(requestId: String): Boolean = lifecycleLock.withLock {
         activeCalls[requestId]?.isNotEmpty() == true
@@ -72,21 +78,30 @@ internal class CronetTurboHttpExecutor(
     }
 
     /**
-     * Releases executor-owned resources exactly once after shutdown has started and all
-     * in-flight completions have drained (preventing RejectedExecutionException and thread leaks).
+     * Releases timer/buffer resources once all Dart completions have drained, and shuts down
+     * [ownedCallbackExecutor] only after all started Cronet requests have also delivered their
+     * terminal native callback (`onSucceeded` / `onFailed` / `onCanceled`).
      */
     private fun releaseShutdownResourcesIfDrained() {
-        val executorToShutdown: ExecutorService? = lifecycleLock.withLock {
-            if (!shuttingDown || inFlightCompletions > 0 || resourcesReleased) {
+        var shouldCloseTimerAndPool = false
+        var executorToShutdown: ExecutorService? = null
+        lifecycleLock.withLock {
+            if (!shuttingDown) {
                 return
             }
-            resourcesReleased = true
-            val owned = ownedCallbackExecutor
-            ownedCallbackExecutor = null
-            owned
+            if (inFlightCompletions == 0 && !timerAndPoolClosed) {
+                timerAndPoolClosed = true
+                shouldCloseTimerAndPool = true
+            }
+            if (inFlightCompletions == 0 && inFlightNativeCallbacks == 0) {
+                executorToShutdown = ownedCallbackExecutor
+                ownedCallbackExecutor = null
+            }
         }
-        timerScheduler.shutdown()
-        bufferPool.clear()
+        if (shouldCloseTimerAndPool) {
+            timerScheduler.shutdown()
+            bufferPool.close()
+        }
         executorToShutdown?.shutdown()
     }
 
@@ -216,7 +231,7 @@ internal class CronetTurboHttpExecutor(
                         inFlightCompletions--
                         if (inFlightCompletions == 0) {
                             drainedCondition.signalAll()
-                            shuttingDown && !resourcesReleased
+                            shuttingDown
                         } else {
                             false
                         }
@@ -224,6 +239,20 @@ internal class CronetTurboHttpExecutor(
                     if (shouldReleaseResources) {
                         releaseShutdownResourcesIfDrained()
                     }
+                }
+            },
+            onNativeStarted = {
+                lifecycleLock.withLock {
+                    inFlightNativeCallbacks++
+                }
+            },
+            onNativeTerminal = {
+                val shouldCheckShutdown = lifecycleLock.withLock {
+                    inFlightNativeCallbacks--
+                    shuttingDown && inFlightNativeCallbacks == 0 && inFlightCompletions == 0
+                }
+                if (shouldCheckShutdown) {
+                    releaseShutdownResourcesIfDrained()
                 }
             }
         )

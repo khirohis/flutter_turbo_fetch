@@ -994,7 +994,13 @@ internal class CronetTurboHttpExecutorTest {
 
     @Test
     fun execute_followRedirectsTrue_rejectsNonHttpRedirectSchemeWithConnectionError() {
-        for (disallowedTarget in listOf("file:///etc/passwd", "javascript:alert(1)", "http://")) {
+        for (disallowedTarget in listOf(
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://",
+            "https://user:secretpass@example.com/next",
+            "https://secretuser@example.com/next"
+        )) {
             val harness = createHarness()
             val redirectInfo = FakeUrlResponseInfo(
                 statusCode = 302,
@@ -1019,6 +1025,11 @@ internal class CronetTurboHttpExecutorTest {
                 createCronetRequest(requestId = "bad-redirect-$disallowedTarget", followRedirects = true)
             )
             assertEquals("connectionError", response.errorCode, "Expected connectionError for $disallowedTarget")
+            assertFalse(
+                response.errorMessage?.contains("secretpass") == true ||
+                    response.errorMessage?.contains("secretuser") == true,
+                "Redirect error message must not leak userinfo credentials"
+            )
             assertFalse(followCalled, "Must fail closed without calling followRedirect() for $disallowedTarget")
             assertEquals(1, harness.engine.createdRequests.single().cancelCount)
         }
@@ -1728,5 +1739,153 @@ internal class CronetTurboHttpExecutorTest {
                 assertSafeText("header value", item)
             }
         }
+    }
+
+    @Test
+    fun cancel_duringUrlRequestStart_defersUrlRequestCancelUntilStartReturns() {
+        val harness = createHarness()
+        val enteredStart = CountDownLatch(1)
+        val cancelInvoked = CountDownLatch(1)
+        val canceledInsideStart = AtomicBoolean(false)
+        val pool = Executors.newSingleThreadExecutor()
+
+        try {
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    enteredStart.countDown()
+                    assertTrue(cancelInvoked.await(5, TimeUnit.SECONDS))
+                    // urlRequest.cancel() must not be invoked before urlRequest.start() returns.
+                    if (req.cancelCount > 0) {
+                        canceledInsideStart.set(true)
+                    }
+                }
+                req.onCancel = {
+                    req.callback.onCanceled(req, null)
+                }
+            }
+
+            pool.execute {
+                assertTrue(enteredStart.await(5, TimeUnit.SECONDS))
+                harness.executor.cancel("cancel-during-start")
+                cancelInvoked.countDown()
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "cancel-during-start")
+            )
+            assertFalse(canceledInsideStart.get(), "urlRequest.cancel() must not run before urlRequest.start() returns")
+            assertEquals("cancel", response.errorCode)
+            assertEquals(1, harness.engine.createdRequests.single().cancelCount)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun shutdown_afterFinishThenCancel_keepsOwnedExecutorAliveUntilNativeOnCanceledAndPreventsBufferReturn() {
+        val fakeEngine = FakeCronetEngine()
+        val redirectInfo = FakeUrlResponseInfo(
+            statusCode = 302,
+            statusText = "Found",
+            headersList = listOf("Location" to "https://example.com/next")
+        )
+        val cancelCalled = CountDownLatch(1)
+        val allowDelayedOnCanceled = CountDownLatch(1)
+        val onCanceledCompleted = CountDownLatch(1)
+        val delayedExecutorRef = AtomicReference<java.util.concurrent.Executor>()
+        val delayedReqRef = AtomicReference<FakeUrlRequest>()
+        val rejected = AtomicBoolean(false)
+
+        fakeEngine.onBuildRequest = { req ->
+            delayedExecutorRef.set(req.callbackExecutor)
+            delayedReqRef.set(req)
+            req.onStart = {
+                req.callback.onRedirectReceived(req, redirectInfo, "https://example.com/next")
+            }
+            req.onCancel = {
+                cancelCalled.countDown()
+            }
+        }
+
+        val executor = CronetTurboHttpExecutor(
+            clientManager = createTestCronetClientManager { fakeEngine },
+            timerScheduler = ManualTimerScheduler()
+        )
+        executor.ensureReady(Mockito.mock(Context::class.java))
+
+        val responseLatch = CountDownLatch(1)
+        val responseRef = AtomicReference<TurboHttpResponse?>()
+        executor.execute(createCronetRequest(requestId = "redir-delayed-cancel", followRedirects = false)) {
+            responseRef.set(it)
+            responseLatch.countDown()
+        }
+
+        assertTrue(responseLatch.await(5, TimeUnit.SECONDS))
+        assertTrue(cancelCalled.await(5, TimeUnit.SECONDS))
+        assertEquals(302L, responseRef.get()?.statusCode)
+
+        // Shutdown immediately after 302 finishes, before native Cronet posts onCanceled.
+        executor.shutdown()
+        assertFalse(
+            executor.isOwnedCallbackExecutorShutdown,
+            "Owned callback executor must remain open until delayed native onCanceled drains"
+        )
+
+        // Now deliver the delayed onCanceled on the owned callback executor.
+        allowDelayedOnCanceled.countDown()
+        try {
+            val req = assertNotNull(delayedReqRef.get())
+            assertNotNull(delayedExecutorRef.get()).execute {
+                try {
+                    req.callback.onCanceled(req, redirectInfo)
+                } finally {
+                    onCanceledCompleted.countDown()
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            rejected.set(true)
+            onCanceledCompleted.countDown()
+        }
+
+        assertTrue(onCanceledCompleted.await(5, TimeUnit.SECONDS))
+        assertFalse(rejected.get(), "Delayed onCanceled must not fail with RejectedExecutionException")
+        assertTrue(
+            executor.isOwnedCallbackExecutorShutdown,
+            "Owned callback executor must shut down once delayed native onCanceled finishes"
+        )
+        assertEquals(0, executor.pooledBufferCount)
+    }
+
+    @Test
+    fun shutdown_afterStage2Exceed_keepsBufferPoolEmptyEvenWhenDelayedOnCanceledArrives() {
+        val harness = createHarness()
+        val info = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        val reqRef = AtomicReference<FakeUrlRequest>()
+
+        harness.engine.onBuildRequest = { req ->
+            reqRef.set(req)
+            req.onStart = { req.callback.onResponseStarted(req, info) }
+            req.onRead = { _, buffer ->
+                buffer.put(ByteArray(32) { 1 })
+                req.callback.onReadCompleted(req, info, buffer)
+            }
+            // Deliberately defer onCanceled until after shutdown()
+            req.onCancel = {}
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(requestId = "exceed-delayed-cancel", maxResponseBytes = 10L)
+        )
+        assertEquals("maxResponseBytesExceeded", response.errorCode)
+
+        harness.executor.shutdown()
+        assertEquals(0, harness.executor.pooledBufferCount)
+
+        // Deliver delayed onCanceled after shutdown: pool must remain closed & empty.
+        val req = assertNotNull(reqRef.get())
+        req.callback.onCanceled(req, info)
+        assertEquals(0, harness.executor.pooledBufferCount, "Closed buffer pool must not accept buffers after shutdown")
     }
 }

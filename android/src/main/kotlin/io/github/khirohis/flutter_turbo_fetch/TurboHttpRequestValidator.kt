@@ -72,8 +72,10 @@ internal object TurboHttpRequestValidator {
             return false
         }
         val authority = url.substring(authorityStart, authorityEnd)
-        val hostPort = authority.substringAfterLast('@')
-        return validateHostAndPort(hostPort, throwOnError = false)
+        if (authority.indexOf('@') >= 0) {
+            return false
+        }
+        return validateHostAndPort(authority, throwOnError = false)
     }
 
     private fun validateAndNormalizeMethod(rawMethod: String): String {

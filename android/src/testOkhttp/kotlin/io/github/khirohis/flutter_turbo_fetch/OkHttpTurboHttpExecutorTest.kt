@@ -1487,4 +1487,71 @@ internal class OkHttpTurboHttpExecutorTest {
             }
         }
     }
+
+    @Test
+    fun execute_canceledDuringOnResponse_returnsCancelUnlessMaxResponseBytesExceeded() {
+        // 1. Canceled while reading buffered response body without IOException -> must return cancel, not 200 OK
+        run {
+            val payload = "already-buffered-body".encodeToByteArray()
+            lateinit var executor: OkHttpTurboHttpExecutor
+            val cancelTriggeringBody = object : ResponseBody() {
+                override fun contentType() = "text/plain".toMediaType()
+                override fun contentLength(): Long = payload.size.toLong()
+                override fun source(): BufferedSource {
+                    executor.cancel("cancel-during-onresponse")
+                    return Buffer().write(payload)
+                }
+            }
+            executor = createInterceptedExecutor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(cancelTriggeringBody)
+                    .build()
+            }
+
+            val response = executeSync(
+                executor,
+                createRequest(requestId = "cancel-during-onresponse", maxResponseBytes = null)
+            )
+            assertEquals("cancel", response.errorCode, "Canceled call must not return 200 OK")
+            assertNull(response.body)
+        }
+
+        // 2. When both canceled and maxResponseBytesExceeded occur -> maxResponseBytesExceeded takes priority
+        run {
+            val payload = ByteArray(64) { 1 }
+            lateinit var executor: OkHttpTurboHttpExecutor
+            val cancelAndExceedBody = object : ResponseBody() {
+                override fun contentType() = "application/octet-stream".toMediaType()
+                override fun contentLength(): Long = -1L
+                override fun source(): BufferedSource {
+                    executor.cancel("cancel-and-exceed")
+                    return Buffer().write(payload)
+                }
+            }
+            executor = createInterceptedExecutor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(cancelAndExceedBody)
+                    .build()
+            }
+
+            val response = executeSync(
+                executor,
+                createRequest(requestId = "cancel-and-exceed", maxResponseBytes = 16L)
+            )
+            assertEquals(
+                "maxResponseBytesExceeded",
+                response.errorCode,
+                "maxResponseBytesExceeded must take priority over cancel"
+            )
+            assertNull(response.body)
+        }
+    }
 }

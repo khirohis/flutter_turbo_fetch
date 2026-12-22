@@ -20,14 +20,19 @@ internal class CronetActiveCall(
     private val normalizedMethod: String,
     private val bufferPool: CronetDirectByteBufferPool,
     private val timerScheduler: CronetTimerScheduler,
-    private val onComplete: (CronetActiveCall, TurboHttpResponse) -> Unit
+    private val onComplete: (CronetActiveCall, TurboHttpResponse) -> Unit,
+    private val onNativeStarted: () -> Unit = {},
+    private val onNativeTerminal: () -> Unit = {}
 ) {
     private val completed = AtomicBoolean(false)
+    private val nativeTerminalReported = AtomicBoolean(false)
     private val urlRequestRef = AtomicReference<UrlRequest?>()
     private val leasedBufferRef = AtomicReference<ByteBuffer?>()
     private val lifecycleLock = Any()
     private val timerLock = Any()
     private var cancelRequested = false
+    private var starting = false
+    private var started = false
     private var currentTimer: CronetTimerHandle? = null
 
     @Volatile
@@ -45,12 +50,19 @@ internal class CronetActiveCall(
     val isCanceledOrCompleted: Boolean
         get() = synchronized(lifecycleLock) { cancelRequested || completed.get() }
 
+    private fun reportNativeTerminalOnce() {
+        if (nativeTerminalReported.compareAndSet(false, true)) {
+            onNativeTerminal()
+        }
+    }
+
     fun start(urlRequest: UrlRequest) {
         val shouldStart = synchronized(lifecycleLock) {
             if (completed.get() || cancelRequested) {
                 false
             } else {
                 urlRequestRef.set(urlRequest)
+                starting = true
                 schedulePhaseTimer(
                     delayMs = request.connectTimeoutMs,
                     errorCode = "connectionTimeout",
@@ -63,10 +75,29 @@ internal class CronetActiveCall(
             releaseResources()
             return
         }
+
+        // Register native lifecycle before urlRequest.start() so synchronous terminal callbacks
+        // can safely decrement the counter.
+        onNativeStarted()
+
         try {
             urlRequest.start()
         } catch (t: Throwable) {
+            synchronized(lifecycleLock) {
+                starting = false
+            }
             failAndRelease("unknown", t.message ?: "Failed to start Cronet UrlRequest.")
+            reportNativeTerminalOnce()
+            return
+        }
+
+        val needCancelAfterStart = synchronized(lifecycleLock) {
+            starting = false
+            started = true
+            cancelRequested
+        }
+        if (needCancelAfterStart) {
+            urlRequest.cancel()
         }
     }
 
@@ -125,14 +156,22 @@ internal class CronetActiveCall(
     }
 
     fun cancel() {
-        val urlRequestToCancel: UrlRequest? = synchronized(lifecycleLock) {
+        var reqToCancel: UrlRequest? = null
+        var failImmediately = false
+        synchronized(lifecycleLock) {
             cancelRequested = true
             cancelTimer()
-            urlRequestRef.get()
+            when {
+                started -> reqToCancel = urlRequestRef.get()
+                starting -> {
+                    // urlRequest.start() is currently in flight and will cancel immediately upon return.
+                }
+                else -> failImmediately = true
+            }
         }
-        if (urlRequestToCancel != null) {
-            urlRequestToCancel.cancel()
-        } else {
+        if (reqToCancel != null) {
+            reqToCancel.cancel()
+        } else if (failImmediately) {
             failAndRelease("cancel", "Request was cancelled.")
         }
     }
@@ -244,6 +283,8 @@ internal class CronetActiveCall(
             val maxBytes = maxResponseBytes
             if (maxBytes != null && bytesRead.toLong() > maxBytes - bodyAccumulator.totalBytes) {
                 val observedBytes = bodyAccumulator.totalBytes + bytesRead.toLong()
+                // Cronet has yielded ownership of byteBuffer in onReadCompleted before the next read().
+                releaseResources()
                 failAndCancel(
                     urlRequest,
                     "maxResponseBytesExceeded",
@@ -257,6 +298,7 @@ internal class CronetActiveCall(
             }
 
             if (bytesRead > 0 && !bodyAccumulator.append(byteBuffer, bytesRead)) {
+                releaseResources()
                 failAndCancel(urlRequest, "unknown", "Response body exceeds maximum ByteArray size")
                 return
             }
@@ -284,6 +326,8 @@ internal class CronetActiveCall(
                 )
             } catch (t: Throwable) {
                 failAndRelease("unknown", t.message ?: "Failed to finalize Cronet response.")
+            } finally {
+                reportNativeTerminalOnce()
             }
         }
 
@@ -292,16 +336,24 @@ internal class CronetActiveCall(
             info: UrlResponseInfo?,
             error: CronetException?
         ) {
-            val errorCode = if (error is NetworkException) {
-                CronetErrorClassifier.classify(error, phase)
-            } else {
-                "unknown"
+            try {
+                val errorCode = if (error is NetworkException) {
+                    CronetErrorClassifier.classify(error, phase)
+                } else {
+                    "unknown"
+                }
+                failAndRelease(errorCode, error?.message ?: "Cronet request failed.")
+            } finally {
+                reportNativeTerminalOnce()
             }
-            failAndRelease(errorCode, error?.message ?: "Cronet request failed.")
         }
 
         override fun onCanceled(urlRequest: UrlRequest, info: UrlResponseInfo?) {
-            failAndRelease("cancel", "Request was cancelled.")
+            try {
+                failAndRelease("cancel", "Request was cancelled.")
+            } finally {
+                reportNativeTerminalOnce()
+            }
         }
     }
 

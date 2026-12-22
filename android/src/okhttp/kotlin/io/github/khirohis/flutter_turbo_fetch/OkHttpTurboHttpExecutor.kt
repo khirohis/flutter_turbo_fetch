@@ -337,10 +337,18 @@ internal class OkHttpTurboHttpExecutor(
 
         override fun onResponse(call: Call, response: Response) {
             val result = try {
-                try {
+                val built = try {
                     buildResponse(normalizedMethod, response, request.maxResponseBytes)
                 } finally {
                     runCatching { response.close() }
+                }
+                if (built.errorCode != "maxResponseBytesExceeded" && call.isCanceled()) {
+                    TurboHttpResponse(
+                        errorCode = "cancel",
+                        errorMessage = "Request was cancelled."
+                    )
+                } else {
+                    built
                 }
             } catch (e: IOException) {
                 buildIoErrorResponse(call, e)
