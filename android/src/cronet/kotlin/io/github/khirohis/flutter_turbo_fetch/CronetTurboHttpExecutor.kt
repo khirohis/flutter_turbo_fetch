@@ -3,54 +3,91 @@ package io.github.khirohis.flutter_turbo_fetch
 import android.content.Context
 import org.chromium.net.CronetEngine
 import org.chromium.net.NetworkException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
     CronetTurboHttpExecutor(CronetClientManager.shared)
 
 /**
- * Cronet-backed [TurboHttpExecutor] orchestrating request validation, asynchronous engine
- * initialization, in-flight call tracking, and bounded callback/buffer resources.
+ * Cronet-backed [TurboHttpExecutor] orchestrating irreversible lifecycle tracking, pre-flight
+ * validation, asynchronous engine initialization, in-flight call management, and deterministic
+ * callback/timer/buffer resource cleanup.
  */
 internal class CronetTurboHttpExecutor(
     private val clientManager: CronetClientManager = CronetClientManager.shared,
     private val callbackExecutor: Executor? = null,
     private val timerScheduler: CronetTimerScheduler = ScheduledCronetTimerScheduler()
 ) : TurboHttpExecutor {
-    private val activeCalls = ConcurrentHashMap<String, CronetActiveCall>()
+    private val lifecycleLock = ReentrantLock()
+    private val drainedCondition = lifecycleLock.newCondition()
+    private val activeCalls = HashMap<String, MutableList<CronetActiveCall>>()
     private val bufferPool = CronetDirectByteBufferPool(READ_BUFFER_SIZE, MAX_POOLED_BUFFERS)
-
-    @Volatile
+    private var shuttingDown: Boolean = false
+    private var resourcesReleased: Boolean = false
+    private var inFlightCompletions: Int = 0
     private var ownedCallbackExecutor: ExecutorService? = null
+    private val callbackThreadDepth = ThreadLocal<Int>()
 
     internal val activeCallCount: Int
-        get() = activeCalls.size
+        get() = lifecycleLock.withLock {
+            activeCalls.values.sumOf { it.size }
+        }
 
     internal val pooledBufferCount: Int
         get() = bufferPool.size
 
-    internal fun hasActiveCall(requestId: String): Boolean = activeCalls.containsKey(requestId)
+    internal fun hasActiveCall(requestId: String): Boolean = lifecycleLock.withLock {
+        activeCalls[requestId]?.isNotEmpty() == true
+    }
 
-    private fun ensureCallbackExecutor(): Executor {
+    private fun ensureCallbackExecutorLocked(): Executor {
         callbackExecutor?.let { return it }
         val current = ownedCallbackExecutor
         if (current != null && !current.isShutdown) {
             return current
         }
-        synchronized(this) {
-            val latest = ownedCallbackExecutor
-            if (latest != null && !latest.isShutdown) {
-                return latest
+        val created = createBoundedCallbackExecutor()
+        ownedCallbackExecutor = created
+        return created
+    }
+
+    private fun removeActiveCallLocked(call: CronetActiveCall) {
+        val entries = activeCalls[call.request.requestId] ?: return
+        val iterator = entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next() === call) {
+                iterator.remove()
+                break
             }
-            val created = createBoundedCallbackExecutor()
-            ownedCallbackExecutor = created
-            return created
         }
+        if (entries.isEmpty()) {
+            activeCalls.remove(call.request.requestId)
+        }
+    }
+
+    /**
+     * Releases executor-owned resources exactly once after shutdown has started and all
+     * in-flight completions have drained (preventing RejectedExecutionException and thread leaks).
+     */
+    private fun releaseShutdownResourcesIfDrained() {
+        val executorToShutdown: ExecutorService? = lifecycleLock.withLock {
+            if (!shuttingDown || inFlightCompletions > 0 || resourcesReleased) {
+                return
+            }
+            resourcesReleased = true
+            val owned = ownedCallbackExecutor
+            ownedCallbackExecutor = null
+            owned
+        }
+        timerScheduler.shutdown()
+        bufferPool.clear()
+        executorToShutdown?.shutdown()
     }
 
     // -------------------------------------------------------------------------
@@ -62,27 +99,52 @@ internal class CronetTurboHttpExecutor(
     }
 
     override fun shutdown() {
-        var hadActiveCalls = false
-        for (requestId in activeCalls.keys) {
-            val removed = activeCalls.remove(requestId)
-            if (removed != null) {
-                hadActiveCalls = true
-                removed.cancel()
+        val toCancel = lifecycleLock.withLock {
+            shuttingDown = true
+            val collected = ArrayList<CronetActiveCall>()
+            for (entries in activeCalls.values) {
+                collected.addAll(entries)
+            }
+            activeCalls.clear()
+            collected
+        }
+
+        for (call in toCancel) {
+            call.cancel()
+        }
+
+        // Avoid self-deadlock when shutdown() is re-entered from inside a completion callback.
+        if ((callbackThreadDepth.get() ?: 0) > 0) {
+            releaseShutdownResourcesIfDrained()
+            return
+        }
+
+        var interrupted = false
+        lifecycleLock.withLock {
+            while (inFlightCompletions > 0) {
+                try {
+                    drainedCondition.await()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
             }
         }
-        timerScheduler.shutdown()
-        bufferPool.clear()
-        synchronized(this) {
-            val executorToRelease = ownedCallbackExecutor
-            ownedCallbackExecutor = null
-            if (!hadActiveCalls) {
-                executorToRelease?.shutdown()
-            }
+        releaseShutdownResourcesIfDrained()
+        if (interrupted) {
+            Thread.currentThread().interrupt()
         }
     }
 
     override fun cancel(requestId: String) {
-        activeCalls.remove(requestId)?.cancel()
+        if (requestId.isEmpty()) {
+            return
+        }
+        val toCancel = lifecycleLock.withLock {
+            activeCalls.remove(requestId) ?: return
+        }
+        for (call in toCancel) {
+            call.cancel()
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -93,17 +155,19 @@ internal class CronetTurboHttpExecutor(
         request: TurboHttpRequest,
         onResult: (TurboHttpResponse) -> Unit
     ) {
-        if (request.allowBadCertificates) {
+        // 1. Shutdown check precedes validation, unsupported checks, and engine initialization.
+        val isAlreadyShutdown = lifecycleLock.withLock { shuttingDown }
+        if (isAlreadyShutdown) {
             onResult(
                 TurboHttpResponse(
-                    errorCode = "unknown",
-                    errorMessage = "allowBadCertificates is not supported by the Android Cronet engine. " +
-                        "Configure Android Network Security Config for development certificates, or use the OkHttp3 engine."
+                    errorCode = "cancel",
+                    errorMessage = "Executor has been shut down."
                 )
             )
             return
         }
 
+        // 2. Shared + Cronet-specific pre-flight validation.
         val validatedRequest = try {
             CronetRequestValidator.validateAndNormalize(request)
         } catch (e: IllegalArgumentException) {
@@ -116,17 +180,77 @@ internal class CronetTurboHttpExecutor(
             return
         }
 
-        val executor = ensureCallbackExecutor()
+        // 3. Engine-specific unsupported configuration check (after pre-flight validation).
+        if (request.allowBadCertificates) {
+            onResult(
+                TurboHttpResponse(
+                    errorCode = "unknown",
+                    errorMessage = "allowBadCertificates is not supported by the Android Cronet engine. " +
+                        "Configure Android Network Security Config for development certificates, or use the OkHttp3 engine."
+                )
+            )
+            return
+        }
+
+        // 4. Register active call and acquire callback executor atomically under lifecycleLock.
         val activeCall = CronetActiveCall(
             request = request,
+            normalizedMethod = validatedRequest.method,
             bufferPool = bufferPool,
             timerScheduler = timerScheduler,
             onComplete = { call, response ->
-                activeCalls.remove(request.requestId, call)
-                onResult(response)
+                lifecycleLock.withLock {
+                    removeActiveCallLocked(call)
+                }
+                val depth = callbackThreadDepth.get() ?: 0
+                callbackThreadDepth.set(depth + 1)
+                try {
+                    onResult(response)
+                } finally {
+                    if (depth == 0) {
+                        callbackThreadDepth.remove()
+                    } else {
+                        callbackThreadDepth.set(depth)
+                    }
+                    val shouldReleaseResources = lifecycleLock.withLock {
+                        inFlightCompletions--
+                        if (inFlightCompletions == 0) {
+                            drainedCondition.signalAll()
+                            shuttingDown && !resourcesReleased
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldReleaseResources) {
+                        releaseShutdownResourcesIfDrained()
+                    }
+                }
             }
         )
-        activeCalls[request.requestId] = activeCall
+
+        val executor: Executor = lifecycleLock.withLock {
+            if (shuttingDown) {
+                null
+            } else {
+                activeCalls.getOrPut(request.requestId) { ArrayList(1) }.add(activeCall)
+                inFlightCompletions++
+                ensureCallbackExecutorLocked()
+            }
+        } ?: run {
+            onResult(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Executor has been shut down."
+                )
+            )
+            return
+        }
+
+        // 5. Pre-start cancel check prevents unnecessary engine init / UrlRequest creation.
+        if (activeCall.isCanceledOrCompleted) {
+            activeCall.failAndRelease("cancel", "Request was cancelled.")
+            return
+        }
 
         val fastEngine = clientManager.tryAcquireIfInitialized()
         if (fastEngine != null) {
@@ -143,22 +267,24 @@ internal class CronetTurboHttpExecutor(
     ) {
         try {
             executor.execute {
-                if (activeCall.isCompleted) {
+                if (activeCall.isCanceledOrCompleted) {
+                    activeCall.failAndRelease("cancel", "Request was cancelled.")
                     return@execute
                 }
                 val engine = try {
                     clientManager.acquireEngine()
                 } catch (t: Throwable) {
-                    activeCall.fail("unknown", t.message ?: "Failed to initialize CronetEngine.")
+                    activeCall.failAndRelease("unknown", t.message ?: "Failed to initialize CronetEngine.")
                     return@execute
                 }
-                if (activeCall.isCompleted) {
+                if (activeCall.isCanceledOrCompleted) {
+                    activeCall.failAndRelease("cancel", "Request was cancelled.")
                     return@execute
                 }
                 startRequestWithEngine(activeCall, validatedRequest, engine, executor)
             }
         } catch (t: Throwable) {
-            activeCall.fail("unknown", t.message ?: "Failed to schedule Cronet request.")
+            activeCall.failAndRelease("unknown", t.message ?: "Failed to schedule Cronet request.")
         }
     }
 

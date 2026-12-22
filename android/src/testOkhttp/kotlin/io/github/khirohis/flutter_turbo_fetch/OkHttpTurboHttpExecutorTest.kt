@@ -1,6 +1,8 @@
 package io.github.khirohis.flutter_turbo_fetch
 
 import okhttp3.Call
+import okhttp3.EventListener
+import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -24,8 +26,11 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.net.UnknownServiceException
 import java.security.cert.CertificateException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
@@ -811,5 +816,675 @@ internal class OkHttpTurboHttpExecutorTest {
 
         assertEquals("sendTimeout", response.errorCode)
         assertNotNull(response.errorMessage)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M1): Shutdown, Duplicate requestId, Reentrancy & Lifecycle
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shutdown_makesExecutorIrreversible_andReturnsCancelBeforeValidationAndFactory() {
+        val factoryCalls = AtomicInteger(0)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryCalls.incrementAndGet()
+            builder.build()
+        })
+        val executor = OkHttpTurboHttpExecutor(manager)
+
+        executor.shutdown()
+        // Idempotent second shutdown must also succeed safely.
+        executor.shutdown()
+
+        for (request in listOf(
+            createRequest(requestId = "", url = "ftp://invalid"),
+            createRequest(requestId = "after-shutdown-invalid", url = "https://user:pass@example.com/"),
+            createRequest(requestId = "after-shutdown-valid", url = "https://example.com/ok")
+        )) {
+            val response = executeSync(executor, request)
+            assertEquals("cancel", response.errorCode, "Shutdown executor must return cancel before validation")
+            assertNull(response.body)
+        }
+        assertEquals(0, factoryCalls.get(), "Client factory must never be called after shutdown")
+    }
+
+    @Test
+    fun execute_duplicateRequestIds_cancelAndShutdownAffectAllEntriesWithoutOrphaning() {
+        // 1. cancel(id) cancels both concurrent calls sharing the same requestId.
+        run {
+            val started = CountDownLatch(2)
+            val allowFinish = CountDownLatch(1)
+            val executor = createInterceptedExecutor { chain ->
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    throw IOException("Canceled")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+
+            val done = CountDownLatch(2)
+            val results = Collections.synchronizedList(mutableListOf<TurboHttpResponse>())
+            repeat(2) {
+                executor.execute(createRequest(requestId = "dup-cancel")) { response ->
+                    results.add(response)
+                    done.countDown()
+                }
+            }
+
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertEquals(2, executor.activeCallCount)
+            executor.cancel("dup-cancel")
+            allowFinish.countDown()
+
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(2, results.size)
+            assertTrue(results.all { it.errorCode == "cancel" }, "All duplicate requestId entries must be canceled")
+            assertEquals(0, executor.activeCallCount)
+            assertFalse(executor.hasActiveCall("dup-cancel"))
+        }
+
+        // 2. Completing one duplicate entry must not remove the second entry from tracking.
+        run {
+            val secondStarted = CountDownLatch(1)
+            val releaseSecond = CountDownLatch(1)
+            val requestSeq = AtomicInteger(0)
+            val executor = createInterceptedExecutor { chain ->
+                if (requestSeq.incrementAndGet() == 1) {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_2)
+                        .code(200)
+                        .message("OK")
+                        .body("first".toByteArray().toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    secondStarted.countDown()
+                    releaseSecond.await(5, TimeUnit.SECONDS)
+                    if (chain.call().isCanceled()) {
+                        throw IOException("Canceled")
+                    }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_2)
+                        .code(200)
+                        .message("OK")
+                        .body("second".toByteArray().toResponseBody("text/plain".toMediaType()))
+                        .build()
+                }
+            }
+
+            val firstDone = CountDownLatch(1)
+            val secondDone = CountDownLatch(1)
+            val firstResponse = AtomicReference<TurboHttpResponse>()
+            val secondResponse = AtomicReference<TurboHttpResponse>()
+
+            executor.execute(createRequest(requestId = "dup-partial")) {
+                firstResponse.set(it)
+                firstDone.countDown()
+            }
+            executor.execute(createRequest(requestId = "dup-partial")) {
+                secondResponse.set(it)
+                secondDone.countDown()
+            }
+
+            assertTrue(firstDone.await(5, TimeUnit.SECONDS))
+            assertTrue(secondStarted.await(5, TimeUnit.SECONDS))
+            assertNull(firstResponse.get().errorCode)
+            assertTrue(executor.hasActiveCall("dup-partial"), "Second duplicate entry must remain tracked")
+            assertEquals(1, executor.activeCallCount)
+
+            executor.cancel("dup-partial")
+            releaseSecond.countDown()
+
+            assertTrue(secondDone.await(5, TimeUnit.SECONDS))
+            assertEquals("cancel", secondResponse.get().errorCode)
+            assertEquals(0, executor.activeCallCount)
+        }
+
+        // 3. shutdown() cancels all duplicate requestId entries.
+        run {
+            val started = CountDownLatch(2)
+            val allowFinish = CountDownLatch(1)
+            val executor = createInterceptedExecutor { chain ->
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    throw IOException("Canceled")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+
+            val done = CountDownLatch(2)
+            val results = Collections.synchronizedList(mutableListOf<TurboHttpResponse>())
+            repeat(2) {
+                executor.execute(createRequest(requestId = "dup-shutdown")) { response ->
+                    results.add(response)
+                    done.countDown()
+                }
+            }
+
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            executor.shutdown()
+            allowFinish.countDown()
+
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals(2, results.size)
+            assertTrue(results.all { it.errorCode == "cancel" })
+            assertEquals(0, executor.activeCallCount)
+        }
+    }
+
+    @Test
+    fun cancel_emptyRequestId_isNoOpAndDoesNotAffectInFlightRequests() {
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val executor = createInterceptedExecutor { chain ->
+            started.countDown()
+            allowFinish.await(5, TimeUnit.SECONDS)
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body("alive".toByteArray().toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        val done = CountDownLatch(1)
+        val responseRef = AtomicReference<TurboHttpResponse>()
+        executor.execute(createRequest(requestId = "keep-alive")) {
+            responseRef.set(it)
+            done.countDown()
+        }
+
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        executor.cancel("")
+        allowFinish.countDown()
+
+        assertTrue(done.await(5, TimeUnit.SECONDS))
+        assertNull(responseRef.get().errorCode)
+        assertEquals(200L, responseRef.get().statusCode)
+    }
+
+    @Test
+    fun shutdown_reentrantFromCompletionCallback_andConcurrentShutdownCalls_completeWithoutDeadlock() {
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val client = OkHttpClient.Builder()
+            .eventListener(object : EventListener() {
+                override fun canceled(call: Call) {
+                    allowFinish.countDown()
+                }
+            })
+            .addInterceptor { chain ->
+                started.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                if (chain.call().isCanceled()) {
+                    throw IOException("Canceled")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            .build()
+        val executor = OkHttpTurboHttpExecutor(OkHttpClientManager(client))
+
+        val callbackFinished = AtomicBoolean(false)
+        val callbackLatch = CountDownLatch(1)
+        val responseRef = AtomicReference<TurboHttpResponse>()
+        executor.execute(createRequest(requestId = "reentrant-shutdown")) { response ->
+            responseRef.set(response)
+            executor.shutdown()
+            callbackFinished.set(true)
+            callbackLatch.countDown()
+        }
+
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+
+        val pool = Executors.newFixedThreadPool(2)
+        val shutdownDone = CountDownLatch(2)
+        val bothSawCompleted = AtomicBoolean(true)
+        try {
+            repeat(2) {
+                pool.execute {
+                    try {
+                        executor.shutdown()
+                        if (!callbackFinished.get()) {
+                            bothSawCompleted.set(false)
+                        }
+                    } finally {
+                        shutdownDone.countDown()
+                    }
+                }
+            }
+            assertTrue(callbackLatch.await(5, TimeUnit.SECONDS), "Reentrant shutdown in callback must not deadlock")
+            assertTrue(shutdownDone.await(5, TimeUnit.SECONDS), "Concurrent shutdown calls must all return")
+            assertEquals("cancel", responseRef.get().errorCode)
+            assertTrue(callbackFinished.get())
+            assertTrue(bothSawCompleted.get(), "Concurrent shutdown callers must wait until in-flight callbacks drain")
+        } finally {
+            allowFinish.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M2): maxResponseBytes Boundary Cases & OOM Defense
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_maxResponseBytesNegativeAndZero_allowEmptyBodyAndRejectNonEmptyWithObservedValues() {
+        for (limit in listOf(-1L, 0L)) {
+            // Empty body succeeds
+            val emptyExecutor = createInterceptedExecutor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                    .build()
+            }
+            val emptyRes = executeSync(emptyExecutor, createRequest(requestId = "empty-$limit", maxResponseBytes = limit))
+            assertNull(emptyRes.errorCode)
+            assertEquals(0, emptyRes.body?.size)
+
+            // 1-byte body fails with limit (0) and observed size in message
+            val nonEmptyExecutor = createInterceptedExecutor { chain ->
+                val unknownBody = object : ResponseBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength(): Long = -1L
+                    override fun source(): BufferedSource = Buffer().writeByte(0x41)
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(unknownBody)
+                    .build()
+            }
+            val exceededRes = executeSync(nonEmptyExecutor, createRequest(requestId = "one-byte-$limit", maxResponseBytes = limit))
+            assertEquals("maxResponseBytesExceeded", exceededRes.errorCode)
+            assertNull(exceededRes.body)
+            val msg = assertNotNull(exceededRes.errorMessage)
+            assertTrue(msg.contains("0"), "Error message must include normalized limit 0: $msg")
+            assertTrue(msg.contains("1"), "Error message must include observed byte count: $msg")
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_excludesHead204And304FromStage1ContentLengthCheck() {
+        val cases = listOf(
+            Triple("HEAD", 200, "OK"),
+            Triple("GET", 204, "No Content"),
+            Triple("GET", 304, "Not Modified")
+        )
+        for ((method, statusCode, message) in cases) {
+            val executor = createInterceptedExecutor { chain ->
+                val declaredLargeEmptyBody = object : ResponseBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength(): Long = 1000L
+                    override fun source(): BufferedSource = Buffer()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(statusCode)
+                    .message(message)
+                    .header("Content-Length", "1000")
+                    .body(declaredLargeEmptyBody)
+                    .build()
+            }
+
+            val response = executeSync(
+                executor,
+                createRequest(requestId = "exclude-$method-$statusCode", method = method, maxResponseBytes = 10L)
+            )
+            assertNull(response.errorCode, "Stage 1 Content-Length check must be excluded for $method $statusCode")
+            assertEquals(statusCode.toLong(), response.statusCode)
+            assertEquals(0, response.body?.size)
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_final3xxWithoutLocationStillEnforcesStage1() {
+        val executor = createInterceptedExecutor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(302)
+                .message("Found")
+                .header("Content-Length", "100")
+                .body(ByteArray(100) { 1 }.toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        val response = executeSync(
+            executor,
+            createRequest(requestId = "final-3xx", maxResponseBytes = 10L)
+        )
+        assertEquals("maxResponseBytesExceeded", response.errorCode)
+        val msg = assertNotNull(response.errorMessage)
+        assertTrue(msg.contains("10"), "Error message must include limit: $msg")
+        assertTrue(msg.contains("100"), "Error message must include declared Content-Length: $msg")
+    }
+
+    @Test
+    fun execute_maxResponseBytes_conflictingOrInvalidContentLengthFallsBackToStage2ActualBytes() {
+        val invalidHeaderCases: List<Pair<String, List<String>>> = listOf(
+            "conflicting" to listOf("10", "100"),
+            "non-numeric" to listOf("abc"),
+            "negative" to listOf("-5"),
+            "comma-separated" to listOf("100, 100"),
+            "overflow" to listOf("99999999999999999999999999999")
+        )
+
+        for ((label, headerValues) in invalidHeaderCases) {
+            // Actual body within limit -> must succeed (Stage 1 skipped)
+            val okPayload = ByteArray(4) { 1 }
+            val okExecutor = createInterceptedExecutor { chain ->
+                val builder = Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(object : ResponseBody() {
+                        override fun contentType() = "application/octet-stream".toMediaType()
+                        override fun contentLength(): Long = headerValues.last().toLongOrNull() ?: -1L
+                        override fun source(): BufferedSource = Buffer().write(okPayload)
+                    })
+                for (value in headerValues) {
+                    builder.addHeader("Content-Length", value)
+                }
+                builder.build()
+            }
+            val okRes = executeSync(okExecutor, createRequest(requestId = "cl-ok-$label", maxResponseBytes = 5L))
+            assertNull(okRes.errorCode, "Stage 1 must skip invalid/conflicting Content-Length ($label)")
+            assertContentEquals(okPayload, okRes.body)
+
+            // Actual body exceeding limit -> Stage 2 rejects with observed byte count in message
+            val overPayload = ByteArray(12) { 2 }
+            val overExecutor = createInterceptedExecutor { chain ->
+                val builder = Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(object : ResponseBody() {
+                        override fun contentType() = "application/octet-stream".toMediaType()
+                        override fun contentLength(): Long = -1L
+                        override fun source(): BufferedSource = Buffer().write(overPayload)
+                    })
+                for (value in headerValues) {
+                    builder.addHeader("Content-Length", value)
+                }
+                builder.build()
+            }
+            val overRes = executeSync(overExecutor, createRequest(requestId = "cl-over-$label", maxResponseBytes = 5L))
+            assertEquals("maxResponseBytesExceeded", overRes.errorCode, "Stage 2 must enforce limit ($label)")
+            val msg = assertNotNull(overRes.errorMessage)
+            assertTrue(msg.contains("5"), "Stage 2 message must include limit ($label): $msg")
+            assertTrue(
+                Regex("\\b([6-9]|1[0-2])\\b").containsMatchIn(msg),
+                "Stage 2 message must include observed bytes ($label): $msg"
+            )
+        }
+    }
+
+    @Test
+    fun execute_maxResponseBytes_stage2MessageIncludesLimitAndObservedBytes() {
+        val payload = ByteArray(40) { 5 }
+        val unknownLengthBody = object : ResponseBody() {
+            override fun contentType() = "application/octet-stream".toMediaType()
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = Buffer().write(payload)
+        }
+        val executor = createInterceptedExecutor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body(unknownLengthBody)
+                .build()
+        }
+
+        val response = executeSync(executor, createRequest(requestId = "stage2-msg", maxResponseBytes = 32L))
+        assertEquals("maxResponseBytesExceeded", response.errorCode)
+        val msg = assertNotNull(response.errorMessage)
+        assertTrue(msg.contains("32"), "Stage 2 message must include limit 32: $msg")
+        assertTrue(
+            Regex("\\b(3[3-9]|40)\\b").containsMatchIn(msg),
+            "Stage 2 message must include observed byte count (>32): $msg"
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M3): Shared Pre-flight Validation Test Vectors
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_preFlightValidation_rejectsAllCommonInvalidVectorsWithoutInvokingFactory() {
+        val factoryCalls = AtomicInteger(0)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryCalls.incrementAndGet()
+            builder.build()
+        })
+        val executor = OkHttpTurboHttpExecutor(manager)
+
+        fun assertRejected(label: String, request: TurboHttpRequest, forbiddenSubstrings: List<String> = emptyList()) {
+            val response = executeSync(executor, request)
+            assertEquals("connectionError", response.errorCode, "Expected connectionError for $label")
+            val msg = assertNotNull(response.errorMessage, "Expected error message for $label")
+            for (secret in forbiddenSubstrings) {
+                assertFalse(msg.contains(secret), "Error message must not leak '$secret' for $label: $msg")
+            }
+        }
+
+        // Empty requestId
+        assertRejected("empty requestId", createRequest(requestId = ""))
+
+        // Invalid HTTP methods (no trim, strict RFC 9110 tchar)
+        for (badMethod in listOf("", " GET", "GET ", "G T", "GET\r\n", "G:T", "G(T)", "GÉ")) {
+            assertRejected("method '$badMethod'", createRequest(requestId = "bad-method", method = badMethod))
+        }
+
+        // Disallowed URL schemes (including implicit ws/wss rejection)
+        for (badScheme in listOf("", "ftp://example.com", "file:///etc/passwd", "ws://example.com", "wss://example.com")) {
+            assertRejected("scheme '$badScheme'", createRequest(requestId = "bad-scheme", url = badScheme))
+        }
+
+        // Malformed URL structure / host / port / whitespace / control chars
+        for (badUrl in listOf(
+            "https://",
+            "https:///path",
+            "https://example.com:/",
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://999.999.999.999/",
+            "https://[not-ipv6]/",
+            "https://ex ample.com/",
+            "https://example.com/\r\n"
+        )) {
+            assertRejected("url '$badUrl'", createRequest(requestId = "bad-url", url = badUrl))
+        }
+
+        // URL userinfo must be rejected without leaking credentials in error message
+        assertRejected(
+            "userinfo user:pass",
+            createRequest(requestId = "userinfo-1", url = "https://user:secretpass@example.com/"),
+            forbiddenSubstrings = listOf("user", "secretpass")
+        )
+        assertRejected(
+            "userinfo user",
+            createRequest(requestId = "userinfo-2", url = "https://secretuser@example.com/"),
+            forbiddenSubstrings = listOf("secretuser")
+        )
+
+        // Invalid header names (strict tchar)
+        for (badHeaderName in listOf("", "X Foo", "X:Foo", ":path", "X(Foo)", "X\r\n", "X-日本語")) {
+            assertRejected(
+                "header name '$badHeaderName'",
+                createRequest(requestId = "bad-hname", headers = mapOf(badHeaderName to "ok"))
+            )
+        }
+
+        // Invalid header values (printable ASCII + HTAB only)
+        for (badHeaderValue in listOf("a\r\nb", "a\nb", "a\u0000b", "a\u0001b", "a\u007fb", "日本語")) {
+            assertRejected(
+                "header value '$badHeaderValue'",
+                createRequest(requestId = "bad-hval", headers = mapOf("X-Test" to badHeaderValue))
+            )
+        }
+
+        // Non-empty body for GET / HEAD
+        assertRejected(
+            "GET with non-empty body",
+            createRequest(requestId = "get-body", method = "GET", body = byteArrayOf(1))
+        )
+        assertRejected(
+            "HEAD with non-empty body",
+            createRequest(requestId = "head-body", method = "HEAD", body = byteArrayOf(1))
+        )
+
+        assertEquals(0, factoryCalls.get(), "Pre-flight failures must never invoke client factory")
+    }
+
+    @Test
+    fun execute_preFlightValidation_acceptsValidVectorsNormalizesMethodStripsFragmentAndPreservesEmptyHeaders() {
+        val capturedRequests = Collections.synchronizedList(mutableListOf<okhttp3.Request>())
+        val executor = createInterceptedExecutor { chain ->
+            capturedRequests.add(chain.request())
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        // Lowercase method + fragment stripping + empty & HTAB header values + null entries skipped + empty GET body
+        val res1 = executeSync(
+            executor,
+            createRequest(
+                requestId = "valid-1",
+                url = "https://example.com/a?b=1#sec",
+                method = "get",
+                headers = mapOf(
+                    "X-Empty" to "",
+                    "X-Tab" to "a\tb",
+                    null to "ignored",
+                    "X-Null-Val" to null
+                ),
+                body = ByteArray(0)
+            )
+        )
+        assertNull(res1.errorCode)
+        val req1 = capturedRequests[0]
+        assertEquals("GET", req1.method)
+        assertEquals("https://example.com/a?b=1", req1.url.toString())
+        assertEquals("", req1.header("X-Empty"))
+        assertEquals("a\tb", req1.header("X-Tab"))
+        assertNull(req1.header("X-Null-Val"))
+
+        // Custom tchar method + @ in path/query (not userinfo) + IPv6 literal
+        val res2 = executeSync(
+            executor,
+            createRequest(
+                requestId = "valid-2",
+                url = "https://example.com/users/@alice?email=a@b.com",
+                method = "CUSTOM-METHOD_1",
+                body = null
+            )
+        )
+        assertNull(res2.errorCode)
+        assertEquals("CUSTOM-METHOD_1", capturedRequests[1].method)
+
+        val res3 = executeSync(
+            executor,
+            createRequest(
+                requestId = "valid-3",
+                url = "https://[::1]:8443/path",
+                method = "HEAD",
+                body = ByteArray(0)
+            )
+        )
+        assertNull(res3.errorCode)
+        assertEquals("HEAD", capturedRequests[2].method)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase A (M4): Response Header & statusMessage NUL / Lone Surrogate Sanitization
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_responseHeadersAndStatusMessage_sanitizeEmbeddedNullAndLoneSurrogates() {
+        val rawHeadersCtor = Headers::class.java.declaredConstructors.first { it.parameterCount == 1 }
+        rawHeadersCtor.isAccessible = true
+        val dirtyHeaders = rawHeadersCtor.newInstance(
+            arrayOf(
+                "X-Null\u0000Key",
+                "val\u0000with\uD800lone\uDC00surrogate"
+            )
+        ) as Headers
+
+        val executor = createInterceptedExecutor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK\u0000\uD800Msg")
+                .headers(dirtyHeaders)
+                .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        val response = executeSync(executor, createRequest(requestId = "sanitize-res"))
+        assertNull(response.errorCode)
+
+        fun assertSafeText(label: String, text: String) {
+            assertFalse(text.contains('\u0000'), "$label must not contain embedded NUL")
+            var i = 0
+            while (i < text.length) {
+                val ch = text[i]
+                if (ch.isHighSurrogate()) {
+                    assertTrue(i + 1 < text.length && text[i + 1].isLowSurrogate(), "$label must not contain lone high surrogate")
+                    i += 2
+                } else {
+                    assertFalse(ch.isLowSurrogate(), "$label must not contain lone low surrogate")
+                    i += 1
+                }
+            }
+        }
+
+        assertSafeText("statusMessage", assertNotNull(response.statusMessage))
+        val headers = assertNotNull(response.headers)
+        assertTrue(headers.isNotEmpty())
+        for ((k, v) in headers) {
+            assertSafeText("header key", assertNotNull(k))
+            @Suppress("UNCHECKED_CAST")
+            val values = v as List<String>
+            for (item in values) {
+                assertSafeText("header value", item)
+            }
+        }
     }
 }

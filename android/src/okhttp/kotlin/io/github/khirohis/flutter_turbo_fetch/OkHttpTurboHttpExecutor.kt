@@ -24,26 +24,49 @@ import java.net.UnknownHostException
 import java.net.UnknownServiceException
 import java.security.cert.CertificateException
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.SSLException
+import kotlin.concurrent.withLock
 
 internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
     OkHttpTurboHttpExecutor(OkHttpClientManager.shared)
 
 /**
  * OkHttp request execution and in-flight call management layer responsible for
- * defensive request building, one-shot response body buffering, and error classification.
+ * irreversible lifecycle tracking, pre-flight validation, one-shot response body buffering,
+ * and error classification.
  */
 internal class OkHttpTurboHttpExecutor(
     private val clientManager: OkHttpClientManager = OkHttpClientManager.shared
 ) : TurboHttpExecutor {
-    private val activeCalls = ConcurrentHashMap<String, Call>()
+    private class TrackedCall(
+        val requestId: String
+    ) {
+        @Volatile
+        var call: Call? = null
+
+        @Volatile
+        var canceledBeforeStart: Boolean = false
+
+        val completed = AtomicBoolean(false)
+    }
+
+    private val lifecycleLock = ReentrantLock()
+    private val drainedCondition = lifecycleLock.newCondition()
+    private val activeCalls = HashMap<String, MutableList<TrackedCall>>()
+    private var shuttingDown: Boolean = false
+    private var inFlightCompletions: Int = 0
+    private val callbackThreadDepth = ThreadLocal<Int>()
 
     internal val activeCallCount: Int
-        get() = activeCalls.size
+        get() = lifecycleLock.withLock {
+            activeCalls.values.sumOf { it.size }
+        }
 
-    internal fun hasActiveCall(requestId: String): Boolean = activeCalls.containsKey(requestId)
+    internal fun hasActiveCall(requestId: String): Boolean = lifecycleLock.withLock {
+        activeCalls[requestId]?.isNotEmpty() == true
+    }
 
     // -------------------------------------------------------------------------
     // Lifecycle & Call Management
@@ -54,13 +77,71 @@ internal class OkHttpTurboHttpExecutor(
     }
 
     override fun shutdown() {
-        for (requestId in activeCalls.keys) {
-            activeCalls.remove(requestId)?.cancel()
+        val toCancel = lifecycleLock.withLock {
+            shuttingDown = true
+            val collected = ArrayList<TrackedCall>()
+            for (entries in activeCalls.values) {
+                for (entry in entries) {
+                    entry.canceledBeforeStart = true
+                    collected.add(entry)
+                }
+            }
+            activeCalls.clear()
+            collected
+        }
+
+        for (entry in toCancel) {
+            entry.call?.cancel()
+        }
+
+        // Avoid self-deadlock when shutdown() is re-entered from inside a completion callback.
+        if ((callbackThreadDepth.get() ?: 0) > 0) {
+            return
+        }
+
+        var interrupted = false
+        lifecycleLock.withLock {
+            while (inFlightCompletions > 0) {
+                try {
+                    drainedCondition.await()
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
         }
     }
 
     override fun cancel(requestId: String) {
-        activeCalls.remove(requestId)?.cancel()
+        if (requestId.isEmpty()) {
+            return
+        }
+        val toCancel = lifecycleLock.withLock {
+            val entries = activeCalls.remove(requestId) ?: return
+            for (entry in entries) {
+                entry.canceledBeforeStart = true
+            }
+            entries
+        }
+        for (entry in toCancel) {
+            entry.call?.cancel()
+        }
+    }
+
+    private fun removeTrackedLocked(tracked: TrackedCall) {
+        val entries = activeCalls[tracked.requestId] ?: return
+        val iterator = entries.iterator()
+        while (iterator.hasNext()) {
+            if (iterator.next() === tracked) {
+                iterator.remove()
+                break
+            }
+        }
+        if (entries.isEmpty()) {
+            activeCalls.remove(tracked.requestId)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -71,14 +152,105 @@ internal class OkHttpTurboHttpExecutor(
         request: TurboHttpRequest,
         onResult: (TurboHttpResponse) -> Unit
     ) {
-        val httpRequest = try {
-            buildRequest(request)
-        } catch (e: Exception) {
-            val errorResponse = TurboHttpResponse(
-                errorCode = "connectionError",
-                errorMessage = e.message ?: "Invalid request URL or parameters"
+        // 1. Shutdown check precedes validation, unsupported checks, and client initialization.
+        val isAlreadyShutdown = lifecycleLock.withLock { shuttingDown }
+        if (isAlreadyShutdown) {
+            onResult(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Executor has been shut down."
+                )
             )
-            onResult(errorResponse)
+            return
+        }
+
+        // 2. Shared pre-flight validation.
+        val validated = try {
+            TurboHttpRequestValidator.validateAndNormalize(request)
+        } catch (e: IllegalArgumentException) {
+            onResult(
+                TurboHttpResponse(
+                    errorCode = "connectionError",
+                    errorMessage = e.message ?: "Invalid request URL or parameters."
+                )
+            )
+            return
+        }
+
+        // 3. Register active entry atomically before client initialization.
+        val tracked = TrackedCall(request.requestId)
+        val registered = lifecycleLock.withLock {
+            if (shuttingDown) {
+                false
+            } else {
+                activeCalls.getOrPut(request.requestId) { ArrayList(1) }.add(tracked)
+                inFlightCompletions++
+                true
+            }
+        }
+        if (!registered) {
+            onResult(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Executor has been shut down."
+                )
+            )
+            return
+        }
+
+        val finishOnce: (TurboHttpResponse) -> Unit = { response ->
+            if (tracked.completed.compareAndSet(false, true)) {
+                lifecycleLock.withLock {
+                    removeTrackedLocked(tracked)
+                }
+                val depth = callbackThreadDepth.get() ?: 0
+                callbackThreadDepth.set(depth + 1)
+                try {
+                    onResult(response)
+                } finally {
+                    if (depth == 0) {
+                        callbackThreadDepth.remove()
+                    } else {
+                        callbackThreadDepth.set(depth)
+                    }
+                    lifecycleLock.withLock {
+                        inFlightCompletions--
+                        if (inFlightCompletions == 0) {
+                            drainedCondition.signalAll()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Pre-start cancel check prevents invoking factory/session initialization after cancel.
+        if (tracked.canceledBeforeStart) {
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Request was cancelled."
+                )
+            )
+            return
+        }
+
+        val httpRequest = try {
+            buildRequest(validated)
+        } catch (e: IllegalArgumentException) {
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "connectionError",
+                    errorMessage = e.message ?: "Invalid request URL or parameters."
+                )
+            )
+            return
+        } catch (t: Throwable) {
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "unknown",
+                    errorMessage = t.message ?: t.javaClass.simpleName
+                )
+            )
             return
         }
 
@@ -86,27 +258,33 @@ internal class OkHttpTurboHttpExecutor(
             val requestClient = clientManager.acquireClient(request)
             requestClient.newCall(httpRequest)
         } catch (t: Throwable) {
-            val errorResponse = TurboHttpResponse(
-                errorCode = "unknown",
-                errorMessage = t.message ?: t.javaClass.simpleName
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "unknown",
+                    errorMessage = t.message ?: t.javaClass.simpleName
+                )
             )
-            onResult(errorResponse)
+            return
+        }
+
+        val canceledBeforeEnqueue = lifecycleLock.withLock {
+            tracked.call = call
+            tracked.canceledBeforeStart
+        }
+        if (canceledBeforeEnqueue) {
+            call.cancel()
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Request was cancelled."
+                )
+            )
             return
         }
 
         val trackingBody = httpRequest.body as? TrackingRequestBody
-        activeCalls[request.requestId] = call
-
-        val completed = AtomicBoolean(false)
-        val finishOnce: (TurboHttpResponse) -> Unit = { response ->
-            if (completed.compareAndSet(false, true)) {
-                activeCalls.remove(request.requestId, call)
-                onResult(response)
-            }
-        }
-
         try {
-            call.enqueue(createCallback(request, trackingBody, finishOnce))
+            call.enqueue(createCallback(validated.method, request, trackingBody, finishOnce))
         } catch (t: Throwable) {
             val errorCode = if (call.isCanceled()) "cancel" else "unknown"
             finishOnce(
@@ -118,30 +296,29 @@ internal class OkHttpTurboHttpExecutor(
         }
     }
 
-    private fun buildRequest(request: TurboHttpRequest): Request {
+    private fun buildRequest(validated: ValidatedHttpRequest): Request {
         val headersBuilder = Headers.Builder()
-        for ((key, value) in request.headers) {
-            if (key != null && value != null) {
-                headersBuilder.add(key, value)
-            }
+        for ((key, value) in validated.headers) {
+            headersBuilder.add(key, value)
         }
 
-        val method = request.method.uppercase(Locale.ROOT)
+        val method = validated.method
         val requestBody: RequestBody? = when {
             !HttpMethod.permitsRequestBody(method) -> null
-            request.body != null -> TrackingRequestBody(request.body.toRequestBody(null))
+            validated.body != null -> TrackingRequestBody(validated.body.toRequestBody(null))
             HttpMethod.requiresRequestBody(method) -> ByteArray(0).toRequestBody(null)
             else -> null
         }
 
         return Request.Builder()
-            .url(request.url)
+            .url(validated.url)
             .headers(headersBuilder.build())
             .method(method, requestBody)
             .build()
     }
 
     private fun createCallback(
+        normalizedMethod: String,
         request: TurboHttpRequest,
         trackingBody: TrackingRequestBody?,
         finishOnce: (TurboHttpResponse) -> Unit
@@ -161,7 +338,7 @@ internal class OkHttpTurboHttpExecutor(
         override fun onResponse(call: Call, response: Response) {
             val result = try {
                 try {
-                    buildResponse(response, request.maxResponseBytes)
+                    buildResponse(normalizedMethod, response, request.maxResponseBytes)
                 } finally {
                     runCatching { response.close() }
                 }
@@ -179,15 +356,34 @@ internal class OkHttpTurboHttpExecutor(
     }
 
     private fun buildResponse(
+        requestMethod: String,
         res: Response,
         maxBytes: Long?
     ): TurboHttpResponse {
         val responseBody = res.body
+        val safeMaxBytes = maxBytes?.coerceAtLeast(0L)
+
+        // Stage 1: Content-Length pre-check (excluded for bodyless HEAD / 1xx / 204 / 304).
+        val declaredContentLength = resolveStage1ContentLength(res, responseBody)
+        if (safeMaxBytes != null &&
+            !TurboResponseUtils.shouldSkipContentLengthPreCheck(requestMethod, res.code) &&
+            declaredContentLength != null &&
+            declaredContentLength > safeMaxBytes
+        ) {
+            return TurboHttpResponse(
+                errorCode = "maxResponseBytesExceeded",
+                errorMessage = TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                    maxBytes = safeMaxBytes,
+                    observedBytes = declaredContentLength,
+                    isDeclaredContentLength = true
+                )
+            )
+        }
+
         val bodyBytes: ByteArray = if (responseBody == null) {
             ByteArray(0)
         } else {
-            val safeMaxBytes = maxBytes?.coerceAtLeast(0L)
-            when (val readResult = readResponseBody(responseBody, safeMaxBytes)) {
+            when (val readResult = readResponseBody(responseBody, safeMaxBytes, declaredContentLength)) {
                 is BodyReadResult.Success -> readResult.bytes
                 is BodyReadResult.Exceeded -> return TurboHttpResponse(
                     errorCode = "maxResponseBytesExceeded",
@@ -198,18 +394,30 @@ internal class OkHttpTurboHttpExecutor(
 
         return TurboHttpResponse(
             statusCode = res.code.toLong(),
-            statusMessage = res.message,
+            statusMessage = TurboResponseUtils.sanitizePigeonText(res.message),
             headers = normalizeHeaders(res.headers),
             body = bodyBytes
         )
+    }
+
+    private fun resolveStage1ContentLength(
+        res: Response,
+        responseBody: ResponseBody?
+    ): Long? {
+        val headerValues = res.headers.values("Content-Length")
+        return if (headerValues.isNotEmpty()) {
+            TurboResponseUtils.parseStrictContentLength(headerValues)
+        } else {
+            responseBody?.contentLength()?.takeIf { it >= 0L }
+        }
     }
 
     private fun normalizeHeaders(headers: Headers): Map<String?, Any?> {
         val headerCount = headers.size
         val result = HashMap<String?, MutableList<String>>(headerCount)
         for (i in 0 until headerCount) {
-            val name = headers.name(i).lowercase(Locale.ROOT)
-            val value = headers.value(i)
+            val name = TurboResponseUtils.sanitizePigeonText(headers.name(i)).lowercase(Locale.ROOT)
+            val value = TurboResponseUtils.sanitizePigeonText(headers.value(i))
             result.getOrPut(name) { ArrayList(1) }.add(value)
         }
         return result
@@ -220,35 +428,19 @@ internal class OkHttpTurboHttpExecutor(
         class Exceeded(val message: String) : BodyReadResult()
     }
 
-    private fun exceededResult(
-        maxBytes: Long,
-        contentLength: Long? = null
-    ): BodyReadResult.Exceeded {
-        val detail = if (contentLength != null) {
-            " ($maxBytes bytes, contentLength: $contentLength)"
-        } else {
-            " ($maxBytes bytes)"
-        }
-        return BodyReadResult.Exceeded("Response body exceeded maxResponseBytes limit$detail")
-    }
-
     private fun readResponseBody(
         responseBody: ResponseBody,
-        safeMaxBytes: Long?
+        safeMaxBytes: Long?,
+        declaredContentLength: Long?
     ): BodyReadResult {
-        val contentLength = responseBody.contentLength()
-        if (safeMaxBytes != null && contentLength > safeMaxBytes) {
-            return exceededResult(safeMaxBytes, contentLength)
-        }
-        if (contentLength > Int.MAX_VALUE) {
-            throw IOException("Response body length ($contentLength) exceeds maximum ByteArray size")
-        }
-
         val source = responseBody.source()
         val chunks = ArrayList<ByteArray>(4)
         var totalCount = 0L
-        var nextChunkSize = if (contentLength in 1L..MAX_DIRECT_ALLOC_BYTES) {
-            contentLength.toInt()
+        // Cap initial pre-allocation to MAX_READ_CHUNK_SIZE (64 KiB) to prevent OOM from spoofed Content-Length.
+        var nextChunkSize = if (declaredContentLength != null &&
+            declaredContentLength in 1L..MAX_READ_CHUNK_SIZE.toLong()
+        ) {
+            declaredContentLength.toInt()
         } else {
             INITIAL_READ_CHUNK_SIZE
         }
@@ -258,7 +450,15 @@ internal class OkHttpTurboHttpExecutor(
                 val remaining = safeMaxBytes - totalCount
                 if (remaining <= 0L) {
                     return if (!source.exhausted()) {
-                        exceededResult(safeMaxBytes)
+                        val extraObserved = source.buffer.size.coerceAtLeast(1L)
+                        val observedBytes = totalCount + extraObserved
+                        BodyReadResult.Exceeded(
+                            TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                                maxBytes = safeMaxBytes,
+                                observedBytes = observedBytes,
+                                isDeclaredContentLength = false
+                            )
+                        )
                     } else {
                         BodyReadResult.Success(mergeChunks(chunks, totalCount.toInt()))
                     }
@@ -398,6 +598,5 @@ internal class OkHttpTurboHttpExecutor(
     companion object {
         private const val INITIAL_READ_CHUNK_SIZE = 8 * 1024
         private const val MAX_READ_CHUNK_SIZE = 64 * 1024
-        private const val MAX_DIRECT_ALLOC_BYTES = 4L * 1024L * 1024L
     }
 }

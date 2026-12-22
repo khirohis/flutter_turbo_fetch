@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal class CronetActiveCall(
     val request: TurboHttpRequest,
+    private val normalizedMethod: String,
     private val bufferPool: CronetDirectByteBufferPool,
     private val timerScheduler: CronetTimerScheduler,
     private val onComplete: (CronetActiveCall, TurboHttpResponse) -> Unit
@@ -26,6 +27,7 @@ internal class CronetActiveCall(
     private val leasedBufferRef = AtomicReference<ByteBuffer?>()
     private val lifecycleLock = Any()
     private val timerLock = Any()
+    private var cancelRequested = false
     private var currentTimer: CronetTimerHandle? = null
 
     @Volatile
@@ -40,23 +42,31 @@ internal class CronetActiveCall(
     val isCompleted: Boolean
         get() = completed.get()
 
+    val isCanceledOrCompleted: Boolean
+        get() = synchronized(lifecycleLock) { cancelRequested || completed.get() }
+
     fun start(urlRequest: UrlRequest) {
-        synchronized(lifecycleLock) {
-            if (completed.get()) {
-                releaseResources()
-                return
+        val shouldStart = synchronized(lifecycleLock) {
+            if (completed.get() || cancelRequested) {
+                false
+            } else {
+                urlRequestRef.set(urlRequest)
+                schedulePhaseTimer(
+                    delayMs = request.connectTimeoutMs,
+                    errorCode = "connectionTimeout",
+                    message = "Connection timed out after ${request.connectTimeoutMs}ms."
+                )
+                true
             }
-            urlRequestRef.set(urlRequest)
-            schedulePhaseTimer(
-                delayMs = request.connectTimeoutMs,
-                errorCode = "connectionTimeout",
-                message = "Connection timed out after ${request.connectTimeoutMs}ms."
-            )
-            try {
-                urlRequest.start()
-            } catch (t: Throwable) {
-                failAndRelease("unknown", t.message ?: "Failed to start Cronet UrlRequest.")
-            }
+        }
+        if (!shouldStart) {
+            releaseResources()
+            return
+        }
+        try {
+            urlRequest.start()
+        } catch (t: Throwable) {
+            failAndRelease("unknown", t.message ?: "Failed to start Cronet UrlRequest.")
         }
     }
 
@@ -115,14 +125,16 @@ internal class CronetActiveCall(
     }
 
     fun cancel() {
-        val urlRequestToCancel: UrlRequest = synchronized(lifecycleLock) {
+        val urlRequestToCancel: UrlRequest? = synchronized(lifecycleLock) {
+            cancelRequested = true
             cancelTimer()
-            urlRequestRef.get() ?: run {
-                failAndRelease("cancel", "Request was cancelled.")
-                return
-            }
+            urlRequestRef.get()
         }
-        urlRequestToCancel.cancel()
+        if (urlRequestToCancel != null) {
+            urlRequestToCancel.cancel()
+        } else {
+            failAndRelease("cancel", "Request was cancelled.")
+        }
     }
 
     fun finish(response: TurboHttpResponse) {
@@ -168,7 +180,7 @@ internal class CronetActiveCall(
                     failAndCancel(
                         urlRequest,
                         "connectionError",
-                        "Disallowed redirect target URL: '$newLocationUrl'."
+                        "Disallowed redirect target URL."
                     )
                     return
                 }
@@ -177,7 +189,7 @@ internal class CronetActiveCall(
                 finish(
                     TurboHttpResponse(
                         statusCode = info.httpStatusCode.toLong(),
-                        statusMessage = info.httpStatusText,
+                        statusMessage = TurboResponseUtils.sanitizePigeonText(info.httpStatusText),
                         headers = normalizeHeaders(info),
                         body = ByteArray(0)
                     )
@@ -193,14 +205,22 @@ internal class CronetActiveCall(
             phase = RequestPhase.RECEIVING
 
             val maxBytes = maxResponseBytes
-            val contentLength = extractContentLength(info)
-            if (maxBytes != null && contentLength != null && contentLength > maxBytes) {
-                failAndCancel(
-                    urlRequest,
-                    "maxResponseBytesExceeded",
-                    "Response body exceeded maxResponseBytes limit ($maxBytes bytes, contentLength: $contentLength)"
-                )
-                return
+            if (maxBytes != null &&
+                !TurboResponseUtils.shouldSkipContentLengthPreCheck(normalizedMethod, info.httpStatusCode)
+            ) {
+                val contentLength = extractStrictContentLength(info)
+                if (contentLength != null && contentLength > maxBytes) {
+                    failAndCancel(
+                        urlRequest,
+                        "maxResponseBytesExceeded",
+                        TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                            maxBytes = maxBytes,
+                            observedBytes = contentLength,
+                            isDeclaredContentLength = true
+                        )
+                    )
+                    return
+                }
             }
 
             startReceiveWatchdog()
@@ -223,10 +243,15 @@ internal class CronetActiveCall(
             val bytesRead = byteBuffer.remaining()
             val maxBytes = maxResponseBytes
             if (maxBytes != null && bytesRead.toLong() > maxBytes - bodyAccumulator.totalBytes) {
+                val observedBytes = bodyAccumulator.totalBytes + bytesRead.toLong()
                 failAndCancel(
                     urlRequest,
                     "maxResponseBytesExceeded",
-                    "Response body exceeded maxResponseBytes limit ($maxBytes bytes)"
+                    TurboResponseUtils.formatMaxResponseBytesExceededMessage(
+                        maxBytes = maxBytes,
+                        observedBytes = observedBytes,
+                        isDeclaredContentLength = false
+                    )
                 )
                 return
             }
@@ -247,11 +272,12 @@ internal class CronetActiveCall(
             try {
                 val bodyBytes = bodyAccumulator.toByteArray()
                 val headers = normalizeHeaders(info)
+                val statusMessage = TurboResponseUtils.sanitizePigeonText(info.httpStatusText)
                 releaseResources()
                 finish(
                     TurboHttpResponse(
                         statusCode = info.httpStatusCode.toLong(),
-                        statusMessage = info.httpStatusText,
+                        statusMessage = statusMessage,
                         headers = headers,
                         body = bodyBytes
                     )
@@ -357,17 +383,21 @@ internal class CronetActiveCall(
             val list = info.allHeadersAsList
             val grouped = HashMap<String?, MutableList<String>>(list.size)
             for (entry in list) {
-                val key = entry.key.lowercase(Locale.ROOT)
-                grouped.getOrPut(key) { ArrayList(1) }.add(entry.value)
+                val key = TurboResponseUtils.sanitizePigeonText(entry.key).lowercase(Locale.ROOT)
+                val value = TurboResponseUtils.sanitizePigeonText(entry.value)
+                grouped.getOrPut(key) { ArrayList(1) }.add(value)
             }
             return grouped
         }
 
-        private fun extractContentLength(info: UrlResponseInfo): Long? =
-            info.allHeadersAsList
-                .firstOrNull { it.key.equals("content-length", ignoreCase = true) }
-                ?.value
-                ?.trim()
-                ?.toLongOrNull()
+        private fun extractStrictContentLength(info: UrlResponseInfo): Long? {
+            val values = ArrayList<String>(1)
+            for (entry in info.allHeadersAsList) {
+                if (entry.key.equals("content-length", ignoreCase = true)) {
+                    values.add(entry.value)
+                }
+            }
+            return TurboResponseUtils.parseStrictContentLength(values)
+        }
     }
 }
