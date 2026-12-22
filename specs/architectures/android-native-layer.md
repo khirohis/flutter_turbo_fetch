@@ -43,7 +43,10 @@
   - 初回リクエスト時にバックグラウンド非ブロッキングで遅延生成する（ファクトリ実装は UI スレッド非依存）。複数同時到達時は生成を直列化し、失敗時は未生成のまま `unknown` を返却する。
 - **実行・固有制約（`CronetTurboHttpExecutor`）**:
   - Engine 固有リソース（コールバック Executor・タイマー・有界 DirectByteBuffer プール）はシャットダウン時に全進行中コールバック完了を待って確実に解放し、不可逆 Executor 設計により `execute()` と `shutdown()` の Executor 競合・リークを構造的に排除する。
-  - 組み込みフェーズタイムアウトを持たないため、接続・送信（小ボディ含む非空ボディ）・受信（ヘッダ待機および無通信アイドル）の独自タイマーおよびリダイレクト時のフェーズ／タイマー再武装で中断・分類する。
+  - 組み込みフェーズタイムアウトを持たないため、独自タイマー（発火時は外部コールバックへ依存せず即中断）とリダイレクト時の `CONNECTING` 再武装で制御する：
+    - **接続・ヘッダ待機**: `connectTimeoutMs > 0` 指定時は `connectionTimeout` を武装する（ボディなし時は `onResponseStarted` まで接続完了通知がない Cronet 制約により `connectTimeoutMs` が担当）。`connectTimeoutMs` 未指定（`null`/`<= 0`）かつボディなし（`301`/`302`/`303` 等でボディが消えるリダイレクト次ホップ含む）の場合は `receiveTimeoutMs > 0` を事前武装し、TTFB 待ちの無期限ハングを防ぐ。
+    - **ボディ送信**: 複数チャンク送信中（`offset < size`）は `sendTimeoutMs > 0` を武装する。全バイト供給完了（`offset >= size`、1 チャンク未満の小ボディ含む）後は、`receiveTimeoutMs > 0` があれば `RECEIVING`（`receiveTimeout`）へ移行して TTFB 待ちの誤切断を防ぎ、`receiveTimeoutMs` 未指定時のみ `sendTimeoutMs > 0` を武装・維持して送信詰まりの無期限ハングを防ぐ。
+    - **ボディ受信**: `onResponseStarted` 到達後に `receiveTimeoutMs > 0` の無通信アイドル監視へ切り替える。
   - **`allowBadCertificates = true` 非サポート**: 共通事前検証の通過後に判定し、`unknown`＋英語非サポートメッセージ（Network Security Config 案内含む）を返す。
   - **`followRedirects = false`**: 3xx のステータス・ヘッダ（`Location` 含む）を空ボディの通常レスポンスとして返し、追従を中断する（3xx ボディは取得しない）。
   - **非空ボディ時の `Content-Type` 必須**: 暗黙補完せず、未指定時は `connectionError`＋英語メッセージを返す（空／未指定ボディはアップロード機構なしで送信）。
