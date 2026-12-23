@@ -109,6 +109,20 @@ internal class CronetTurboHttpExecutor(
     // Lifecycle & Call Management
     // -------------------------------------------------------------------------
 
+    private inline fun <T> withReentrantShutdownGuard(block: () -> T): T {
+        val depth = callbackThreadDepth.get() ?: 0
+        callbackThreadDepth.set(depth + 1)
+        return try {
+            block()
+        } finally {
+            if (depth == 0) {
+                callbackThreadDepth.remove()
+            } else {
+                callbackThreadDepth.set(depth)
+            }
+        }
+    }
+
     override fun ensureReady(context: Context?) {
         clientManager.ensureReady(context)
     }
@@ -217,16 +231,11 @@ internal class CronetTurboHttpExecutor(
                 lifecycleLock.withLock {
                     removeActiveCallLocked(call)
                 }
-                val depth = callbackThreadDepth.get() ?: 0
-                callbackThreadDepth.set(depth + 1)
                 try {
-                    onResult(response)
-                } finally {
-                    if (depth == 0) {
-                        callbackThreadDepth.remove()
-                    } else {
-                        callbackThreadDepth.set(depth)
+                    withReentrantShutdownGuard {
+                        onResult(response)
                     }
+                } finally {
                     val shouldReleaseResources = lifecycleLock.withLock {
                         inFlightCompletions--
                         if (inFlightCompletions == 0) {
@@ -301,9 +310,15 @@ internal class CronetTurboHttpExecutor(
                     return@execute
                 }
                 val engine = try {
-                    clientManager.acquireEngine()
+                    withReentrantShutdownGuard {
+                        clientManager.acquireEngine()
+                    }
                 } catch (t: Throwable) {
-                    activeCall.failAndRelease("unknown", t.message ?: "Failed to initialize CronetEngine.")
+                    if (activeCall.isCanceledOrCompleted) {
+                        activeCall.failAndRelease("cancel", "Request was cancelled.")
+                    } else {
+                        activeCall.failAndRelease("unknown", t.message ?: "Failed to initialize CronetEngine.")
+                    }
                     return@execute
                 }
                 if (activeCall.isCanceledOrCompleted) {

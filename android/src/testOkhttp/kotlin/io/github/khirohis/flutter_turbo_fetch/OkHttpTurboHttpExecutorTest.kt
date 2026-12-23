@@ -1697,4 +1697,82 @@ internal class OkHttpTurboHttpExecutorTest {
             serverPool.shutdownNow()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Must Fix (M-1): Reentrant shutdown() from Client Factory Hook
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shutdown_reentrantFromClientFactory_doesNotDeadlockAndCancelsRequest() {
+        // 1. Factory invokes shutdown() and returns a built client -> must not deadlock and must cancel
+        run {
+            val executorRef = AtomicReference<OkHttpTurboHttpExecutor>()
+            val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+                executorRef.get().shutdown()
+                builder.build()
+            })
+            val executor = OkHttpTurboHttpExecutor(manager)
+            executorRef.set(executor)
+
+            val runner = Executors.newSingleThreadExecutor()
+            try {
+                val resultLatch = CountDownLatch(1)
+                val resultRef = AtomicReference<TurboHttpResponse>()
+                val callbackCount = AtomicInteger(0)
+
+                val future = runner.submit {
+                    executor.execute(createRequest(requestId = "reentrant-factory-shutdown")) { response ->
+                        callbackCount.incrementAndGet()
+                        resultRef.set(response)
+                        resultLatch.countDown()
+                    }
+                }
+
+                future.get(5, TimeUnit.SECONDS)
+                assertTrue(resultLatch.await(5, TimeUnit.SECONDS), "Callback must complete without deadlock")
+                assertEquals(1, callbackCount.get())
+                assertEquals("cancel", resultRef.get()?.errorCode)
+                assertEquals(0, executor.activeCallCount)
+
+                val afterShutdown = executeSync(executor, createRequest(requestId = "after-reentrant-shutdown"))
+                assertEquals("cancel", afterShutdown.errorCode)
+            } finally {
+                runner.shutdownNow()
+            }
+        }
+
+        // 2. Factory invokes shutdown() and then throws -> must not deadlock and cancel takes priority
+        run {
+            val executorRef = AtomicReference<OkHttpTurboHttpExecutor>()
+            val manager = OkHttpClientManager(OkHttpClientFactory {
+                executorRef.get().shutdown()
+                throw IllegalStateException("Factory failed after triggering shutdown")
+            })
+            val executor = OkHttpTurboHttpExecutor(manager)
+            executorRef.set(executor)
+
+            val runner = Executors.newSingleThreadExecutor()
+            try {
+                val resultLatch = CountDownLatch(1)
+                val resultRef = AtomicReference<TurboHttpResponse>()
+                val callbackCount = AtomicInteger(0)
+
+                val future = runner.submit {
+                    executor.execute(createRequest(requestId = "reentrant-factory-shutdown-throw")) { response ->
+                        callbackCount.incrementAndGet()
+                        resultRef.set(response)
+                        resultLatch.countDown()
+                    }
+                }
+
+                future.get(5, TimeUnit.SECONDS)
+                assertTrue(resultLatch.await(5, TimeUnit.SECONDS), "Callback must complete without deadlock")
+                assertEquals(1, callbackCount.get())
+                assertEquals("cancel", resultRef.get()?.errorCode)
+                assertEquals(0, executor.activeCallCount)
+            } finally {
+                runner.shutdownNow()
+            }
+        }
+    }
 }

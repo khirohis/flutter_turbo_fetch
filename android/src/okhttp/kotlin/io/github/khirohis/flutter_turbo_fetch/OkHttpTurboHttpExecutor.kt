@@ -75,6 +75,20 @@ internal class OkHttpTurboHttpExecutor(
     // Lifecycle & Call Management
     // -------------------------------------------------------------------------
 
+    private inline fun <T> withReentrantShutdownGuard(block: () -> T): T {
+        val depth = callbackThreadDepth.get() ?: 0
+        callbackThreadDepth.set(depth + 1)
+        return try {
+            block()
+        } finally {
+            if (depth == 0) {
+                callbackThreadDepth.remove()
+            } else {
+                callbackThreadDepth.set(depth)
+            }
+        }
+    }
+
     override fun ensureReady(context: Context?) {
         clientManager.ensureReady()
     }
@@ -206,16 +220,11 @@ internal class OkHttpTurboHttpExecutor(
                 lifecycleLock.withLock {
                     removeTrackedLocked(tracked)
                 }
-                val depth = callbackThreadDepth.get() ?: 0
-                callbackThreadDepth.set(depth + 1)
                 try {
-                    onResult(response)
-                } finally {
-                    if (depth == 0) {
-                        callbackThreadDepth.remove()
-                    } else {
-                        callbackThreadDepth.set(depth)
+                    withReentrantShutdownGuard {
+                        onResult(response)
                     }
+                } finally {
                     lifecycleLock.withLock {
                         inFlightCompletions--
                         if (inFlightCompletions == 0) {
@@ -258,15 +267,26 @@ internal class OkHttpTurboHttpExecutor(
         }
 
         val call = try {
-            val requestClient = clientManager.acquireClient(request)
+            val requestClient = withReentrantShutdownGuard {
+                clientManager.acquireClient(request)
+            }
             requestClient.newCall(httpRequest)
         } catch (t: Throwable) {
-            finishOnce(
-                TurboHttpResponse(
-                    errorCode = "unknown",
-                    errorMessage = t.message ?: t.javaClass.simpleName
+            if (tracked.canceledBeforeStart) {
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "cancel",
+                        errorMessage = "Request was cancelled."
+                    )
                 )
-            )
+            } else {
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "unknown",
+                        errorMessage = t.message ?: t.javaClass.simpleName
+                    )
+                )
+            }
             return
         }
 

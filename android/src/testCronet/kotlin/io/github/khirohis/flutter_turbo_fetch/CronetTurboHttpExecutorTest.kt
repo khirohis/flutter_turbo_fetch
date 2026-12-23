@@ -2238,4 +2238,331 @@ internal class CronetTurboHttpExecutorTest {
         assertEquals("connectionTimeout", response.errorCode)
         assertEquals(1, harness.engine.createdRequests.single().cancelCount)
     }
+
+    // -------------------------------------------------------------------------
+    // Must Fix (M-1): Reentrant shutdown() from Engine Factory Hook
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun shutdown_reentrantFromEngineFactory_doesNotDeadlockAndCancelsRequest() {
+        // 1. Factory invokes shutdown() on the async init worker and returns an engine
+        run {
+            val executorRef = AtomicReference<CronetTurboHttpExecutor>()
+            val fakeEngine = FakeCronetEngine()
+            val manager = createTestCronetClientManager {
+                executorRef.get().shutdown()
+                fakeEngine
+            }
+            val timerScheduler = ManualTimerScheduler()
+            val executor = CronetTurboHttpExecutor(
+                clientManager = manager,
+                callbackExecutor = null,
+                timerScheduler = timerScheduler
+            )
+            executor.ensureReady(Mockito.mock(Context::class.java))
+            executorRef.set(executor)
+
+            val resultLatch = CountDownLatch(1)
+            val resultRef = AtomicReference<TurboHttpResponse>()
+            val callbackCount = AtomicInteger(0)
+
+            executor.execute(createCronetRequest(requestId = "cronet-reentrant-factory-shutdown")) { response ->
+                callbackCount.incrementAndGet()
+                resultRef.set(response)
+                resultLatch.countDown()
+            }
+
+            assertTrue(resultLatch.await(5, TimeUnit.SECONDS), "Callback must complete without deadlock")
+            assertEquals(1, callbackCount.get())
+            assertEquals("cancel", resultRef.get()?.errorCode)
+            assertEquals(0, executor.activeCallCount)
+            assertEquals(0, fakeEngine.createdRequests.size, "UrlRequest must not start after factory shutdown")
+
+            // Poll briefly for the callback finally block to finish releasing shutdown resources.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!executor.isOwnedCallbackExecutorShutdown && System.nanoTime() < deadline) {
+                Thread.sleep(10)
+            }
+            assertTrue(executor.isOwnedCallbackExecutorShutdown, "Owned callback executor must shut down after drain")
+            assertTrue(timerScheduler.shutdownCalled)
+        }
+
+        // 2. Factory invokes shutdown() and then throws -> must not deadlock and cancel takes priority
+        run {
+            val executorRef = AtomicReference<CronetTurboHttpExecutor>()
+            val manager = createTestCronetClientManager {
+                executorRef.get().shutdown()
+                throw IllegalStateException("Engine factory failed after triggering shutdown")
+            }
+            val timerScheduler = ManualTimerScheduler()
+            val executor = CronetTurboHttpExecutor(
+                clientManager = manager,
+                callbackExecutor = null,
+                timerScheduler = timerScheduler
+            )
+            executor.ensureReady(Mockito.mock(Context::class.java))
+            executorRef.set(executor)
+
+            val resultLatch = CountDownLatch(1)
+            val resultRef = AtomicReference<TurboHttpResponse>()
+            val callbackCount = AtomicInteger(0)
+
+            executor.execute(createCronetRequest(requestId = "cronet-reentrant-factory-shutdown-throw")) { response ->
+                callbackCount.incrementAndGet()
+                resultRef.set(response)
+                resultLatch.countDown()
+            }
+
+            assertTrue(resultLatch.await(5, TimeUnit.SECONDS), "Callback must complete without deadlock")
+            assertEquals(1, callbackCount.get())
+            assertEquals("cancel", resultRef.get()?.errorCode)
+            assertEquals(0, executor.activeCallCount)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Must Fix (M-2): Native Registration Precedes Timer Arming on start()
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun start_timerFiringImmediatelyOnSchedule_doesNotShutdownCallbackExecutorBeforeUrlRequestStart() {
+        val fakeEngine = FakeCronetEngine()
+        val manager = createTestCronetClientManager { fakeEngine }
+        manager.ensureReady(Mockito.mock(Context::class.java))
+        // Pre-initialize engine so execute() enters startRequestWithEngine() directly.
+        manager.acquireEngine()
+
+        val executorRef = AtomicReference<CronetTurboHttpExecutor>()
+        val shutdownThread = Executors.newSingleThreadExecutor()
+        val shutdownFutureRef = AtomicReference<java.util.concurrent.Future<*>>()
+        val executorWasShutdownDuringStart = AtomicBoolean(false)
+        val terminalDelivered = CountDownLatch(1)
+
+        val immediateFireScheduler = object : CronetTimerScheduler {
+            override fun schedule(delayMs: Long, task: () -> Unit): CronetTimerHandle {
+                // Simulate timer firing immediately upon scheduling before urlRequest.start() runs.
+                task()
+                // Concurrently run shutdown() and give it a brief window to release resources if unguarded.
+                val future = shutdownThread.submit {
+                    executorRef.get().shutdown()
+                }
+                shutdownFutureRef.set(future)
+                // Wait briefly so if inFlightNativeCallbacks was still 0, shutdown() would shut down the executor.
+                try {
+                    future.get(150, TimeUnit.MILLISECONDS)
+                } catch (_: java.util.concurrent.TimeoutException) {
+                    // Expected if shutdown is still waiting or deferred until native terminal.
+                }
+                return object : CronetTimerHandle {
+                    override fun cancel() {}
+                }
+            }
+
+            override fun shutdown() {}
+        }
+
+        val executor = CronetTurboHttpExecutor(
+            clientManager = manager,
+            callbackExecutor = null,
+            timerScheduler = immediateFireScheduler
+        )
+        executor.ensureReady(Mockito.mock(Context::class.java))
+        executorRef.set(executor)
+
+        fakeEngine.onBuildRequest = { req ->
+            req.onStart = {
+                executorWasShutdownDuringStart.set(executor.isOwnedCallbackExecutorShutdown)
+            }
+            req.onCancel = {
+                req.callback.onCanceled(req, null)
+                terminalDelivered.countDown()
+            }
+        }
+
+        try {
+            val responseRef = AtomicReference<TurboHttpResponse>()
+            val resultLatch = CountDownLatch(1)
+            executor.execute(
+                createCronetRequest(requestId = "m2-immediate-timer-fire", connectTimeoutMs = 50L)
+            ) { response ->
+                responseRef.set(response)
+                resultLatch.countDown()
+            }
+
+            assertTrue(resultLatch.await(5, TimeUnit.SECONDS))
+            assertEquals("connectionTimeout", responseRef.get()?.errorCode)
+            assertFalse(
+                executorWasShutdownDuringStart.get(),
+                "ownedCallbackExecutor must not be shut down before urlRequest.start() is invoked"
+            )
+            assertTrue(terminalDelivered.await(5, TimeUnit.SECONDS))
+            assertNotNull(shutdownFutureRef.get()).get(5, TimeUnit.SECONDS)
+            assertTrue(
+                executor.isOwnedCallbackExecutorShutdown,
+                "ownedCallbackExecutor must shut down once native terminal callback completes"
+            )
+        } finally {
+            shutdownThread.shutdownNow()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Must Fix (M-3): Cancel Takes Priority Over Late Callbacks Before onCanceled
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun cancel_precedesLateCallbacksBeforeOnCanceled() {
+        val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        val redirInfo = FakeUrlResponseInfo(
+            statusCode = 302,
+            statusText = "Found",
+            headersList = listOf("Location" to "https://example.com/hop2")
+        )
+
+        // 1. Late onRedirectReceived (followRedirects = true) after cancel -> must not followRedirect, must return cancel
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req -> capturedReq = req }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-redir-follow", followRedirects = true)
+            ) {
+                harness.executor.cancel("late-redir-follow")
+                // Deliver late redirect callback before onCanceled arrives
+                capturedReq.callback.onRedirectReceived(capturedReq, redirInfo, "https://example.com/hop2")
+                capturedReq.callback.onCanceled(capturedReq, null)
+            }
+            assertEquals("cancel", response.errorCode)
+            assertEquals(0, capturedReq.followRedirectCount, "Must not followRedirect after cancel")
+        }
+
+        // 2. Late onRedirectReceived (followRedirects = false) after cancel -> must return cancel, not 302
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req -> capturedReq = req }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-redir-nofollow", followRedirects = false)
+            ) {
+                harness.executor.cancel("late-redir-nofollow")
+                capturedReq.callback.onRedirectReceived(capturedReq, redirInfo, "https://example.com/hop2")
+                capturedReq.callback.onCanceled(capturedReq, null)
+            }
+            assertEquals("cancel", response.errorCode)
+            assertNull(response.statusCode)
+        }
+
+        // 3. Late onResponseStarted after cancel -> must not read(), must return cancel
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req -> capturedReq = req }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-response-started")
+            ) {
+                harness.executor.cancel("late-response-started")
+                capturedReq.callback.onResponseStarted(capturedReq, okInfo)
+                capturedReq.callback.onCanceled(capturedReq, null)
+            }
+            assertEquals("cancel", response.errorCode)
+            assertTrue(capturedReq.readBuffers.isEmpty(), "Must not invoke read() after cancel")
+            assertEquals(0, harness.executor.pooledBufferCount)
+        }
+
+        // 4. Late onReadCompleted after cancel -> must release buffer without next read() and return cancel
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req ->
+                capturedReq = req
+                req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-read-completed")
+            ) {
+                assertEquals(1, capturedReq.readBuffers.size)
+                harness.executor.cancel("late-read-completed")
+                val buffer = capturedReq.readBuffers.first()
+                buffer.put("chunk".encodeToByteArray())
+                capturedReq.callback.onReadCompleted(capturedReq, okInfo, buffer)
+                capturedReq.callback.onCanceled(capturedReq, null)
+            }
+            assertEquals("cancel", response.errorCode)
+            assertEquals(1, capturedReq.readBuffers.size, "Must not schedule another read() after cancel")
+            assertEquals(1, harness.executor.pooledBufferCount, "Leased buffer must be returned to pool")
+        }
+
+        // 5. Late onSucceeded after cancel -> must return cancel, not 200 OK
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req ->
+                capturedReq = req
+                req.onStart = { req.callback.onResponseStarted(req, okInfo) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-succeeded")
+            ) {
+                harness.executor.cancel("late-succeeded")
+                capturedReq.callback.onSucceeded(capturedReq, okInfo)
+            }
+            assertEquals("cancel", response.errorCode)
+            assertNull(response.statusCode)
+            assertEquals(1, harness.executor.pooledBufferCount, "Leased buffer must be returned on late onSucceeded")
+        }
+
+        // 6. Late onFailed after cancel -> must return cancel, not connectionError
+        run {
+            val harness = createHarness()
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req -> capturedReq = req }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "late-failed")
+            ) {
+                harness.executor.cancel("late-failed")
+                capturedReq.callback.onFailed(
+                    capturedReq,
+                    null,
+                    FakeNetworkException("Connection reset", NetworkException.ERROR_CONNECTION_RESET)
+                )
+            }
+            assertEquals("cancel", response.errorCode)
+        }
+
+        // 7. Higher-priority maxResponseBytesExceeded and phase timer remain preserved if cancel arrives afterward
+        run {
+            val harness = createHarness()
+            val bigInfo = FakeUrlResponseInfo(
+                statusCode = 200,
+                statusText = "OK",
+                headersList = listOf("Content-Length" to "100")
+            )
+            lateinit var capturedReq: FakeUrlRequest
+            harness.engine.onBuildRequest = { req ->
+                capturedReq = req
+                req.onStart = { req.callback.onResponseStarted(req, bigInfo) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(requestId = "exceed-before-cancel", maxResponseBytes = 10L)
+            ) {
+                harness.executor.cancel("exceed-before-cancel")
+                capturedReq.callback.onCanceled(capturedReq, bigInfo)
+            }
+            assertEquals("maxResponseBytesExceeded", response.errorCode)
+        }
+    }
 }
