@@ -123,11 +123,11 @@ internal class CronetActiveCall(
             currentTimer?.cancel()
             currentTimer = null
             val generation = ++timerGeneration
-            if (!completed.get() && delayMs != null && delayMs > 0L) {
+            if (!completed.get() && !cancelRequested && delayMs != null && delayMs > 0L) {
                 receiveWatchdogActive = isReceiveWatchdog
                 currentTimer = timerScheduler.schedule(delayMs) {
                     val isCurrent = synchronized(timerLock) {
-                        !completed.get() && generation == timerGeneration
+                        !completed.get() && !cancelRequested && generation == timerGeneration
                     }
                     if (isCurrent) {
                         onTimeout()

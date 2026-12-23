@@ -1578,6 +1578,42 @@ internal class OkHttpTurboHttpExecutorTest {
             )
             assertNull(response.body)
         }
+
+        // 3. Canceled before onResponse begins -> closes response immediately without reading body source
+        run {
+            val sourceRead = AtomicBoolean(false)
+            val bodyClosed = AtomicBoolean(false)
+            lateinit var executor: OkHttpTurboHttpExecutor
+            val spyBody = object : ResponseBody() {
+                override fun contentType() = "text/plain".toMediaType()
+                override fun contentLength(): Long = 100L
+                override fun source(): BufferedSource {
+                    sourceRead.set(true)
+                    return Buffer().write(ByteArray(100) { 1 })
+                }
+                override fun close() {
+                    bodyClosed.set(true)
+                }
+            }
+            executor = createInterceptedExecutor { chain ->
+                executor.cancel("cancel-before-onresponse")
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_2)
+                    .code(200)
+                    .message("OK")
+                    .body(spyBody)
+                    .build()
+            }
+
+            val response = executeSync(
+                executor,
+                createRequest(requestId = "cancel-before-onresponse", maxResponseBytes = 10L)
+            )
+            assertEquals("cancel", response.errorCode)
+            assertFalse(sourceRead.get(), "Canceled call must not read response body source in onResponse")
+            assertTrue(bodyClosed.get(), "Canceled call must still close response body")
+        }
     }
 
     // -------------------------------------------------------------------------

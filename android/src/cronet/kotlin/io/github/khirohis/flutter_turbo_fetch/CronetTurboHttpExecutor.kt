@@ -357,10 +357,18 @@ internal class CronetTurboHttpExecutor(
             }
             builder.build()
         } catch (e: IllegalArgumentException) {
-            activeCall.failAndRelease("connectionError", e.message ?: "Failed to build Cronet UrlRequest.")
+            if (activeCall.isCanceledOrCompleted) {
+                activeCall.failAndRelease("cancel", "Request was cancelled.")
+            } else {
+                activeCall.failAndRelease("connectionError", e.message ?: "Failed to build Cronet UrlRequest.")
+            }
             return
         } catch (t: Throwable) {
-            activeCall.failAndRelease("unknown", t.message ?: "Failed to build Cronet UrlRequest.")
+            if (activeCall.isCanceledOrCompleted) {
+                activeCall.failAndRelease("cancel", "Request was cancelled.")
+            } else {
+                activeCall.failAndRelease("unknown", t.message ?: "Failed to build Cronet UrlRequest.")
+            }
             return
         }
 

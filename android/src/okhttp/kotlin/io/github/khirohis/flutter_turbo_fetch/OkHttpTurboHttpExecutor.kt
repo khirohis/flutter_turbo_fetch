@@ -327,7 +327,7 @@ internal class OkHttpTurboHttpExecutor(
         try {
             call.enqueue(createCallback(validated.method, request, tracked, phaseTracker, trackingBody, finishOnce))
         } catch (t: Throwable) {
-            val errorCode = if (call.isCanceled()) "cancel" else "unknown"
+            val errorCode = if (tracked.canceledBeforeStart || call.isCanceled()) "cancel" else "unknown"
             finishOnce(
                 TurboHttpResponse(
                     errorCode = errorCode,
@@ -390,13 +390,25 @@ internal class OkHttpTurboHttpExecutor(
         }
 
         override fun onResponse(call: Call, response: Response) {
+            if (tracked.canceledBeforeStart) {
+                runCatching { response.close() }
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "cancel",
+                        errorMessage = "Request was cancelled."
+                    )
+                )
+                return
+            }
             val result = try {
                 val built = try {
                     buildResponse(normalizedMethod, response, request.maxResponseBytes)
                 } finally {
                     runCatching { response.close() }
                 }
-                if (built.errorCode != "maxResponseBytesExceeded" && call.isCanceled()) {
+                if (built.errorCode != "maxResponseBytesExceeded" &&
+                    (tracked.canceledBeforeStart || call.isCanceled())
+                ) {
                     TurboHttpResponse(
                         errorCode = "cancel",
                         errorMessage = "Request was cancelled."
@@ -407,7 +419,7 @@ internal class OkHttpTurboHttpExecutor(
             } catch (e: IOException) {
                 buildIoErrorResponse(call, e)
             } catch (e: Throwable) {
-                val errorCode = if (call.isCanceled()) "cancel" else "unknown"
+                val errorCode = if (tracked.canceledBeforeStart || call.isCanceled()) "cancel" else "unknown"
                 TurboHttpResponse(
                     errorCode = errorCode,
                     errorMessage = e.message ?: e.javaClass.simpleName
