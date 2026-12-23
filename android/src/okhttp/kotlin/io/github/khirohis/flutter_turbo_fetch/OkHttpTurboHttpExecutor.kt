@@ -272,6 +272,18 @@ internal class OkHttpTurboHttpExecutor(
             return
         }
 
+        // Re-check cancellation right before invoking the client factory / initialization hook
+        // so cancellation racing during request construction never triggers factory execution.
+        if (tracked.canceledBeforeStart) {
+            finishOnce(
+                TurboHttpResponse(
+                    errorCode = "cancel",
+                    errorMessage = "Request was cancelled."
+                )
+            )
+            return
+        }
+
         val call = try {
             val requestClient = withReentrantShutdownGuard {
                 clientManager.acquireClient(request)
@@ -627,7 +639,7 @@ internal class OkHttpTurboHttpExecutor(
                     is ProtocolException,
                     is UnknownServiceException -> "connectionError"
                     else -> {
-                        if (e.cause is CertificateException || e.cause is SSLException) {
+                        if (hasCertificateOrSslCause(e)) {
                             "badCertificate"
                         } else {
                             "unknown"
@@ -636,6 +648,23 @@ internal class OkHttpTurboHttpExecutor(
                 }
             }
         }
+    }
+
+    private fun hasCertificateOrSslCause(root: Throwable): Boolean {
+        var current: Throwable? = root.cause
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_CHAIN_DEPTH) {
+            if (current is CertificateException || current is SSLException) {
+                return true
+            }
+            val next = current.cause
+            if (next === current) {
+                break
+            }
+            current = next
+            depth++
+        }
+        return false
     }
 
     /**
@@ -664,5 +693,6 @@ internal class OkHttpTurboHttpExecutor(
     companion object {
         private const val INITIAL_READ_CHUNK_SIZE = 8 * 1024
         private const val MAX_READ_CHUNK_SIZE = 64 * 1024
+        private const val MAX_CAUSE_CHAIN_DEPTH = 16
     }
 }

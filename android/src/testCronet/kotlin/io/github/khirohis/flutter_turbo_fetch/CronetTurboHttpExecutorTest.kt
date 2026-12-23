@@ -952,7 +952,7 @@ internal class CronetTurboHttpExecutorTest {
         )
 
         // Certificate errors (-200..-299) and SSL handshake internal error codes
-        for (internalCode in listOf(-200, -202, -299, -107, -113, -150)) {
+        for (internalCode in listOf(-200, -202, -299, -107, -113, -136, -150, -167)) {
             assertEquals(
                 "badCertificate",
                 executor.classifyNetworkException(

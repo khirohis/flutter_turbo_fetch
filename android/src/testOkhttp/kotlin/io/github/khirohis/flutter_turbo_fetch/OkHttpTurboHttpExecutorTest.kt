@@ -165,6 +165,18 @@ internal class OkHttpTurboHttpExecutorTest {
         val certCauseException = IOException("Cert failed", CertificateException("Untrusted"))
         assertEquals("badCertificate", executor.classifyException(call, certCauseException, isSendingBody = false))
 
+        val nestedCertCauseException = IOException(
+            "Wrapped IO",
+            RuntimeException("Intermediate wrapper", CertificateException("Nested untrusted cert"))
+        )
+        assertEquals("badCertificate", executor.classifyException(call, nestedCertCauseException, isSendingBody = false))
+
+        val nestedSslCauseException = IOException(
+            "Wrapped SSL",
+            IllegalStateException("Intermediate wrapper", SSLException("Nested handshake failure"))
+        )
+        assertEquals("badCertificate", executor.classifyException(call, nestedSslCauseException, isSendingBody = false))
+
         assertEquals("connectionError", executor.classifyException(call, UnknownHostException("example.invalid"), false))
         assertEquals("connectionError", executor.classifyException(call, ConnectException("Connection refused"), false))
         assertEquals("connectionError", executor.classifyException(call, NoRouteToHostException("No route"), false))

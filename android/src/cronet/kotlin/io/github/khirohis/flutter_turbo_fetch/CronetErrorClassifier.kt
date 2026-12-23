@@ -21,9 +21,11 @@ internal object CronetErrorClassifier {
         -117, // ERR_BAD_SSL_CLIENT_AUTH_CERT
         -125, // ERR_SSL_UNRECOGNIZED_NAME_ALERT
         -126, // ERR_SSL_SERVER_CERT_BAD_FORMAT
+        -136, // ERR_PROXY_CERTIFICATE_INVALID
         -148, // ERR_SSL_OBSOLETE_CIPHER
         -150, // ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN
-        -156  // ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED
+        -156, // ERR_SSL_CLIENT_AUTH_SIGNATURE_FAILED
+        -167  // ERR_SSL_BAD_RECORD_MAC_ALERT
     )
 
     fun classify(e: NetworkException, phase: RequestPhase): String {
