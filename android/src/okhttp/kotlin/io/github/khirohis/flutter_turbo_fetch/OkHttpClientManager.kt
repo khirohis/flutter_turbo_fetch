@@ -1,9 +1,20 @@
 package io.github.khirohis.flutter_turbo_fetch
 
+import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.concurrent.ConcurrentHashMap
@@ -66,13 +77,21 @@ internal class OkHttpClientManager(
         val derivedClients: DerivedClientCache = DerivedClientCache(MAX_DERIVED_CLIENTS)
     )
 
+    private class InitAttempt(
+        val ownerThread: Thread
+    ) {
+        var result: ClientState? = null
+        var error: Throwable? = null
+        var finished: Boolean = false
+    }
+
     private val stateLock = ReentrantLock()
     private val initCondition = stateLock.newCondition()
 
     @Volatile
     private var state: ClientState? = null
 
-    private var initializingThread: Thread? = null
+    private var currentAttempt: InitAttempt? = null
 
     private var customFactory: OkHttpClientFactory? = null
 
@@ -84,7 +103,7 @@ internal class OkHttpClientManager(
 
     fun setClientFactory(factory: OkHttpClientFactory?) {
         stateLock.withLock {
-            if (state != null || initializingThread != null) {
+            if (state != null || currentAttempt != null) {
                 throw IllegalStateException(
                     "OkHttpClient has already been initialized or is currently initializing. " +
                         "Call FlutterTurboFetchOkHttp.setClientFactory() in Application.onCreate() before the first request."
@@ -97,29 +116,34 @@ internal class OkHttpClientManager(
     private fun ensureState(): ClientState {
         state?.let { return it }
 
-        val activeFactory: OkHttpClientFactory
+        val myAttempt: InitAttempt
+        val isLeader: Boolean
+        val activeFactory: OkHttpClientFactory?
         var interrupted = false
+
         stateLock.withLock {
-            while (true) {
-                state?.let {
-                    if (interrupted) Thread.currentThread().interrupt()
-                    return it
-                }
-                val currentInitThread = initializingThread
-                if (currentInitThread == null) {
-                    initializingThread = Thread.currentThread()
-                    activeFactory = customFactory ?: defaultFactory
-                    break
-                }
-                if (currentInitThread === Thread.currentThread()) {
+            state?.let { return it }
+            val existing = currentAttempt
+            if (existing == null) {
+                myAttempt = InitAttempt(Thread.currentThread())
+                currentAttempt = myAttempt
+                isLeader = true
+                activeFactory = customFactory ?: defaultFactory
+            } else {
+                if (existing.ownerThread === Thread.currentThread()) {
                     throw IllegalStateException(
                         "Reentrant OkHttpClient initialization detected inside OkHttpClientFactory.create()."
                     )
                 }
-                try {
-                    initCondition.await()
-                } catch (_: InterruptedException) {
-                    interrupted = true
+                myAttempt = existing
+                isLeader = false
+                activeFactory = null
+                while (!myAttempt.finished) {
+                    try {
+                        initCondition.await()
+                    } catch (_: InterruptedException) {
+                        interrupted = true
+                    }
                 }
             }
         }
@@ -127,13 +151,22 @@ internal class OkHttpClientManager(
             Thread.currentThread().interrupt()
         }
 
+        if (!isLeader) {
+            myAttempt.result?.let { return it }
+            throw myAttempt.error ?: IllegalStateException("OkHttpClient initialization failed.")
+        }
+
         // Run host factory outside stateLock so concurrent/reentrant setClientFactory never deadlocks.
         val createdState = try {
-            val createdClient = activeFactory.create(createDefaultBaseClientBuilder())
+            val createdClient = activeFactory!!.create(createDefaultBaseClientBuilder())
             ClientState(baseClient = createdClient)
         } catch (t: Throwable) {
             stateLock.withLock {
-                initializingThread = null
+                myAttempt.error = t
+                myAttempt.finished = true
+                if (currentAttempt === myAttempt) {
+                    currentAttempt = null
+                }
                 initCondition.signalAll()
             }
             throw t
@@ -141,7 +174,11 @@ internal class OkHttpClientManager(
 
         stateLock.withLock {
             state = createdState
-            initializingThread = null
+            myAttempt.result = createdState
+            myAttempt.finished = true
+            if (currentAttempt === myAttempt) {
+                currentAttempt = null
+            }
             initCondition.signalAll()
         }
         return createdState
@@ -180,7 +217,11 @@ internal class OkHttpClientManager(
     internal fun resetForTesting() {
         stateLock.withLock {
             state = null
-            initializingThread = null
+            currentAttempt?.let {
+                it.error = IllegalStateException("OkHttpClientManager reset for testing.")
+                it.finished = true
+            }
+            currentAttempt = null
             customFactory = null
             initCondition.signalAll()
         }
@@ -194,9 +235,13 @@ internal class OkHttpClientManager(
         followRedirects: Boolean,
         allowBadCertificates: Boolean
     ): OkHttpClient {
+        val delegateEventListenerFactory = sharedClient.eventListenerFactory
         val clientBuilder = sharedClient.newBuilder()
             .followRedirects(followRedirects)
             .followSslRedirects(followRedirects)
+            .eventListenerFactory { call ->
+                PhaseTrackingEventListener(delegateEventListenerFactory.create(call))
+            }
 
         connectTimeoutMs?.let {
             clientBuilder.connectTimeout(it, TimeUnit.MILLISECONDS)
@@ -218,6 +263,123 @@ internal class OkHttpClientManager(
     private fun configureInsecureTls(builder: OkHttpClient.Builder) {
         builder.sslSocketFactory(insecureSslSocketFactory, insecureTrustManager)
         builder.hostnameVerifier(insecureHostnameVerifier)
+    }
+
+    /**
+     * Transparently wraps the host client's [EventListener] to track connect / TLS handshake
+     * phase boundaries via [OkHttpCallPhaseTracker] attached to [Request.tag], without altering
+     * or suppressing any host listener callbacks.
+     */
+    private class PhaseTrackingEventListener(
+        private val delegate: EventListener
+    ) : EventListener() {
+        private fun tracker(call: Call): OkHttpCallPhaseTracker? =
+            call.request().tag(OkHttpCallPhaseTracker::class.java)
+
+        override fun callStart(call: Call) = delegate.callStart(call)
+
+        override fun proxySelectStart(call: Call, url: HttpUrl) = delegate.proxySelectStart(call, url)
+
+        override fun proxySelectEnd(call: Call, url: HttpUrl, proxies: List<Proxy>) =
+            delegate.proxySelectEnd(call, url, proxies)
+
+        override fun dnsStart(call: Call, domainName: String) {
+            tracker(call)?.inConnectPhase = true
+            delegate.dnsStart(call, domainName)
+        }
+
+        override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) =
+            delegate.dnsEnd(call, domainName, inetAddressList)
+
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+            tracker(call)?.inConnectPhase = true
+            delegate.connectStart(call, inetSocketAddress, proxy)
+        }
+
+        override fun secureConnectStart(call: Call) {
+            tracker(call)?.inConnectPhase = true
+            delegate.secureConnectStart(call)
+        }
+
+        override fun secureConnectEnd(call: Call, handshake: Handshake?) =
+            delegate.secureConnectEnd(call, handshake)
+
+        override fun connectEnd(
+            call: Call,
+            inetSocketAddress: InetSocketAddress,
+            proxy: Proxy,
+            protocol: Protocol?
+        ) {
+            tracker(call)?.inConnectPhase = false
+            delegate.connectEnd(call, inetSocketAddress, proxy, protocol)
+        }
+
+        override fun connectFailed(
+            call: Call,
+            inetSocketAddress: InetSocketAddress,
+            proxy: Proxy,
+            protocol: Protocol?,
+            ioe: IOException
+        ) = delegate.connectFailed(call, inetSocketAddress, proxy, protocol, ioe)
+
+        override fun connectionAcquired(call: Call, connection: Connection) {
+            tracker(call)?.inConnectPhase = false
+            delegate.connectionAcquired(call, connection)
+        }
+
+        override fun connectionReleased(call: Call, connection: Connection) =
+            delegate.connectionReleased(call, connection)
+
+        override fun requestHeadersStart(call: Call) {
+            tracker(call)?.inConnectPhase = false
+            delegate.requestHeadersStart(call)
+        }
+
+        override fun requestHeadersEnd(call: Call, request: Request) =
+            delegate.requestHeadersEnd(call, request)
+
+        override fun requestBodyStart(call: Call) {
+            tracker(call)?.inConnectPhase = false
+            delegate.requestBodyStart(call)
+        }
+
+        override fun requestBodyEnd(call: Call, byteCount: Long) =
+            delegate.requestBodyEnd(call, byteCount)
+
+        override fun requestFailed(call: Call, ioe: IOException) =
+            delegate.requestFailed(call, ioe)
+
+        override fun responseHeadersStart(call: Call) {
+            tracker(call)?.inConnectPhase = false
+            delegate.responseHeadersStart(call)
+        }
+
+        override fun responseHeadersEnd(call: Call, response: Response) =
+            delegate.responseHeadersEnd(call, response)
+
+        override fun responseBodyStart(call: Call) = delegate.responseBodyStart(call)
+
+        override fun responseBodyEnd(call: Call, byteCount: Long) =
+            delegate.responseBodyEnd(call, byteCount)
+
+        override fun responseFailed(call: Call, ioe: IOException) =
+            delegate.responseFailed(call, ioe)
+
+        override fun callEnd(call: Call) = delegate.callEnd(call)
+
+        override fun callFailed(call: Call, ioe: IOException) = delegate.callFailed(call, ioe)
+
+        override fun canceled(call: Call) = delegate.canceled(call)
+
+        override fun satisfactionFailure(call: Call, response: Response) =
+            delegate.satisfactionFailure(call, response)
+
+        override fun cacheHit(call: Call, response: Response) = delegate.cacheHit(call, response)
+
+        override fun cacheMiss(call: Call) = delegate.cacheMiss(call)
+
+        override fun cacheConditionalHit(call: Call, cachedResponse: Response) =
+            delegate.cacheConditionalHit(call, cachedResponse)
     }
 
     companion object {

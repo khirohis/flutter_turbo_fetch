@@ -96,6 +96,7 @@ internal class FakeCronetEngine : CronetEngine() {
 
     val createdRequests = mutableListOf<FakeUrlRequest>()
     var onBuildRequest: ((FakeUrlRequest) -> Unit)? = null
+    var onAddHeader: ((String, String) -> Unit)? = null
 
     override fun getVersionString(): String = "FakeCronet/1.0"
 
@@ -147,6 +148,7 @@ internal class FakeUrlRequestBuilder(
     }
 
     override fun addHeader(header: String, value: String): UrlRequest.Builder {
+        engine.onAddHeader?.invoke(header, value)
         headers.add(header to value)
         return this
     }
@@ -364,6 +366,12 @@ internal class ManualTimerHandle(
             fired = true
             task()
         }
+    }
+
+    /** Simulates a timer task that had already started executing when future.cancel(false) was called. */
+    fun fireEvenIfCanceled() {
+        fired = true
+        task()
     }
 }
 

@@ -35,6 +35,7 @@ internal class CronetActiveCall(
     private var starting = false
     private var started = false
     private var currentTimer: CronetTimerHandle? = null
+    private var timerGeneration: Long = 0L
     private var receiveWatchdogActive = false
 
     @Volatile
@@ -121,9 +122,17 @@ internal class CronetActiveCall(
         synchronized(timerLock) {
             currentTimer?.cancel()
             currentTimer = null
+            val generation = ++timerGeneration
             if (!completed.get() && delayMs != null && delayMs > 0L) {
                 receiveWatchdogActive = isReceiveWatchdog
-                currentTimer = timerScheduler.schedule(delayMs, onTimeout)
+                currentTimer = timerScheduler.schedule(delayMs) {
+                    val isCurrent = synchronized(timerLock) {
+                        !completed.get() && generation == timerGeneration
+                    }
+                    if (isCurrent) {
+                        onTimeout()
+                    }
+                }
             } else {
                 receiveWatchdogActive = false
             }
@@ -156,8 +165,20 @@ internal class CronetActiveCall(
             // Policy 3-A: bodyless request (or body-dropping redirect hop) with unset connectTimeout
             // arms receiveTimeout up-front to prevent indefinite TTFB hang.
             startReceiveWatchdog(forceRearm = true)
+            return
+        }
+        // S-6a: body request (including 307/308 body-preserving hop) with unset connectTimeout
+        // pre-arms sendTimeout (or receiveTimeout when sendTimeout is also unset) to prevent
+        // indefinite connect/TLS stall before TrackingUploadDataProvider.read() is invoked.
+        val sendMs = request.sendTimeoutMs
+        if (sendMs != null && sendMs > 0L) {
+            schedulePhaseTimer(
+                delayMs = sendMs,
+                errorCode = "sendTimeout",
+                message = "Request send timed out after ${sendMs}ms."
+            )
         } else {
-            cancelTimer()
+            startReceiveWatchdog(forceRearm = true)
         }
     }
 

@@ -338,8 +338,8 @@ internal class CronetTurboHttpExecutor(
         engine: CronetEngine,
         executor: Executor
     ) {
-        val builder = try {
-            engine.newUrlRequestBuilder(
+        val urlRequest = try {
+            val builder = engine.newUrlRequestBuilder(
                 validatedRequest.url,
                 activeCall.callback,
                 executor
@@ -355,15 +355,12 @@ internal class CronetTurboHttpExecutor(
                     )
                 }
             }
+            builder.build()
+        } catch (e: IllegalArgumentException) {
+            activeCall.failAndRelease("connectionError", e.message ?: "Failed to build Cronet UrlRequest.")
+            return
         } catch (t: Throwable) {
             activeCall.failAndRelease("unknown", t.message ?: "Failed to build Cronet UrlRequest.")
-            return
-        }
-
-        val urlRequest = try {
-            builder.build()
-        } catch (t: Throwable) {
-            activeCall.failAndRelease("connectionError", t.message ?: "Failed to build Cronet UrlRequest.")
             return
         }
 

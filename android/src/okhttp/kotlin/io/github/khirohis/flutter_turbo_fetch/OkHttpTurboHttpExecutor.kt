@@ -32,6 +32,11 @@ import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.SSLException
 import kotlin.concurrent.withLock
 
+internal class OkHttpCallPhaseTracker {
+    @Volatile
+    var inConnectPhase: Boolean = false
+}
+
 internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
     OkHttpTurboHttpExecutor(OkHttpClientManager.shared)
 
@@ -246,8 +251,9 @@ internal class OkHttpTurboHttpExecutor(
             return
         }
 
+        val phaseTracker = OkHttpCallPhaseTracker()
         val httpRequest = try {
-            buildRequest(validated)
+            buildRequest(validated, phaseTracker)
         } catch (e: IllegalArgumentException) {
             finishOnce(
                 TurboHttpResponse(
@@ -307,7 +313,7 @@ internal class OkHttpTurboHttpExecutor(
 
         val trackingBody = httpRequest.body as? TrackingRequestBody
         try {
-            call.enqueue(createCallback(validated.method, request, trackingBody, finishOnce))
+            call.enqueue(createCallback(validated.method, request, tracked, phaseTracker, trackingBody, finishOnce))
         } catch (t: Throwable) {
             val errorCode = if (call.isCanceled()) "cancel" else "unknown"
             finishOnce(
@@ -319,7 +325,10 @@ internal class OkHttpTurboHttpExecutor(
         }
     }
 
-    private fun buildRequest(validated: ValidatedHttpRequest): Request {
+    private fun buildRequest(
+        validated: ValidatedHttpRequest,
+        phaseTracker: OkHttpCallPhaseTracker
+    ): Request {
         val headersBuilder = Headers.Builder()
         for ((key, value) in validated.headers) {
             headersBuilder.add(key, value)
@@ -328,7 +337,8 @@ internal class OkHttpTurboHttpExecutor(
         val method = validated.method
         val requestBody: RequestBody? = when {
             !HttpMethod.permitsRequestBody(method) -> null
-            validated.body != null -> TrackingRequestBody(validated.body.toRequestBody(null))
+            validated.body != null && validated.body.isNotEmpty() ->
+                TrackingRequestBody(validated.body.toRequestBody(null))
             HttpMethod.requiresRequestBody(method) -> ByteArray(0).toRequestBody(null)
             else -> null
         }
@@ -337,17 +347,26 @@ internal class OkHttpTurboHttpExecutor(
             .url(validated.url)
             .headers(headersBuilder.build())
             .method(method, requestBody)
+            .tag(OkHttpCallPhaseTracker::class.java, phaseTracker)
             .build()
     }
 
     private fun createCallback(
         normalizedMethod: String,
         request: TurboHttpRequest,
+        tracked: TrackedCall,
+        phaseTracker: OkHttpCallPhaseTracker,
         trackingBody: TrackingRequestBody?,
         finishOnce: (TurboHttpResponse) -> Unit
     ): Callback = object : Callback {
         private fun buildIoErrorResponse(call: Call, e: IOException): TurboHttpResponse {
-            val errorCode = classifyException(call, e, trackingBody?.isSendingBody == true)
+            val errorCode = classifyException(
+                call = call,
+                e = e,
+                isSendingBody = trackingBody?.isSendingBody == true,
+                inConnectPhase = phaseTracker.inConnectPhase,
+                isCancelRequested = tracked.canceledBeforeStart
+            )
             return TurboHttpResponse(
                 errorCode = errorCode,
                 errorMessage = e.message ?: e.javaClass.simpleName
@@ -564,16 +583,18 @@ internal class OkHttpTurboHttpExecutor(
     internal fun classifyException(
         call: Call,
         e: IOException,
-        isSendingBody: Boolean
+        isSendingBody: Boolean,
+        inConnectPhase: Boolean = false,
+        isCancelRequested: Boolean = call.isCanceled()
     ): String {
-        if (call.isCanceled()) {
+        if (isCancelRequested) {
             return "cancel"
         }
         return when (e) {
             is SocketTimeoutException -> {
                 val msg = e.message?.lowercase(Locale.ROOT) ?: ""
                 when {
-                    msg.contains("connect") -> "connectionTimeout"
+                    inConnectPhase || msg.contains("connect") -> "connectionTimeout"
                     isSendingBody -> "sendTimeout"
                     else -> "receiveTimeout"
                 }
@@ -581,26 +602,37 @@ internal class OkHttpTurboHttpExecutor(
             is InterruptedIOException -> {
                 val msg = e.message?.lowercase(Locale.ROOT) ?: ""
                 if (msg.contains("timeout")) {
-                    if (isSendingBody) "sendTimeout" else "receiveTimeout"
+                    when {
+                        inConnectPhase -> "connectionTimeout"
+                        isSendingBody -> "sendTimeout"
+                        else -> "receiveTimeout"
+                    }
                 } else {
                     "cancel"
                 }
             }
-            is SSLException -> "badCertificate"
-            is UnknownHostException,
-            is ConnectException,
-            is NoRouteToHostException,
-            is SocketException,
-            is EOFException,
-            is StreamResetException,
-            is ConnectionShutdownException,
-            is ProtocolException,
-            is UnknownServiceException -> "connectionError"
             else -> {
-                if (e.cause is CertificateException || e.cause is SSLException) {
-                    "badCertificate"
-                } else {
-                    "unknown"
+                if (call.isCanceled()) {
+                    return "cancel"
+                }
+                when (e) {
+                    is SSLException -> "badCertificate"
+                    is UnknownHostException,
+                    is ConnectException,
+                    is NoRouteToHostException,
+                    is SocketException,
+                    is EOFException,
+                    is StreamResetException,
+                    is ConnectionShutdownException,
+                    is ProtocolException,
+                    is UnknownServiceException -> "connectionError"
+                    else -> {
+                        if (e.cause is CertificateException || e.cause is SSLException) {
+                            "badCertificate"
+                        } else {
+                            "unknown"
+                        }
+                    }
                 }
             }
         }

@@ -395,4 +395,87 @@ internal class OkHttpClientManagerTest {
             pool.shutdownNow()
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-8): Single-Flight Failure Sharing on Concurrent Initialization
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun ensureClient_concurrentRequestsDuringFailingFactory_shareSingleFailureAndSubsequentRequestRetries() {
+        val factoryCalls = AtomicInteger(0)
+        val factoryEntered = CountDownLatch(1)
+        val releaseFactory = CountDownLatch(1)
+        val shouldFail = java.util.concurrent.atomic.AtomicBoolean(true)
+        val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+            factoryCalls.incrementAndGet()
+            factoryEntered.countDown()
+            assertTrue(releaseFactory.await(5, TimeUnit.SECONDS))
+            if (shouldFail.get()) {
+                throw IllegalStateException("Transient factory failure")
+            }
+            builder.build()
+        })
+
+        val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val allDone = CountDownLatch(3)
+
+        val leader = Thread {
+            try {
+                manager.ensureClient()
+            } catch (t: Throwable) {
+                errors.add(t)
+            } finally {
+                allDone.countDown()
+            }
+        }
+        val waiter1 = Thread {
+            try {
+                manager.ensureClient()
+            } catch (t: Throwable) {
+                errors.add(t)
+            } finally {
+                allDone.countDown()
+            }
+        }
+        val waiter2 = Thread {
+            try {
+                manager.ensureClient()
+            } catch (t: Throwable) {
+                errors.add(t)
+            } finally {
+                allDone.countDown()
+            }
+        }
+
+        leader.start()
+        assertTrue(factoryEntered.await(5, TimeUnit.SECONDS))
+
+        waiter1.start()
+        waiter2.start()
+
+        // Deterministically wait until both waiters are blocked on initCondition.await().
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while ((waiter1.state != Thread.State.WAITING || waiter2.state != Thread.State.WAITING) &&
+            System.nanoTime() < deadline
+        ) {
+            Thread.sleep(5)
+        }
+        assertEquals(Thread.State.WAITING, waiter1.state)
+        assertEquals(Thread.State.WAITING, waiter2.state)
+
+        releaseFactory.countDown()
+        assertTrue(allDone.await(5, TimeUnit.SECONDS))
+
+        assertEquals(1, factoryCalls.get(), "Concurrent waiters must share the single failed attempt without re-running factory")
+        assertEquals(3, errors.size, "All 3 concurrent callers must receive the failure")
+        assertTrue(errors.all { it is IllegalStateException && it.message == "Transient factory failure" })
+        assertFalse(manager.isInitialized, "Manager must remain uninitialized after failed attempt")
+
+        // Subsequent new request must be able to retry cleanly and succeed.
+        shouldFail.set(false)
+        val client = manager.ensureClient()
+        assertTrue(manager.isInitialized)
+        assertNotNull(client)
+        assertEquals(2, factoryCalls.get(), "Subsequent retry must invoke factory once more")
+    }
 }

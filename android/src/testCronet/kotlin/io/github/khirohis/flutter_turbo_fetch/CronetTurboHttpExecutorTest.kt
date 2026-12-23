@@ -1559,7 +1559,7 @@ internal class CronetTurboHttpExecutorTest {
             assertRejected("scheme '$badScheme'", createCronetRequest(requestId = "bad-scheme", url = badScheme))
         }
 
-        // Malformed URL structure / host / port / whitespace / control chars
+        // Malformed URL structure / host / port / whitespace / control chars / alternative IPv4 forms
         for (badUrl in listOf(
             "https://",
             "https:///path",
@@ -1567,6 +1567,11 @@ internal class CronetTurboHttpExecutorTest {
             "https://example.com:0/",
             "https://example.com:65536/",
             "https://999.999.999.999/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://0177.0.0.1/",
+            "https://0x7f.0.0.1/",
+            "https://127.0.0.01/",
             "https://[not-ipv6]/",
             "https://ex ample.com/",
             "https://example.com/\r\n"
@@ -2564,5 +2569,221 @@ internal class CronetTurboHttpExecutorTest {
             }
             assertEquals("maxResponseBytesExceeded", response.errorCode)
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-1): Stale Canceled Timer Ignored by Generation Check
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun phaseTimer_staleCanceledTimerFiringAfterTransition_isIgnoredByGenerationCheck() {
+        val harness = createHarness()
+        val okInfo = FakeUrlResponseInfo(statusCode = 200, statusText = "OK")
+        lateinit var capturedReq: FakeUrlRequest
+        var connectTimerHandle: ManualTimerHandle? = null
+
+        harness.engine.onBuildRequest = { req ->
+            capturedReq = req
+            req.onStart = {
+                connectTimerHandle = harness.timerScheduler.activeHandles.single()
+                // Transition to RECEIVING before the stale connect timer callback executes.
+                req.callback.onResponseStarted(req, okInfo)
+            }
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "stale-timer-generation",
+                connectTimeoutMs = 1000L,
+                receiveTimeoutMs = 3000L
+            )
+        ) {
+            val staleConnect = assertNotNull(connectTimerHandle)
+            assertTrue(staleConnect.canceled)
+            // Simulate a timer task that had already started before future.cancel(false) took effect.
+            staleConnect.fireEvenIfCanceled()
+            assertEquals(0, capturedReq.cancelCount, "Stale timer must not cancel active request")
+
+            // Complete normally to confirm stale timer did not complete the call with connectionTimeout.
+            capturedReq.done = true
+            capturedReq.callback.onSucceeded(capturedReq, okInfo)
+        }
+
+        assertNull(response.errorCode)
+        assertEquals(200L, response.statusCode)
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-4): Builder Configuration Exceptions Classification
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_builderAddHeaderException_classifiesIllegalArgumentAsConnectionErrorAndUnexpectedAsUnknown() {
+        // 1. IllegalArgumentException during addHeader -> connectionError
+        run {
+            val harness = createHarness()
+            harness.engine.onAddHeader = { _, _ ->
+                throw IllegalArgumentException("Restricted header rejected by Cronet")
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "builder-iae",
+                    headers = mapOf("X-Test" to "value")
+                )
+            )
+            assertEquals("connectionError", response.errorCode)
+        }
+
+        // 2. Unexpected Throwable during addHeader -> unknown
+        run {
+            val harness = createHarness()
+            harness.engine.onAddHeader = { _, _ ->
+                throw IllegalStateException("Unexpected internal builder error")
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "builder-ise",
+                    headers = mapOf("X-Test" to "value")
+                )
+            )
+            assertEquals("unknown", response.errorCode)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-6a): Body Request Without connectTimeout Pre-Arms Fallback Timer
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_bodyRequestWithoutConnectTimeout_armsSendOrReceiveFallbackTimerToPreventConnectStall() {
+        // 1. connectTimeoutMs=null/0 + sendTimeoutMs=2000 + receiveTimeoutMs=3000 -> arms sendTimeout (2000ms) up-front
+        for (unsetConnect in listOf<Long?>(null, 0L)) {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "body-connect-fallback-send-$unsetConnect",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "payload".encodeToByteArray(),
+                    connectTimeoutMs = unsetConnect,
+                    sendTimeoutMs = 2000L,
+                    receiveTimeoutMs = 3000L
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(2000L, active.delayMs)
+                active.fire()
+            }
+            assertEquals("sendTimeout", response.errorCode)
+        }
+
+        // 2. connectTimeoutMs=null + sendTimeoutMs=null + receiveTimeoutMs=3000 -> arms receiveTimeout (3000ms) up-front
+        run {
+            val harness = createHarness()
+            harness.engine.onBuildRequest = { req ->
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "body-connect-fallback-receive",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "payload".encodeToByteArray(),
+                    connectTimeoutMs = null,
+                    sendTimeoutMs = null,
+                    receiveTimeoutMs = 3000L
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(3000L, active.delayMs)
+                harness.timerScheduler.advanceTimeBy(3000L)
+                active.fire()
+            }
+            assertEquals("receiveTimeout", response.errorCode)
+        }
+
+        // 3. 307 redirect preserving body with connectTimeoutMs=null + sendTimeoutMs=2000 -> rearms sendTimeout on hop 2
+        run {
+            val harness = createHarness()
+            val redirect307 = FakeUrlResponseInfo(
+                statusCode = 307,
+                statusText = "Temporary Redirect",
+                headersList = listOf("Location" to "https://example.com/hop2")
+            )
+            harness.engine.onBuildRequest = { req ->
+                req.onStart = {
+                    val provider = assertNotNull(req.uploadDataProvider)
+                    FakeUploadDataSink(provider, chunkBufferSize = 64).readAll()
+                    req.callback.onRedirectReceived(req, redirect307, "https://example.com/hop2")
+                }
+                req.onCancel = { req.callback.onCanceled(req, null) }
+            }
+
+            val response = runAndAssertOnce(
+                harness.executor,
+                createCronetRequest(
+                    requestId = "body-307-fallback-send",
+                    method = "POST",
+                    headers = mapOf("Content-Type" to "text/plain"),
+                    body = "payload".encodeToByteArray(),
+                    connectTimeoutMs = null,
+                    sendTimeoutMs = 2000L,
+                    receiveTimeoutMs = 3000L,
+                    followRedirects = true
+                )
+            ) {
+                val active = harness.timerScheduler.activeHandles.single()
+                assertEquals(2000L, active.delayMs)
+                active.fire()
+            }
+            assertEquals("sendTimeout", response.errorCode)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-6c): Non-Followed 3xx Skips Stage 1 Content-Length Check
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_followRedirectsFalse_skipsStage1ContentLengthPreCheckBecauseBodyIsEmpty() {
+        val harness = createHarness()
+        val redirectInfo = FakeUrlResponseInfo(
+            statusCode = 302,
+            statusText = "Found",
+            headersList = listOf(
+                "Location" to "https://example.com/next",
+                "Content-Length" to "999999"
+            )
+        )
+        harness.engine.onBuildRequest = { req ->
+            req.onStart = {
+                req.callback.onRedirectReceived(req, redirectInfo, "https://example.com/next")
+            }
+            req.onCancel = { req.callback.onCanceled(req, redirectInfo) }
+        }
+
+        val response = runAndAssertOnce(
+            harness.executor,
+            createCronetRequest(
+                requestId = "nofollow-302-large-cl",
+                followRedirects = false,
+                maxResponseBytes = 10L
+            )
+        )
+        assertNull(response.errorCode)
+        assertEquals(302L, response.statusCode)
+        assertEquals(0, response.body?.size)
     }
 }

@@ -1319,7 +1319,7 @@ internal class OkHttpTurboHttpExecutorTest {
             assertRejected("scheme '$badScheme'", createRequest(requestId = "bad-scheme", url = badScheme))
         }
 
-        // Malformed URL structure / host / port / whitespace / control chars
+        // Malformed URL structure / host / port / whitespace / control chars / alternative IPv4 forms
         for (badUrl in listOf(
             "https://",
             "https:///path",
@@ -1327,6 +1327,11 @@ internal class OkHttpTurboHttpExecutorTest {
             "https://example.com:0/",
             "https://example.com:65536/",
             "https://999.999.999.999/",
+            "https://127.1/",
+            "https://2130706433/",
+            "https://0177.0.0.1/",
+            "https://0x7f.0.0.1/",
+            "https://127.0.0.01/",
             "https://[not-ipv6]/",
             "https://ex ample.com/",
             "https://example.com/\r\n"
@@ -1773,6 +1778,188 @@ internal class OkHttpTurboHttpExecutorTest {
             } finally {
                 runner.shutdownNow()
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-3): Empty ByteArray POST Does Not Trigger sendTimeout
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_postWithEmptyByteArrayBody_classifiesTimeoutAsReceiveTimeoutLikeNullBody() {
+        val executor = createInterceptedExecutor { chain ->
+            val request = chain.request()
+            val body = assertNotNull(request.body)
+            val failingSink = object : Sink {
+                override fun write(source: Buffer, byteCount: Long) {
+                    source.skip(byteCount)
+                }
+
+                override fun flush() {
+                    throw SocketTimeoutException("timeout")
+                }
+
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun close() {}
+            }.buffer()
+            body.writeTo(failingSink)
+            failingSink.flush()
+
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        val nullBodyRes = executeSync(
+            executor,
+            createRequest(requestId = "post-empty-null", method = "POST", body = null)
+        )
+        val emptyArrayRes = executeSync(
+            executor,
+            createRequest(requestId = "post-empty-array", method = "POST", body = ByteArray(0))
+        )
+
+        assertEquals("receiveTimeout", nullBodyRes.errorCode)
+        assertEquals(
+            "receiveTimeout",
+            emptyArrayRes.errorCode,
+            "Empty ByteArray(0) POST must not arm send phase and must match null body timeout classification"
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-5): Valid Standard IPv4 & Alphanumeric Hosts Still Accepted
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_preFlightValidation_acceptsStandardIpv4AndHexPrefixHostnames() {
+        val executor = createInterceptedExecutor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body("ok".toByteArray().toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        for (validUrl in listOf(
+            "https://127.0.0.1/ok",
+            "https://0.0.0.0/ok",
+            "https://0x-api.example.com/ok",
+            "https://01.example.com/ok"
+        )) {
+            val res = executeSync(executor, createRequest(requestId = "valid-host-$validUrl", url = validUrl))
+            assertNull(res.errorCode, "Expected valid host to pass pre-flight validation: $validUrl")
+            assertEquals(200L, res.statusCode)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Should Fix (S-7): EventListener Phase Tracking for TLS Handshake & callTimeout
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun execute_tlsHandshakeTimeoutAndConnectCallTimeout_classifyAsConnectionTimeoutAndPreserveHostEventListener() {
+        val server = ServerSocket(0, 4, InetAddress.getLoopbackAddress())
+        val acceptedSockets = Collections.synchronizedList(mutableListOf<java.net.Socket>())
+        val serverPool = Executors.newSingleThreadExecutor()
+
+        try {
+            serverPool.execute {
+                // Accept two TCP connections and intentionally stay silent during TLS handshake.
+                repeat(2) {
+                    val socket = try {
+                        server.accept()
+                    } catch (_: IOException) {
+                        return@execute
+                    }
+                    acceptedSockets.add(socket)
+                }
+            }
+
+            val port = server.localPort
+
+            // 1. TLS handshake stalls until readTimeout fires SocketTimeoutException("Read timed out") ->
+            // must classify as connectionTimeout rather than receiveTimeout.
+            run {
+                val executor = OkHttpTurboHttpExecutor(OkHttpClientManager())
+                val request = TurboHttpRequest(
+                    requestId = "tls-handshake-read-timeout",
+                    url = "https://127.0.0.1:$port/tls-stall",
+                    method = "GET",
+                    headers = emptyMap(),
+                    body = null,
+                    connectTimeoutMs = 5000L,
+                    receiveTimeoutMs = 150L,
+                    sendTimeoutMs = 5000L,
+                    followRedirects = true,
+                    allowBadCertificates = true,
+                    maxResponseBytes = null
+                )
+                val response = executeSync(executor, request)
+                assertEquals(
+                    "connectionTimeout",
+                    response.errorCode,
+                    "Read timeout during TLS handshake must classify as connectionTimeout (got: ${response.errorCode} / ${response.errorMessage})"
+                )
+            }
+
+            // 2. Host factory sets callTimeout + custom EventListener -> callTimeout during TLS handshake
+            // must classify as connectionTimeout AND host EventListener callbacks must still be invoked.
+            run {
+                val hostCallStartCount = AtomicInteger(0)
+                val hostCallFailedCount = AtomicInteger(0)
+                val hostListener = object : EventListener() {
+                    override fun callStart(call: Call) {
+                        hostCallStartCount.incrementAndGet()
+                    }
+
+                    override fun callFailed(call: Call, ioe: IOException) {
+                        hostCallFailedCount.incrementAndGet()
+                    }
+                }
+                val manager = OkHttpClientManager(OkHttpClientFactory { builder ->
+                    builder
+                        .callTimeout(150, TimeUnit.MILLISECONDS)
+                        .eventListener(hostListener)
+                        .build()
+                })
+                val executor = OkHttpTurboHttpExecutor(manager)
+                val request = TurboHttpRequest(
+                    requestId = "tls-handshake-call-timeout",
+                    url = "https://127.0.0.1:$port/tls-call-timeout",
+                    method = "GET",
+                    headers = emptyMap(),
+                    body = null,
+                    connectTimeoutMs = 5000L,
+                    receiveTimeoutMs = 5000L,
+                    sendTimeoutMs = 5000L,
+                    followRedirects = true,
+                    allowBadCertificates = true,
+                    maxResponseBytes = null
+                )
+                val response = executeSync(executor, request)
+                assertEquals(
+                    "connectionTimeout",
+                    response.errorCode,
+                    "callTimeout firing during TLS handshake must classify as connectionTimeout (got: ${response.errorCode} / ${response.errorMessage})"
+                )
+                assertEquals(1, hostCallStartCount.get(), "Host EventListener.callStart must be preserved")
+                assertEquals(1, hostCallFailedCount.get(), "Host EventListener.callFailed must be preserved")
+            }
+        } finally {
+            synchronized(acceptedSockets) {
+                for (socket in acceptedSockets) {
+                    runCatching { socket.close() }
+                }
+            }
+            runCatching { server.close() }
+            serverPool.shutdownNow()
         }
     }
 }
