@@ -242,12 +242,41 @@ internal object TurboHttpRequestValidator {
             }
         }
 
-        if (allNumericLabels) {
-            // Numeric-only dot-separated hosts must be valid IPv4 addresses (four 0..255 octets).
+        val lastLabel = labels.last()
+        val lastLabelLooksNumericOrHex = isAllDigits(lastLabel) || isHexPrefixedLabel(lastLabel)
+        if (allNumericLabels || lastLabelLooksNumericOrHex) {
+            // Hosts ending in a numeric or 0x-hex label (e.g. 127.1, 2130706433, 0177.0.0.1,
+            // 0x7f.0.0.1) are not valid DNS names (RFC 3696) and must be strict 4-octet decimal IPv4.
             if (host.endsWith('.') || labels.size != 4) {
                 return false
             }
             return isValidIpv4(trimmedTrailingDot)
+        }
+        return true
+    }
+
+    private fun isAllDigits(label: String): Boolean {
+        if (label.isEmpty()) {
+            return false
+        }
+        for (ch in label) {
+            if (ch !in '0'..'9') {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun isHexPrefixedLabel(label: String): Boolean {
+        if (label.length < 3 || label[0] != '0' || (label[1] != 'x' && label[1] != 'X')) {
+            return false
+        }
+        for (i in 2 until label.length) {
+            val ch = label[i]
+            val hex = (ch in '0'..'9') || (ch in 'a'..'f') || (ch in 'A'..'F')
+            if (!hex) {
+                return false
+            }
         }
         return true
     }
@@ -259,6 +288,10 @@ internal object TurboHttpRequestValidator {
         }
         for (part in parts) {
             if (part.isEmpty() || part.length > 3) {
+                return false
+            }
+            // Reject leading zeros (e.g. 0177.0.0.1, 127.0.0.01) to prevent octal IPv4 ambiguity.
+            if (part.length > 1 && part[0] == '0') {
                 return false
             }
             var value = 0

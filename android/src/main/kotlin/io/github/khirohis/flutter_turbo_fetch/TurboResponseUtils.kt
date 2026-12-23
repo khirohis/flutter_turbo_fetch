@@ -9,6 +9,9 @@ internal object TurboResponseUtils {
     /**
      * Returns `true` when Stage 1 (`Content-Length`) pre-check must be skipped because the
      * response carries no message body (`HEAD`, `1xx`, `204`, `304`).
+     *
+     * Callers are expected to invoke this only on final responses; intermediate redirect and
+     * `401`/`407` authentication responses are excluded by the caller's execution lifecycle.
      */
     fun shouldSkipContentLengthPreCheck(requestMethod: String, statusCode: Int): Boolean {
         return requestMethod.equals("HEAD", ignoreCase = true) ||

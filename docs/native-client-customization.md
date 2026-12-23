@@ -57,6 +57,7 @@ class MyApplication : Application() {
 
 - **Java callers**: `FlutterTurboFetchOkHttp.setClientFactory` is `@JvmStatic` and accepts the SAM interface `OkHttpClientFactory` (e.g., `FlutterTurboFetchOkHttp.setClientFactory(builder -> builder.certificatePinner(pinner).build())`).
 - **Shared client responsibility**: When returning an existing app-shared `OkHttpClient`, its own HTTP/2 and connection-pool settings apply instead of the plugin's default builder.
+- **No synchronous detach/shutdown from OkHttp callbacks**: Do not synchronously detach the Flutter engine or shut down the plugin from inside custom OkHttp `Interceptor` or `EventListener` callbacks running on OkHttp worker threads, as teardown waits for in-flight requests to complete.
 
 ---
 
@@ -152,7 +153,7 @@ do {
 
 ### 4.2 Important Darwin Contracts
 
-- **Thread safety & one-shot completion**: `handleAuthenticationChallenge(_:for:completionHandler:)` is invoked on a bounded concurrent background `OperationQueue` (2–8 concurrent operations). Implementations **must be thread-safe** and **must invoke `completionHandler` exactly once** on every code path (omitting it stalls the task).
+- **Thread safety & one-shot completion**: `handleAuthenticationChallenge(_:for:completionHandler:)` is invoked on a bounded concurrent background `OperationQueue` (2–8 concurrent operations). Implementations **must be thread-safe** and **must invoke `completionHandler` exactly once** on every code path (omitting it stalls the task). Do not synchronously detach the Flutter engine or shut down the plugin from inside `handleAuthenticationChallenge` or custom `URLProtocol` callbacks.
 - **No strong UI references**: Because the factory is retained for the lifetime of the process, do not capture strong references to `UIViewController`, `NSWindow`, or other UI lifecycle objects.
 - **Deprecated `allowBadCertificates` precedence**: If a request sets `allowBadCertificates: true` and receives an `NSURLAuthenticationMethodServerTrust` challenge with a valid `SecTrust`, the deprecated path takes precedence; all other challenges delegate to `handleAuthenticationChallenge`.
 

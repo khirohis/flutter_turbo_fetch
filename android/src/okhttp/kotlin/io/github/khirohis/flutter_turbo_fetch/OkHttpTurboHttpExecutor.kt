@@ -32,6 +32,11 @@ import java.util.concurrent.locks.ReentrantLock
 import javax.net.ssl.SSLException
 import kotlin.concurrent.withLock
 
+internal class OkHttpCallPhaseTracker {
+    @Volatile
+    var inConnectPhase: Boolean = false
+}
+
 internal fun createDefaultTurboHttpExecutor(): TurboHttpExecutor =
     OkHttpTurboHttpExecutor(OkHttpClientManager.shared)
 
@@ -74,6 +79,20 @@ internal class OkHttpTurboHttpExecutor(
     // -------------------------------------------------------------------------
     // Lifecycle & Call Management
     // -------------------------------------------------------------------------
+
+    private inline fun <T> withReentrantShutdownGuard(block: () -> T): T {
+        val depth = callbackThreadDepth.get() ?: 0
+        callbackThreadDepth.set(depth + 1)
+        return try {
+            block()
+        } finally {
+            if (depth == 0) {
+                callbackThreadDepth.remove()
+            } else {
+                callbackThreadDepth.set(depth)
+            }
+        }
+    }
 
     override fun ensureReady(context: Context?) {
         clientManager.ensureReady()
@@ -206,16 +225,11 @@ internal class OkHttpTurboHttpExecutor(
                 lifecycleLock.withLock {
                     removeTrackedLocked(tracked)
                 }
-                val depth = callbackThreadDepth.get() ?: 0
-                callbackThreadDepth.set(depth + 1)
                 try {
-                    onResult(response)
-                } finally {
-                    if (depth == 0) {
-                        callbackThreadDepth.remove()
-                    } else {
-                        callbackThreadDepth.set(depth)
+                    withReentrantShutdownGuard {
+                        onResult(response)
                     }
+                } finally {
                     lifecycleLock.withLock {
                         inFlightCompletions--
                         if (inFlightCompletions == 0) {
@@ -237,8 +251,9 @@ internal class OkHttpTurboHttpExecutor(
             return
         }
 
+        val phaseTracker = OkHttpCallPhaseTracker()
         val httpRequest = try {
-            buildRequest(validated)
+            buildRequest(validated, phaseTracker)
         } catch (e: IllegalArgumentException) {
             finishOnce(
                 TurboHttpResponse(
@@ -257,16 +272,39 @@ internal class OkHttpTurboHttpExecutor(
             return
         }
 
-        val call = try {
-            val requestClient = clientManager.acquireClient(request)
-            requestClient.newCall(httpRequest)
-        } catch (t: Throwable) {
+        // Re-check cancellation right before invoking the client factory / initialization hook
+        // so cancellation racing during request construction never triggers factory execution.
+        if (tracked.canceledBeforeStart) {
             finishOnce(
                 TurboHttpResponse(
-                    errorCode = "unknown",
-                    errorMessage = t.message ?: t.javaClass.simpleName
+                    errorCode = "cancel",
+                    errorMessage = "Request was cancelled."
                 )
             )
+            return
+        }
+
+        val call = try {
+            val requestClient = withReentrantShutdownGuard {
+                clientManager.acquireClient(request)
+            }
+            requestClient.newCall(httpRequest)
+        } catch (t: Throwable) {
+            if (tracked.canceledBeforeStart) {
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "cancel",
+                        errorMessage = "Request was cancelled."
+                    )
+                )
+            } else {
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "unknown",
+                        errorMessage = t.message ?: t.javaClass.simpleName
+                    )
+                )
+            }
             return
         }
 
@@ -287,9 +325,9 @@ internal class OkHttpTurboHttpExecutor(
 
         val trackingBody = httpRequest.body as? TrackingRequestBody
         try {
-            call.enqueue(createCallback(validated.method, request, trackingBody, finishOnce))
+            call.enqueue(createCallback(validated.method, request, tracked, phaseTracker, trackingBody, finishOnce))
         } catch (t: Throwable) {
-            val errorCode = if (call.isCanceled()) "cancel" else "unknown"
+            val errorCode = if (tracked.canceledBeforeStart || call.isCanceled()) "cancel" else "unknown"
             finishOnce(
                 TurboHttpResponse(
                     errorCode = errorCode,
@@ -299,7 +337,10 @@ internal class OkHttpTurboHttpExecutor(
         }
     }
 
-    private fun buildRequest(validated: ValidatedHttpRequest): Request {
+    private fun buildRequest(
+        validated: ValidatedHttpRequest,
+        phaseTracker: OkHttpCallPhaseTracker
+    ): Request {
         val headersBuilder = Headers.Builder()
         for ((key, value) in validated.headers) {
             headersBuilder.add(key, value)
@@ -308,7 +349,8 @@ internal class OkHttpTurboHttpExecutor(
         val method = validated.method
         val requestBody: RequestBody? = when {
             !HttpMethod.permitsRequestBody(method) -> null
-            validated.body != null -> TrackingRequestBody(validated.body.toRequestBody(null))
+            validated.body != null && validated.body.isNotEmpty() ->
+                TrackingRequestBody(validated.body.toRequestBody(null))
             HttpMethod.requiresRequestBody(method) -> ByteArray(0).toRequestBody(null)
             else -> null
         }
@@ -317,17 +359,26 @@ internal class OkHttpTurboHttpExecutor(
             .url(validated.url)
             .headers(headersBuilder.build())
             .method(method, requestBody)
+            .tag(OkHttpCallPhaseTracker::class.java, phaseTracker)
             .build()
     }
 
     private fun createCallback(
         normalizedMethod: String,
         request: TurboHttpRequest,
+        tracked: TrackedCall,
+        phaseTracker: OkHttpCallPhaseTracker,
         trackingBody: TrackingRequestBody?,
         finishOnce: (TurboHttpResponse) -> Unit
     ): Callback = object : Callback {
         private fun buildIoErrorResponse(call: Call, e: IOException): TurboHttpResponse {
-            val errorCode = classifyException(call, e, trackingBody?.isSendingBody == true)
+            val errorCode = classifyException(
+                call = call,
+                e = e,
+                isSendingBody = trackingBody?.isSendingBody == true,
+                inConnectPhase = phaseTracker.inConnectPhase,
+                isCancelRequested = tracked.canceledBeforeStart
+            )
             return TurboHttpResponse(
                 errorCode = errorCode,
                 errorMessage = e.message ?: e.javaClass.simpleName
@@ -339,13 +390,25 @@ internal class OkHttpTurboHttpExecutor(
         }
 
         override fun onResponse(call: Call, response: Response) {
+            if (tracked.canceledBeforeStart) {
+                runCatching { response.close() }
+                finishOnce(
+                    TurboHttpResponse(
+                        errorCode = "cancel",
+                        errorMessage = "Request was cancelled."
+                    )
+                )
+                return
+            }
             val result = try {
                 val built = try {
                     buildResponse(normalizedMethod, response, request.maxResponseBytes)
                 } finally {
                     runCatching { response.close() }
                 }
-                if (built.errorCode != "maxResponseBytesExceeded" && call.isCanceled()) {
+                if (built.errorCode != "maxResponseBytesExceeded" &&
+                    (tracked.canceledBeforeStart || call.isCanceled())
+                ) {
                     TurboHttpResponse(
                         errorCode = "cancel",
                         errorMessage = "Request was cancelled."
@@ -356,7 +419,7 @@ internal class OkHttpTurboHttpExecutor(
             } catch (e: IOException) {
                 buildIoErrorResponse(call, e)
             } catch (e: Throwable) {
-                val errorCode = if (call.isCanceled()) "cancel" else "unknown"
+                val errorCode = if (tracked.canceledBeforeStart || call.isCanceled()) "cancel" else "unknown"
                 TurboHttpResponse(
                     errorCode = errorCode,
                     errorMessage = e.message ?: e.javaClass.simpleName
@@ -544,16 +607,18 @@ internal class OkHttpTurboHttpExecutor(
     internal fun classifyException(
         call: Call,
         e: IOException,
-        isSendingBody: Boolean
+        isSendingBody: Boolean,
+        inConnectPhase: Boolean = false,
+        isCancelRequested: Boolean = call.isCanceled()
     ): String {
-        if (call.isCanceled()) {
+        if (isCancelRequested) {
             return "cancel"
         }
         return when (e) {
             is SocketTimeoutException -> {
                 val msg = e.message?.lowercase(Locale.ROOT) ?: ""
                 when {
-                    msg.contains("connect") -> "connectionTimeout"
+                    inConnectPhase || msg.contains("connect") -> "connectionTimeout"
                     isSendingBody -> "sendTimeout"
                     else -> "receiveTimeout"
                 }
@@ -561,29 +626,57 @@ internal class OkHttpTurboHttpExecutor(
             is InterruptedIOException -> {
                 val msg = e.message?.lowercase(Locale.ROOT) ?: ""
                 if (msg.contains("timeout")) {
-                    if (isSendingBody) "sendTimeout" else "receiveTimeout"
+                    when {
+                        inConnectPhase -> "connectionTimeout"
+                        isSendingBody -> "sendTimeout"
+                        else -> "receiveTimeout"
+                    }
                 } else {
                     "cancel"
                 }
             }
-            is SSLException -> "badCertificate"
-            is UnknownHostException,
-            is ConnectException,
-            is NoRouteToHostException,
-            is SocketException,
-            is EOFException,
-            is StreamResetException,
-            is ConnectionShutdownException,
-            is ProtocolException,
-            is UnknownServiceException -> "connectionError"
             else -> {
-                if (e.cause is CertificateException || e.cause is SSLException) {
-                    "badCertificate"
-                } else {
-                    "unknown"
+                if (call.isCanceled()) {
+                    return "cancel"
+                }
+                when (e) {
+                    is SSLException -> "badCertificate"
+                    is UnknownHostException,
+                    is ConnectException,
+                    is NoRouteToHostException,
+                    is SocketException,
+                    is EOFException,
+                    is StreamResetException,
+                    is ConnectionShutdownException,
+                    is ProtocolException,
+                    is UnknownServiceException -> "connectionError"
+                    else -> {
+                        if (hasCertificateOrSslCause(e)) {
+                            "badCertificate"
+                        } else {
+                            "unknown"
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun hasCertificateOrSslCause(root: Throwable): Boolean {
+        var current: Throwable? = root.cause
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_CHAIN_DEPTH) {
+            if (current is CertificateException || current is SSLException) {
+                return true
+            }
+            val next = current.cause
+            if (next === current) {
+                break
+            }
+            current = next
+            depth++
+        }
+        return false
     }
 
     /**
@@ -612,5 +705,6 @@ internal class OkHttpTurboHttpExecutor(
     companion object {
         private const val INITIAL_READ_CHUNK_SIZE = 8 * 1024
         private const val MAX_READ_CHUNK_SIZE = 64 * 1024
+        private const val MAX_CAUSE_CHAIN_DEPTH = 16
     }
 }

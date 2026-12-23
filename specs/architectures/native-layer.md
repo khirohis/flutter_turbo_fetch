@@ -5,7 +5,7 @@
 ## 1. 通信ブリッジ契約（Pigeon）
 
 - スキーマ定義・生成設定の正本は [`pigeons/messages.dart`](../../pigeons/messages.dart)。非同期 Host API により、結合済み生バイト配列（`Uint8List`）を 1 リクエスト 1 往復で返却する。
-- レスポンスヘッダは小文字キーの複数値リストで返却し（単一文字列も許容）、トレーラは通常ヘッダへ混入させない。チャネル返却前にキー・値および `statusMessage` が有効な UTF-8 かつ埋め込み NUL を含まないことを保証する。`statusMessage` はロケール非依存（英語固定または空文字 `""`）とし、OS ロケール依存フォールバックを用いない。
+- レスポンスヘッダは小文字キーの複数値リストで返却し（単一文字列も許容）、トレーラは通常ヘッダへ混入させない。チャネル返却前にキー・値および `statusMessage` が有効な UTF-8 かつ埋め込み NUL を含まないことを保証する。`statusMessage` は HTTP 応答の reason phrase、英語固定テキスト、または空文字 `""` とし、OS ロケール依存の翻訳フォールバックを用いない。
 - `allowBadCertificates` はローカル検証用（既定 `false`、Android Cronet 非サポート）。ネイティブ側クライアント設定への移行に伴い非推奨（`@Deprecated`・廃止予定）。
 - `cancelRequest(requestId)` は指定 `requestId` に一致する実行中リクエストを即座に中断する（未知・完了済み・空文字の `requestId` は no-op。全リクエスト一括破棄は Engine デタッチ時のシャットダウン、または Dart 側 `close(force: true)` による個別キャンセルで実行）。
 
@@ -21,7 +21,7 @@
 
 - **不可逆ステートマシン**: 全 OS で `TurboHttpExecutor` は `Active → ShuttingDown → Shutdown` の不可逆遷移とする（同一プラグインインスタンスの再アタッチが発生し得るプラットフォームでは、Plugin 層で新 `TurboHttpExecutor` へ切り替えて共有クライアントを引き継ぐ）。
 - **1 回限り完了保証（全経路）**: 非同期タスク開始前に同期的に管理表へ登録し、正常・エラー・キャンセル・シャットダウン・例外経路（未開始・キュー滞留中・スレッド起動／確保失敗含む）のすべてにおいて資源解放後にコールバックを **ちょうど 1 回** 呼び出す（シャットダウン中断は `cancel`、起動・確保失敗は `unknown`）。
-- **並行 `Shutdown()` 完了待機と再入安全性**: 並行呼び出しされたすべての `Shutdown()` は、進行中リクエストおよび内部ワーカー／イベントループの停止完了を待機してから復帰する（UAF 防止）。完了コールバックおよび構成フックは内部ロック外で呼び出し、コールバック・フック内からの再入でもデッドロックや自スレッド `join` を起こさない。
+- **並行 `Shutdown()` 完了待機と再入安全性**: 並行呼び出しされたすべての `Shutdown()` は、進行中リクエストおよび内部ワーカー／イベントループの停止完了を待機してから復帰する（UAF 防止；GC 管理ランタイムの Android Cronet のみ、進行中完了通知の待機後に native 終端完了を待って内部 Executor を非同期解放する）。完了コールバックおよび構成フックは内部ロック外で呼び出し、コールバック・フック内からの再入でもデッドロックや自スレッド `join` を起こさない。
 - **`requestId` 重複時の意味論**: 実行中に同一 `requestId` が重複投入された場合も全エントリを単一の管理構造で追跡し、`cancelRequest(requestId)` および `Shutdown()` の双方で一致する **全件** をキャンセルする（完了時は参照一致で自身のみ除去し、後続エントリを誤削除しない）。
 - **Engine デタッチ／Plugin 破棄時の解放**: 全 OS 共通で Host API 登録を解除（`null` / `nullptr` 設定）し、その Engine が発行した実行中リクエストを一括キャンセルする。通信クライアント本体の寿命（プロセス寿命の単一保持か、破棄時解放・自動復帰か）は各 OS の流儀に従う。
 
@@ -34,8 +34,8 @@
 - **URL**:
   - 非空、制御文字および空白（`<= 0x20` / `0x7F`）を禁止。
   - スキームは `http` / `https`（大小無視）のみ許容（`ws://` / `wss://` 等の暗黙変換も禁止）。
-  - ホスト必須。不正ホスト文字・不正 IPv4（例: `999.999.999.999`）・不正 IPv6 リテラル・空ポート（`http://host:/`）・範囲外ポート（`0` または `> 65535`）を拒否。
-  - **`userinfo`（authority 部の `@`）は全 OS で拒否（`connectionError`）**（認証は `Authorization` ヘッダを使用）。エラーメッセージへ `userinfo` を含む生 URL を出力しない。
+  - ホスト必須。不正ホスト文字・不正 IPv4（例: `999.999.999.999`、および省略形 `127.1`・単一整数・先行ゼロ `0177.0.0.1`・16 進 `0x7f.0.0.1` 等の代替表記含む）・不正 IPv6 リテラル・空ポート（`http://host:/`）・範囲外ポート（`0` または `> 65535`）を拒否。
+  - **`userinfo`（authority 部の `@`）は初期リクエスト URL の事前検証で全 OS 拒否（`connectionError`）**（認証は `Authorization` ヘッダを使用；リダイレクト先 `Location` の `userinfo` は §2.5 / §6 に従い OS 既定に委譲）。エラーメッセージへ `userinfo` を含む生 URL を出力しない。
   - **`#fragment` は全 OS で除去して送信**する。
 - **リクエストヘッダ**:
   - `null` キーまたは `null` 値のエントリはスキップ。
@@ -58,10 +58,10 @@
 
 ### 2.5 リダイレクト安全性・既定状態・構成フック境界
 
-- **リダイレクト共通保証と OS 委譲**: 追従時は非 `http` / `https` スキームへ追従しないこと（フェイルクローズ）、**`307` / `308` でのリクエストボディ再送**、および **非追従時の `3xx` 返却** を全 OS で保証する。非 `http` / `https` 追従停止時の返却形式（`connectionError` か元 `3xx` 返却か）・最大回数・HTTPS→HTTP ダウングレード・クロスオリジン `Authorization` 転送・`301`/`302`/`303` のメソッド書換細目は OS 標準既定に委ね、§6 差分表に明記する。
+- **リダイレクト共通保証と OS 委譲**: 追従時は非 `http` / `https` スキームへ追従しないこと（フェイルクローズ）、**`307` / `308` でのリクエストボディ再送**、および **非追従時の `3xx` 返却** を全 OS で保証する。非 `http` / `https` 追従停止時の返却形式（`connectionError` か元 `3xx` 返却か）・リダイレクト先 `userinfo` の扱い・最大回数・HTTPS→HTTP ダウングレード・クロスオリジン `Authorization` 転送・`301`/`302`/`303` のメソッド書換細目は OS 標準既定に委ね、§6 差分表に明記する。
 - **既定状態（ステートレス統一）**: 全 OS 既定で HTTP キャッシュ無効・**自動 Cookie 保存／送信無効**・暗黙認証ストア無効とし、プロキシのみ OS／環境既定に従う。
 - **構成フック境界と登録不可逆性**:
-  - 登録 API は初回クライアント／セッション生成成功でプロセス寿命の不可逆ロックへ遷移し、以後の再登録は失敗させる（生成失敗時は未ロックのまま再試行可能、途中入れ替え非サポート）。フック実行中からの再入登録もデッドロックせず不可逆エラーで拒否し、フック内からの再入生成もデッドロックさせない。
+  - 登録 API は初回クライアント／セッション生成成功でプロセス寿命の不可逆ロックへ遷移し、以後の再登録は失敗させる（生成失敗時は未ロックのまま再試行可能とし、同一初期化試行へ同時到達した並行リクエストにはその試行の失敗を共有返却して後続の新規リクエストから再試行可能とする；途中入れ替え非サポート）。フック実行中からの再入登録もデッドロックせず不可逆エラーで拒否し、フック内からの再入生成もデッドロックさせない。
   - プラグインがフック後に必ず再強制する不変条件（スキーム制限、非追従指定、明示タイムアウト、内部コールバック等）とホスト責務の境界を各 OS 仕様および公開 API に明記する。
 
 ## 3. 共通テストケース表
@@ -76,7 +76,7 @@
 | **HTTP メソッド** | `""`, `" GET"`, `"GET "`, `"G T"`, `"GET\r\n"`, `"G:T"`, `"G(T)"`, `"GÉ"` | `connectionError` | 前後空白トリムなし・厳密 `tchar` |
 | **HTTP メソッド（正常）** | `"get"`, `"CUSTOM-METHOD_1"` | 正常（大文字化） | 有効 `tchar` トークン |
 | **URL スキーム** | `""`, `"ftp://example.com"`, `"file:///etc/passwd"`, `"ws://example.com"`, `"wss://example.com"` | `connectionError` | `http`/`https` 以外の暗黙変換禁止含む |
-| **URL 構造・ホスト・ポート** | `"https://"`, `"https:///path"`, `"https://example.com:/"`, `"https://example.com:0/"`, `"https://example.com:65536/"`, `"https://999.999.999.999/"`, `"https://[not-ipv6]/"`, `"https://ex ample.com/"`, `"https://example.com/\r\n"` | `connectionError` | ホスト必須・不正 IPv4/IPv6・制御文字/SP 禁止・ポート `1..65535` |
+| **URL 構造・ホスト・ポート** | `"https://"`, `"https:///path"`, `"https://example.com:/"`, `"https://example.com:0/"`, `"https://example.com:65536/"`, `"https://999.999.999.999/"`, `"https://127.1/"`, `"https://0177.0.0.1/"`, `"https://0x7f.0.0.1/"`, `"https://[not-ipv6]/"`, `"https://ex ample.com/"`, `"https://example.com/\r\n"` | `connectionError` | ホスト必須・不正/代替 IPv4・不正 IPv6・制御文字/SP 禁止・ポート `1..65535` |
 | **URL `userinfo`** | `"https://user:pass@example.com/"`, `"https://user@example.com/"` | `connectionError` | 全 OS 拒否・エラー文への認証情報出力禁止 |
 | **URL `#fragment`（正常）** | `"https://example.com/a?b=1#sec"` | 正常（`#sec` 除去送信） | リクエストターゲットへ `#` 以降を含めない |
 | **ヘッダ名** | `""`, `"X Foo"`, `"X:Foo"`, `":path"`, `"X(Foo)"`, `"X\r\n"`, `"X-日本語"` | `connectionError` | 厳密 `tchar` のみ |
@@ -117,6 +117,8 @@
 
 **`maxResponseBytesExceeded` → 独自フェーズタイマー発火済み（採用 OS のみ） → `cancel` → OS／ライブラリ標準タイムアウト → 通信・証明書エラー → `unknown`（構成フック失敗・コールバック例外含む）**
 
+- キャンセル要求（`cancelRequest` / `Shutdown`）後は、OS／ライブラリ側のキャンセル完了通知到達前に届いた後続コールバック・リダイレクト追従・応答処理を進行させず、すでに確定済みの上位優先状態（`maxResponseBytesExceeded`・発火済み独自タイマー・確定済み非追従応答）を除き即座に `cancel` を優先確定する。
+
 > ※独自タイマー非採用 OS（OkHttp3 / WinHTTP）では `cancel` が標準タイムアウトより優先する。Darwin は一括完了型タスクのため、エラーなしの正常応答受領後に `maxResponseBytesExceeded` を評価する。
 
 ### 5.2 共通コード写像原則
@@ -136,12 +138,12 @@
 
 ## 6. プラットフォーム差分サマリー
 
-OS 固有の制約・既定挙動の差分一覧（全 OS 共通のステートレス既定＝キャッシュ・Cookie・認証ストア無効、および `307`/`308` ボディ再送保証は §2.5 参照）。
+OS 固有の制約・既定挙動の差分一覧（全 OS 共通のステートレス既定＝キャッシュ・Cookie・認証ストア無効、および `307`/`308` ボディ再送保証は §2.5 参照。リダイレクト先 `userinfo` の扱いは OS 既定委譲とし、Android Cronet のみ `connectionError` で遮断）。
 
 | プラットフォーム | リダイレクト差分（最大回数 / HTTPS→HTTP / `Authorization` / 非 HTTP/S 追従停止時 / 非追従・メソッド） | タイムアウト既定・構造制約 | 公開 API・再強制境界 | プロキシ既定 | クライアント寿命 / 上限検証 / ヘッダ制約 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Android (OkHttp3)** | 20 回 / 許可 / クロスオリジン除去 / 元 3xx 返却 / 非追従は 3xx 本文あり | `null` はベース既定（10s）継承。ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。派生でリダイレクト・明示タイムアウト・非推奨 TLS を再上書き | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時 `content-encoding` 除去 |
-| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / `connectionError` / **非追従は 3xx 空ボディ** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効）。ボディなし `connect` 有効時は `onResponseStarted` まで `connect` 担当（未指定時は `receive` 事前武装）、小ボディ供給完了後は `receive` 優先（`receive` 未指定時のみ `send` 維持） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時元ヘッダ残存あり |
+| **Android (OkHttp3)** | 20 回 / 許可 / クロスオリジン除去 / 元 3xx 返却 / 非追従は 3xx 本文あり | `null` はベース既定（10s）継承。ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。派生でリダイレクト・明示タイムアウト・`EventListener.Factory` 透過ラップ・非推奨 TLS を再上書き | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時 `content-encoding` 除去 |
+| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / `connectionError`（リダイレクト先 `userinfo` も `connectionError` 遮断） / **非追従は 3xx 空ボディ（第 1 段非評価）** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効）。ボディなし `connect` 未指定時は `receive` 事前武装、ボディあり `connect` 未指定時は `send`（未指定なら `receive`）事前武装、小ボディ供給完了後は `receive` 優先（`receive` 未指定時のみ `send` 維持） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時元ヘッダ残存あり |
 | **iOS / macOS (`URLSession`)** | 20 回 / 許可 / CFNetwork 既定 / 元 3xx 返却 / 非追従は 3xx 本文あり | 独自経過タイマー（正値のみ有効）＋ **OS 既定 60s（無制限化不可、>60s 時延長）**。ボディなし TTFB は `countOfBytesSent == 0` 制約あり | `FlutterTurboFetchPlugin.setSessionFactory`。`ephemeral` インプレース構成＋認証委譲（Session/デリゲート/スキーム制限を保護） | OS プロキシ | プロセス寿命 / 完了後に事後 2 段階検証 / **複数 `Set-Cookie` カンマ結合（CFNetwork 制約）** |
 | **Windows (`WinHTTP`)** | 10 回 / **ダウングレード禁止** / クロスオリジン未除去 / `connectionError` / 非追従は 3xx 本文あり | WinHTTP 標準（`null` は 60s/30s 継承、`<=0` は `0`=無制限）。`connect` は Resolve+Connect 双方適用、リダイレクト次ホップは `receiveTimeout` 合流 | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `SetRequestConfigurator`。フック後に `WINHTTP_DISABLE_COOKIES`・明示タイムアウト・非追従・非推奨 TLS を上書き | OS 自動プロキシ（既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 / 接続キャッシュ有界管理 |
 | **Linux (`libcurl`)** | 20 回 / 許可 / libcurl 既定（7.58+ 除去） / `connectionError` / 非追従は 3xx 本文あり（`PUT`/`PATCH`/`DELETE` の 303 は `CUSTOMREQUEST` 維持） | 接続＝経過（`<=0` は `0L` 明示無効）、送受信＝独自無通信アイドル（正値のみ有効） | `flutter_turbo_fetch_curl_set_request_configurator`。フック後にスキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・接続タイムアウト・内部コールバックを上書き（`CURLM*` 非露出） | 環境変数プロキシ | Plugin 破棄時解放 / ストリーム即時中断 / `HEADERFUNCTION` ステートでトレーラ分離 |

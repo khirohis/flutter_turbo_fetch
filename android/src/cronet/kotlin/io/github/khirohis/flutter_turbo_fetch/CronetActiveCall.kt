@@ -30,10 +30,12 @@ internal class CronetActiveCall(
     private val leasedBufferRef = AtomicReference<ByteBuffer?>()
     private val lifecycleLock = Any()
     private val timerLock = Any()
+    @Volatile
     private var cancelRequested = false
     private var starting = false
     private var started = false
     private var currentTimer: CronetTimerHandle? = null
+    private var timerGeneration: Long = 0L
     private var receiveWatchdogActive = false
 
     @Volatile
@@ -65,7 +67,6 @@ internal class CronetActiveCall(
             } else {
                 urlRequestRef.set(urlRequest)
                 starting = true
-                armConnectOrTtfbTimer(expectBodyUpload = hasInitialBody)
                 true
             }
         }
@@ -74,17 +75,28 @@ internal class CronetActiveCall(
             return
         }
 
-        // Register native lifecycle before urlRequest.start() so synchronous terminal callbacks
-        // can safely decrement the counter.
+        // Register native lifecycle before arming timers or starting urlRequest so an immediate
+        // timer fire + concurrent shutdown cannot shut down ownedCallbackExecutor before start().
         onNativeStarted()
+
+        synchronized(lifecycleLock) {
+            if (!completed.get() && !cancelRequested) {
+                armConnectOrTtfbTimer(expectBodyUpload = hasInitialBody)
+            }
+        }
 
         try {
             urlRequest.start()
         } catch (t: Throwable) {
-            synchronized(lifecycleLock) {
+            val canceled = synchronized(lifecycleLock) {
                 starting = false
+                cancelRequested
             }
-            failAndRelease("unknown", t.message ?: "Failed to start Cronet UrlRequest.")
+            if (canceled) {
+                failAndRelease("cancel", "Request was cancelled.")
+            } else {
+                failAndRelease("unknown", t.message ?: "Failed to start Cronet UrlRequest.")
+            }
             reportNativeTerminalOnce()
             return
         }
@@ -110,9 +122,17 @@ internal class CronetActiveCall(
         synchronized(timerLock) {
             currentTimer?.cancel()
             currentTimer = null
-            if (!completed.get() && delayMs != null && delayMs > 0L) {
+            val generation = ++timerGeneration
+            if (!completed.get() && !cancelRequested && delayMs != null && delayMs > 0L) {
                 receiveWatchdogActive = isReceiveWatchdog
-                currentTimer = timerScheduler.schedule(delayMs, onTimeout)
+                currentTimer = timerScheduler.schedule(delayMs) {
+                    val isCurrent = synchronized(timerLock) {
+                        !completed.get() && !cancelRequested && generation == timerGeneration
+                    }
+                    if (isCurrent) {
+                        onTimeout()
+                    }
+                }
             } else {
                 receiveWatchdogActive = false
             }
@@ -145,8 +165,20 @@ internal class CronetActiveCall(
             // Policy 3-A: bodyless request (or body-dropping redirect hop) with unset connectTimeout
             // arms receiveTimeout up-front to prevent indefinite TTFB hang.
             startReceiveWatchdog(forceRearm = true)
+            return
+        }
+        // S-6a: body request (including 307/308 body-preserving hop) with unset connectTimeout
+        // pre-arms sendTimeout (or receiveTimeout when sendTimeout is also unset) to prevent
+        // indefinite connect/TLS stall before TrackingUploadDataProvider.read() is invoked.
+        val sendMs = request.sendTimeoutMs
+        if (sendMs != null && sendMs > 0L) {
+            schedulePhaseTimer(
+                delayMs = sendMs,
+                errorCode = "sendTimeout",
+                message = "Request send timed out after ${sendMs}ms."
+            )
         } else {
-            cancelTimer()
+            startReceiveWatchdog(forceRearm = true)
         }
     }
 
@@ -235,8 +267,13 @@ internal class CronetActiveCall(
         urlRequest.cancel()
     }
 
-    private fun abortIfCompleted(urlRequest: UrlRequest): Boolean {
+    private fun abortIfCompletedOrCanceled(urlRequest: UrlRequest): Boolean {
         if (completed.get()) {
+            urlRequest.cancel()
+            return true
+        }
+        if (cancelRequested) {
+            failAndRelease("cancel", "Request was cancelled.")
             urlRequest.cancel()
             return true
         }
@@ -249,7 +286,7 @@ internal class CronetActiveCall(
             info: UrlResponseInfo,
             newLocationUrl: String
         ) {
-            if (abortIfCompleted(urlRequest)) {
+            if (abortIfCompletedOrCanceled(urlRequest)) {
                 return
             }
             try {
@@ -279,12 +316,16 @@ internal class CronetActiveCall(
                 }
             } catch (t: Throwable) {
                 releaseResources()
-                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to handle Cronet redirect.")
+                if (cancelRequested) {
+                    failAndCancel(urlRequest, "cancel", "Request was cancelled.")
+                } else {
+                    failAndCancel(urlRequest, "unknown", t.message ?: "Failed to handle Cronet redirect.")
+                }
             }
         }
 
         override fun onResponseStarted(urlRequest: UrlRequest, info: UrlResponseInfo) {
-            if (abortIfCompleted(urlRequest)) {
+            if (abortIfCompletedOrCanceled(urlRequest)) {
                 return
             }
             try {
@@ -316,7 +357,11 @@ internal class CronetActiveCall(
                 urlRequest.read(readBuffer)
             } catch (t: Throwable) {
                 releaseResources()
-                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to start reading Cronet response.")
+                if (cancelRequested) {
+                    failAndCancel(urlRequest, "cancel", "Request was cancelled.")
+                } else {
+                    failAndCancel(urlRequest, "unknown", t.message ?: "Failed to start reading Cronet response.")
+                }
             }
         }
 
@@ -325,7 +370,7 @@ internal class CronetActiveCall(
             info: UrlResponseInfo,
             byteBuffer: ByteBuffer
         ) {
-            if (abortIfCompleted(urlRequest)) {
+            if (abortIfCompletedOrCanceled(urlRequest)) {
                 return
             }
 
@@ -362,16 +407,32 @@ internal class CronetActiveCall(
                 urlRequest.read(byteBuffer)
             } catch (t: Throwable) {
                 releaseResources()
-                failAndCancel(urlRequest, "unknown", t.message ?: "Failed to process Cronet response chunk.")
+                if (cancelRequested) {
+                    failAndCancel(urlRequest, "cancel", "Request was cancelled.")
+                } else {
+                    failAndCancel(urlRequest, "unknown", t.message ?: "Failed to process Cronet response chunk.")
+                }
             }
         }
 
         override fun onSucceeded(urlRequest: UrlRequest, info: UrlResponseInfo) {
             try {
+                if (completed.get()) {
+                    releaseResources()
+                    return
+                }
+                if (cancelRequested) {
+                    failAndRelease("cancel", "Request was cancelled.")
+                    return
+                }
                 val bodyBytes = bodyAccumulator.toByteArray()
                 val headers = normalizeHeaders(info)
                 val statusMessage = TurboResponseUtils.sanitizePigeonText(info.httpStatusText)
                 releaseResources()
+                if (cancelRequested) {
+                    fail("cancel", "Request was cancelled.")
+                    return
+                }
                 finish(
                     TurboHttpResponse(
                         statusCode = info.httpStatusCode.toLong(),
@@ -381,7 +442,11 @@ internal class CronetActiveCall(
                     )
                 )
             } catch (t: Throwable) {
-                failAndRelease("unknown", t.message ?: "Failed to finalize Cronet response.")
+                if (cancelRequested) {
+                    failAndRelease("cancel", "Request was cancelled.")
+                } else {
+                    failAndRelease("unknown", t.message ?: "Failed to finalize Cronet response.")
+                }
             } finally {
                 reportNativeTerminalOnce()
             }
@@ -393,6 +458,14 @@ internal class CronetActiveCall(
             error: CronetException?
         ) {
             try {
+                if (completed.get()) {
+                    releaseResources()
+                    return
+                }
+                if (cancelRequested) {
+                    failAndRelease("cancel", "Request was cancelled.")
+                    return
+                }
                 val errorCode = if (error is NetworkException) {
                     CronetErrorClassifier.classify(error, phase)
                 } else {

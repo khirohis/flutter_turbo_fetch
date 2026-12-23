@@ -7,8 +7,8 @@
 - **ファクトリ公開 API（`FlutterTurboFetchPlugin.setSessionFactory` / `TurboURLSessionFactory` / `TurboSessionFactoryError`）**:
   - Swift 専用の静的 API `FlutterTurboFetchPlugin.setSessionFactory(_ factory: TurboURLSessionFactory?) throws` を提供する。ロック後・生成中再入時のエラー型は **`TurboSessionFactoryError.alreadyInitialized`** とする。
   - `TurboURLSessionFactory` は既定実装エクステンションを持つプロトコルとし、以下 2 メソッドのみを公開する（`URLSession` 本体・`TurboSessionTaskDelegate`・リダイレクトスキーム制限・`delegateQueue` は置換不可）：
-    - `configure(_ configuration: URLSessionConfiguration) throws`: 既定設定済み `ephemeral` 構成をインプレースで渡す（`.background` 差し替えによるクラッシュを構造的に防止）。生成ロック外で呼び出して再入デッドロックを防止し、キャッシュ・Cookie・プロキシ・TLS 等の構成変更自体はホスト責務とする。
-    - `handleAuthenticationChallenge(_ challenge: URLAuthenticationChallenge, for task: URLSessionTask, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)`: 認証チャレンジを委譲する（既定 `.performDefaultHandling`）。有界並列バックグラウンドキューから呼ばれるためスレッドセーフ実装前提とし、**全経路で `completionHandler` を 1 回のみ必ず呼び出す契約**とする（未呼出はタスクハング、二重呼出は `URLSession` 契約違反）。
+    - `configure(_ configuration: URLSessionConfiguration) throws`: 既定設定済み `ephemeral` 構成をインプレースで渡す（`.background` 差し替えによるクラッシュを構造的に防止）。生成ロック外で呼び出して再入デッドロック（`shutdown()` 再入含む）を防止し、キャッシュ・Cookie・プロキシ・TLS 等の構成変更自体はホスト責務とする。ホストが組み込んだ独自 `URLProtocol`（`URLSession` 内部スレッド）からプラグインのデタッチ／`shutdown()` を同期呼び出しすることは非サポート（完了待機による自己デッドロック回避はホスト責務）。
+    - `handleAuthenticationChallenge(_ challenge: URLAuthenticationChallenge, for task: URLSessionTask, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)`: 認証チャレンジを委譲する（既定 `.performDefaultHandling`）。有界並列バックグラウンドキューから呼ばれるためスレッドセーフ実装前提とし、**全経路で `completionHandler` を 1 回のみ必ず呼び出す契約**とする（未呼出はタスクハング、二重呼出は `URLSession` 契約違反）。本コールバック内からの同期デタッチ／`shutdown()` 呼び出しも非サポート（ホスト責務）。
 - **共有セッション管理（`TurboSessionManager`）**:
   - `ephemeral` 構成（キャッシュ・Cookie［`httpShouldSetCookies = false`, `httpCookieStorage = nil`］・認証ストア無効、OS プロキシ・メモリ内 TLS 維持）の単一共有 `URLSession` を初回リクエスト時に遅延生成し、**プロセス寿命の単一インスタンスとして共有保持**する（Engine デタッチ時に `invalidateAndCancel()` せず、他 Engine に影響を与えない）。
   - 完了コールバックは有界並列実行とし、HTTP/2 バースト時の Head-of-Line Blocking を防止する。
@@ -29,7 +29,7 @@
 
 | ネイティブエラー / 状態 | 共通エラーコード | 判定条件 |
 | :--- | :--- | :--- |
-| 正常応答受領後の `maxResponseBytes` 超過 | `maxResponseBytesExceeded` | **最優先（正常受領後）**: 完了時の 2 段階検証で上限超過 |
+| エラーなしの正常応答受領後（未キャンセル時）の `maxResponseBytes` 超過 | `maxResponseBytesExceeded` | **最優先（未キャンセル正常受領後）**: 完了時の 2 段階検証で上限超過 |
 | フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | エラー応答時に最優先（発火フェーズ別） |
 | `NSURLErrorCancelled` / シャットダウン済み要求 | `cancel` | キャンセル / デタッチ一括キャンセル / シャットダウン済み要求 |
 | `NSURLErrorTimedOut` | `connectionTimeout` | 送受信 0 バイト・応答未受信かつ接続タイムアウト有効 |
