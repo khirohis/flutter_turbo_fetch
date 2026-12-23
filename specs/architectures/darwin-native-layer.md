@@ -7,7 +7,7 @@
 - **ファクトリ公開 API（`FlutterTurboFetchPlugin.setSessionFactory` / `TurboURLSessionFactory` / `TurboSessionFactoryError`）**:
   - Swift 専用の静的 API `FlutterTurboFetchPlugin.setSessionFactory(_ factory: TurboURLSessionFactory?) throws` を提供する。ロック後・生成中再入時のエラー型は **`TurboSessionFactoryError.alreadyInitialized`** とする。
   - `TurboURLSessionFactory` は既定実装エクステンションを持つプロトコルとし、以下 2 メソッドのみを公開する（`URLSession` 本体・`TurboSessionTaskDelegate`・リダイレクトスキーム制限・`delegateQueue` は置換不可）：
-    - `configure(_ configuration: URLSessionConfiguration) throws`: 既定設定済み `ephemeral` 構成をインプレースで渡す（`.background` 差し替えによるクラッシュを構造的に防止）。生成ロック外で呼び出して再入デッドロックを防止し、キャッシュ・Cookie・プロキシ・TLS 等の構成変更自体はホスト責務とする。
+    - `configure(_ configuration: URLSessionConfiguration) throws`: 既定設定済み `ephemeral` 構成をインプレースで渡す（`.background` 差し替えによるクラッシュを構造的に防止）。生成ロック外で呼び出して再入デッドロック（`shutdown()` 再入含む）を防止し、キャッシュ・Cookie・プロキシ・TLS 等の構成変更自体はホスト責務とする。ホストが組み込んだ独自 `URLProtocol` や `handleAuthenticationChallenge`（`URLSession` 内部キュー／外部スレッド）からプラグインのデタッチ／`shutdown()` を同期呼び出しすることは非サポート（完了待機による自己デッドロック回避はホスト責務）。
     - `handleAuthenticationChallenge(_ challenge: URLAuthenticationChallenge, for task: URLSessionTask, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)`: 認証チャレンジを委譲する（既定 `.performDefaultHandling`）。有界並列バックグラウンドキューから呼ばれるためスレッドセーフ実装前提とし、**全経路で `completionHandler` を 1 回のみ必ず呼び出す契約**とする（未呼出はタスクハング、二重呼出は `URLSession` 契約違反）。
 - **共有セッション管理（`TurboSessionManager`）**:
   - `ephemeral` 構成（キャッシュ・Cookie［`httpShouldSetCookies = false`, `httpCookieStorage = nil`］・認証ストア無効、OS プロキシ・メモリ内 TLS 維持）の単一共有 `URLSession` を初回リクエスト時に遅延生成し、**プロセス寿命の単一インスタンスとして共有保持**する（Engine デタッチ時に `invalidateAndCancel()` せず、他 Engine に影響を与えない）。

@@ -10,14 +10,14 @@
   - `FlutterTurboFetchPlugin` はエンジン非依存の共通実行インターフェースのみに依存する。
 - **ファクトリ公開 API 固有契約**:
   - 選択されたエンジンビルド限定で、Kotlin / Java 双方から利用可能な静的登録 API を提供する（`Application.onCreate()` 等の初回通信前登録を前提）。
-  - 既定設定済み `Builder` を渡し、ホスト側でカスタマイズまたはアプリ既存共有インスタンスを返却できる。ロック後・生成中再入時のエラー型は **`IllegalStateException`** とする。
+  - 既定設定済み `Builder` を渡し、ホスト側でカスタマイズまたはアプリ既存共有インスタンスを返却できる。ロック後・生成中再入時のエラー型は **`IllegalStateException`** とする。構成フック（`OkHttpClientFactory` / `CronetEngineFactory`）実行中からの `shutdown()` 再入でもデッドロックを起こさない（`native-layer.md` §2.2 準拠）。
 - **プロセス寿命共有と再アタッチ復帰**:
   - クライアント／エンジン本体は初回リクエスト時に遅延生成し、**プロセス寿命の単一インスタンスとして共有保持**する（Engine デタッチ時に破棄しない）。
   - 同一 `FlutterTurboFetchPlugin` インスタンスが再アタッチ（`onAttachedToEngine`）された場合は、Plugin 層で新しい `TurboHttpExecutor` を生成して共有クライアント／エンジンを引き継ぐことで、Executor の不可逆契約を保ったまま再アタッチ復帰を保証する。
 
 ## 2. OkHttp3 固有仕様（既定）
 
-- **公開 API**: `FlutterTurboFetchOkHttp.setClientFactory` / `OkHttpClientFactory`。既定の HTTP/2・接続プール・同時実行設定を適用済みの `OkHttpClient.Builder` を渡す。
+- **公開 API**: `FlutterTurboFetchOkHttp.setClientFactory` / `OkHttpClientFactory`。既定の HTTP/2・接続プール・同時実行設定を適用済みの `OkHttpClient.Builder` を渡す。ホストが組み込んだカスタム `Interceptor` / `EventListener` 等（OkHttp 内部ワーカースレッド上で実行されるコード）からプラグインのデタッチ／`shutdown()` を同期呼び出しすることは非サポート（完了待機による自己デッドロック回避はホスト責務）。
 - **遅延生成と派生キャッシュ（`OkHttpClientManager`）**: 初回リクエスト時に遅延生成し、リクエスト固有設定（タイムアウト・リダイレクト・非推奨 `allowBadCertificates`）ごとの派生クライアントを有界キャッシュで共有再利用する（アイドル接続・スレッドは OkHttp 標準の自動回収に委ねる）。
 - **実行・読み出し（`OkHttpTurboHttpExecutor`）**:
   - OkHttp の `Request.Builder` は `ws://`/`wss://` 暗黙変換や一部文字を許容するため、構築前段で独自に共通事前検証を完結させる。
@@ -42,7 +42,8 @@
   - プラグインは Cronet API のみに依存し、プロバイダ導入（Play Services 版の事前インストール含む）はアプリ側責務とする。
   - 初回リクエスト時にバックグラウンド非ブロッキングで遅延生成する（ファクトリ実装は UI スレッド非依存）。複数同時到達時は生成を直列化し、失敗時は未生成のまま `unknown` を返却する。
 - **実行・固有制約（`CronetTurboHttpExecutor`）**:
-  - Engine 固有リソース（コールバック Executor・タイマー・有界 DirectByteBuffer プール）はシャットダウン時に全進行中コールバック完了を待って確実に解放し、不可逆 Executor 設計により `execute()` と `shutdown()` の Executor 競合・リークを構造的に排除する。
+  - Engine 固有リソース（コールバック Executor・タイマー・有界 DirectByteBuffer プール）はシャットダウン時に全進行中コールバック完了を待って確実に解放し、不可逆 Executor 設計により `execute()` と `shutdown()` の Executor 競合・リークを構造的に排除する。リクエスト開始時は native ライフサイクル登録（`inFlightNativeCallbacks` 計上）をタイマー武装より先に行い、開始直後のタイマー即発火と並行 `shutdown()` による Executor 解放・`urlRequest.start()` 間の競合を構造的に防止する。
+  - キャンセル要求（`cancelRequest` / `shutdown`）後は、`onCanceled` 到達前に配送された後続コールバック（`onRedirectReceived` / `onResponseStarted` / `onReadCompleted` / `onSucceeded` / `onFailed`）でも処理・リダイレクト追従を進行させず、すでに確定済みの最優先状態（`maxResponseBytesExceeded`・発火済みフェーズタイマー・非追従 3xx）を除き即座に `cancel` を確定・中断する。
   - 組み込みフェーズタイムアウトを持たないため、独自タイマー（発火時は外部コールバックへ依存せず即中断）とリダイレクト時の `CONNECTING` 再武装で制御する：
     - **接続・ヘッダ待機**: `connectTimeoutMs > 0` 指定時は `connectionTimeout` を武装する（ボディなし時は `onResponseStarted` まで接続完了通知がない Cronet 制約により `connectTimeoutMs` が担当）。`connectTimeoutMs` 未指定（`null`/`<= 0`）かつボディなし（`301`/`302`/`303` 等でボディが消えるリダイレクト次ホップ含む）の場合は `receiveTimeoutMs > 0` を事前武装し、TTFB 待ちの無期限ハングを防ぐ。
     - **ボディ送信**: 複数チャンク送信中（`offset < size`）は `sendTimeoutMs > 0` を武装する。全バイト供給完了（`offset >= size`、1 チャンク未満の小ボディ含む）後は、`receiveTimeoutMs > 0` があれば `RECEIVING`（`receiveTimeout`）へ移行して TTFB 待ちの誤切断を防ぎ、`receiveTimeoutMs` 未指定時のみ `sendTimeoutMs > 0` を武装・維持して送信詰まりの無期限ハングを防ぐ。
@@ -56,7 +57,7 @@
 | :--- | :--- | :--- |
 | `maxResponseBytes` 上限超過 | `maxResponseBytesExceeded` | **最優先**: ヘッダまたは受信中の上限超過による即時中断 |
 | フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発火フェーズに応じた分類 |
-| キャンセル完了（上記・非追従リダイレクト以外） | `cancel` | キャンセル / デタッチ一括キャンセル / シャットダウン済み要求 |
+| キャンセル要求・キャンセル完了（上記・非追従リダイレクト確定済み以外） | `cancel` | キャンセル / デタッチ一括キャンセル / シャットダウン済み要求（`onCanceled` 到達前の後続コールバック抑止含む） |
 | `NetworkException.ERROR_CONNECTION_TIMED_OUT` | `connectionTimeout` | TCP / TLS 接続タイムアウト |
 | `NetworkException.ERROR_TIMED_OUT` | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | 発生フェーズに応じて分類 |
 | `NetworkException`（証明書・TLS 検証エラー帯） | `badCertificate` | Chromium ネットワーク層の証明書・TLS エラー |

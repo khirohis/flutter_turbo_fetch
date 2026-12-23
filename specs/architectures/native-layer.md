@@ -117,6 +117,8 @@
 
 **`maxResponseBytesExceeded` → 独自フェーズタイマー発火済み（採用 OS のみ） → `cancel` → OS／ライブラリ標準タイムアウト → 通信・証明書エラー → `unknown`（構成フック失敗・コールバック例外含む）**
 
+- キャンセル要求（`cancelRequest` / `Shutdown`）後は、OS／ライブラリ側のキャンセル完了通知到達前に届いた後続コールバック・リダイレクト追従・応答処理を進行させず、すでに確定済みの上位優先状態（`maxResponseBytesExceeded`・発火済み独自タイマー・確定済み非追従応答）を除き即座に `cancel` を優先確定する。
+
 > ※独自タイマー非採用 OS（OkHttp3 / WinHTTP）では `cancel` が標準タイムアウトより優先する。Darwin は一括完了型タスクのため、エラーなしの正常応答受領後に `maxResponseBytesExceeded` を評価する。
 
 ### 5.2 共通コード写像原則

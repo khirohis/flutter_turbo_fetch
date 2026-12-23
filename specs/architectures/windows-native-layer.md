@@ -17,7 +17,7 @@
 ## 2. ライフサイクルと実行層固有仕様（`FlutterTurboFetchPlugin` / `TurboHttpExecutor` / `WinHttpTransport`）
 
 - **破棄時解放とスレッドプール安全性**:
-  - `~FlutterTurboFetchPlugin()` では `TurboFetchHostApi::SetUp(messenger, nullptr)` による Host API 登録解除および不可逆シャットダウンを必ず実行する。
+  - `~FlutterTurboFetchPlugin()` では `TurboFetchHostApi::SetUp(messenger, nullptr)` による Host API 登録解除および不可逆シャットダウンを必ず実行する。完了コールバックおよび構成フック（`SessionConfigurator` / `RequestConfigurator`）を含むスレッドプールワーカースレッド上からの再入 `Shutdown()` で自スレッド待機（デッドロック）を起こさない。
   - Win32 スレッドプールのクリーンアップで未開始・キュー滞留中タスク（`WorkTask`）が破棄されても、リークさせず全件へ `cancel` コールバックを 1 回呼び出す。
   - キャンセル時のハンドル中断では、閉鎖済み `HINTERNET` の再利用（ABA / Use-After-Close）を防止する排他・生存管理を行う。
 - **構成順序・307/308 再送・タイムアウト制約・直接読み出し**:
