@@ -959,7 +959,9 @@ TURBO_TEST(
       }
     }
     if (o->set_custom_receive_response_timeout) {
-      DWORD resp_timeout = 12345;
+      // Must be >= session default RECEIVE_TIMEOUT (30000ms) or WinHTTP clamps
+      // RECEIVE_RESPONSE_TIMEOUT up to RECEIVE_TIMEOUT.
+      DWORD resp_timeout = 45000;
       if (!WinHttpSetOption(request_handle,
                             WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
                             &resp_timeout, sizeof(resp_timeout))) {
@@ -1012,7 +1014,7 @@ TURBO_TEST(
     ASSERT_TRUE(QueryDwordOption(
         raw_req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &receive_resp_ms));
     ASSERT_EQ(static_cast<DWORD>(5555), receive_ms);
-    ASSERT_EQ(static_cast<DWORD>(12345), receive_resp_ms);
+    ASSERT_EQ(static_cast<DWORD>(45000), receive_resp_ms);
   }
 
   // Case 2: RequestConfigurator can override autologon policy back to MEDIUM.

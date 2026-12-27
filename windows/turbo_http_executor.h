@@ -3,13 +3,16 @@
 
 #include <windows.h>
 
+#include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "messages.g.h"
 #include "winhttp_helpers.h"
@@ -76,10 +79,15 @@ class TurboHttpExecutor {
   WinThreadPool thread_pool_;
 
   mutable std::mutex mutex_;
-  std::unordered_map<std::string, std::shared_ptr<RequestContext>>
+  std::condition_variable shutdown_cv_;
+  std::unordered_map<std::string, std::vector<std::shared_ptr<RequestContext>>>
       active_requests_;
   std::unordered_set<std::shared_ptr<RequestContext>> in_flight_contexts_;
+  std::unordered_set<std::thread::id> active_worker_threads_;
+  size_t in_flight_tasks_ = 0;
   bool is_shutdown_ = false;
+  bool teardown_started_ = false;
+  bool teardown_done_ = false;
 };
 
 }  // namespace flutter_turbo_fetch

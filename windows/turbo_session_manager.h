@@ -4,13 +4,16 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace flutter_turbo_fetch {
 
@@ -39,18 +42,20 @@ class TurboSessionManager {
 
   // Acquires the shared synchronous WinHTTP session handle configured with
   // HTTP/2 multiplexing and OS default connection limits.
+  // Concurrent callers share a single-flight initialization attempt; the
+  // registered SessionConfigurator runs outside the internal mutex.
   // Automatically recreates the session if previously shut down.
-  // If the registered session configurator fails, populates
-  // out_configurator_error (when non-null) and returns nullptr.
-  HINTERNET AcquireSession(std::string* out_configurator_error = nullptr);
+  HINTERNET AcquireSession(std::string* out_configurator_error = nullptr,
+                           DWORD* out_win32_error = nullptr);
 
-  // Acquires a cached WinHttpConnect handle for the given (host, port) origin,
-  // creating and caching a new one if absent. Returns nullptr on failure
-  // (preserving GetLastError() unless out_configurator_error is populated).
+  // Acquires a cached WinHttpConnect handle for the given (host, port) origin
+  // (ASCII hostname case-normalized), creating and caching a new one if absent.
+  // Populates out_configurator_error or out_win32_error on failure.
   std::shared_ptr<ScopedWinHttpHandle> AcquireConnection(
       std::wstring_view host,
       INTERNET_PORT port,
-      std::string* out_configurator_error = nullptr);
+      std::string* out_configurator_error = nullptr,
+      DWORD* out_win32_error = nullptr);
 
   // Closes cached connection handles and the shared WinHTTP session handle.
   void Shutdown();
@@ -93,10 +98,26 @@ class TurboSessionManager {
     }
   };
 
-  HINTERNET EnsureSessionLocked(std::string* out_configurator_error);
+  struct InitResult {
+    bool succeeded = false;
+    DWORD win32_error = ERROR_SUCCESS;
+    std::string configurator_error;
+  };
+
+  static std::wstring NormalizeAsciiHostLower(std::wstring_view host);
+
+  HINTERNET EnsureSession(std::string* out_configurator_error,
+                          DWORD* out_win32_error);
 
   mutable std::mutex mutex_;
+  std::condition_variable init_cv_;
   HINTERNET session_handle_ = nullptr;
+  bool init_in_progress_ = false;
+  std::thread::id init_thread_id_{};
+  uint64_t init_generation_ = 0;
+  uint64_t shutdown_epoch_ = 0;
+  InitResult last_init_result_{};
+
   std::map<ConnectionKey,
            std::shared_ptr<ScopedWinHttpHandle>,
            ConnectionKeyLess>

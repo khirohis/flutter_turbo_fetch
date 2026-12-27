@@ -1506,15 +1506,16 @@ TURBO_TEST(
 
   // 5. URL userinfo must be rejected without leaking raw URL/credentials.
   const std::vector<std::string> userinfo_urls = {
-      "https://user:secretpass@example.com/path",
-      "https://user@example.com/path",
+      "https://alice:secretpass@example.com/path",
+      "https://alice@example.com/path",
   };
   for (const auto& u : userinfo_urls) {
     err.clear();
     ASSERT_FALSE(
         ValidateWinHttpRequest(CreateRequest("req-ui", u), &validated, &err));
-    ASSERT_TRUE(err.find("user") == std::string::npos);
+    ASSERT_TRUE(err.find("alice") == std::string::npos);
     ASSERT_TRUE(err.find("secretpass") == std::string::npos);
+    ASSERT_TRUE(err.find("@") == std::string::npos);
   }
 
   // 6. URL #fragment must be stripped from path_and_query.

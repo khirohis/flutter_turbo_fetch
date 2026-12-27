@@ -28,7 +28,9 @@ typedef enum TurboWinHttpStatus {
 
 // Read-only metadata passed to TurboWinHttpRequestConfigurator before sending
 // each request. All string pointers are null-terminated UTF-16 views valid only
-// for the duration of the callback invocation.
+// for the duration of the callback invocation. |host| keeps brackets for IPv6
+// literals (e.g., "[::1]"), |method| is ASCII-uppercased, and |path_and_query|
+// has any "#fragment" stripped (defaulting to "/" when the path is empty).
 typedef struct TurboWinHttpRequestInfo {
   size_t struct_size;
   const wchar_t* host;
@@ -46,10 +48,14 @@ typedef bool (*TurboWinHttpSessionConfigurator)(
     TurboWinHttpHandle session_handle,
     void* user_data);
 
-// Invoked for each request handle before WinHttpSendRequest and before plugin
-// per-request constraints (explicit timeouts, followRedirects=false, deprecated
-// allowBadCertificates=true) are applied. Must be thread-safe and must not
-// close request_handle or throw C++ exceptions.
+// Invoked for each request handle after default stateless autologon policy
+// (WINHTTP_OPTION_AUTOLOGON_POLICY = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+// which the configurator may override) is applied, and before WinHttpSendRequest
+// and mandatory plugin per-request constraints (WINHTTP_DISABLE_COOKIES,
+// explicit per-phase timeouts via WINHTTP_OPTION_{RESOLVE,CONNECT,SEND,RECEIVE}_TIMEOUT
+// while leaving WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT untouched,
+// followRedirects=false, and deprecated allowBadCertificates=true) are applied.
+// Must be thread-safe and must not close request_handle or throw C++ exceptions.
 // Return true on success, or false to abort the request with an "unknown" error.
 typedef bool (*TurboWinHttpRequestConfigurator)(
     TurboWinHttpHandle request_handle,
