@@ -12,8 +12,10 @@ namespace flutter_turbo_fetch {
 // static
 void FlutterTurboFetchPlugin::RegisterWithRegistrar(
     flutter::PluginRegistrarWindows* registrar) {
-  auto plugin = std::make_unique<FlutterTurboFetchPlugin>();
-  TurboFetchHostApi::SetUp(registrar->messenger(), plugin.get());
+  flutter::BinaryMessenger* messenger = registrar->messenger();
+  auto plugin = std::make_unique<FlutterTurboFetchPlugin>(
+      std::make_unique<TurboHttpExecutor>(), messenger);
+  TurboFetchHostApi::SetUp(messenger, plugin.get());
   registrar->AddPlugin(std::move(plugin));
 }
 
@@ -21,10 +23,14 @@ FlutterTurboFetchPlugin::FlutterTurboFetchPlugin()
     : executor_(std::make_unique<TurboHttpExecutor>()) {}
 
 FlutterTurboFetchPlugin::FlutterTurboFetchPlugin(
-    std::unique_ptr<TurboHttpExecutor> executor)
-    : executor_(std::move(executor)) {}
+    std::unique_ptr<TurboHttpExecutor> executor,
+    flutter::BinaryMessenger* messenger)
+    : executor_(std::move(executor)), messenger_(messenger) {}
 
 FlutterTurboFetchPlugin::~FlutterTurboFetchPlugin() {
+  if (messenger_ != nullptr) {
+    TurboFetchHostApi::SetUp(messenger_, nullptr);
+  }
   if (executor_) {
     executor_->Shutdown();
   }
@@ -46,4 +52,3 @@ std::optional<FlutterError> FlutterTurboFetchPlugin::CancelRequest(
 }
 
 }  // namespace flutter_turbo_fetch
-

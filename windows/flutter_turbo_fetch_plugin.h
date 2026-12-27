@@ -1,6 +1,7 @@
 #ifndef FLUTTER_PLUGIN_FLUTTER_TURBO_FETCH_PLUGIN_H_
 #define FLUTTER_PLUGIN_FLUTTER_TURBO_FETCH_PLUGIN_H_
 
+#include <flutter/binary_messenger.h>
 #include <flutter/plugin_registrar_windows.h>
 
 #include <functional>
@@ -19,7 +20,9 @@ class FlutterTurboFetchPlugin : public flutter::Plugin,
   static void RegisterWithRegistrar(flutter::PluginRegistrarWindows* registrar);
 
   FlutterTurboFetchPlugin();
-  explicit FlutterTurboFetchPlugin(std::unique_ptr<TurboHttpExecutor> executor);
+  explicit FlutterTurboFetchPlugin(
+      std::unique_ptr<TurboHttpExecutor> executor,
+      flutter::BinaryMessenger* messenger = nullptr);
 
   ~FlutterTurboFetchPlugin() override;
 
@@ -36,9 +39,9 @@ class FlutterTurboFetchPlugin : public flutter::Plugin,
 
  private:
   std::unique_ptr<TurboHttpExecutor> executor_;
+  flutter::BinaryMessenger* messenger_ = nullptr;
 };
 
 }  // namespace flutter_turbo_fetch
 
 #endif  // FLUTTER_PLUGIN_FLUTTER_TURBO_FETCH_PLUGIN_H_
-

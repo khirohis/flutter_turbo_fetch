@@ -21,31 +21,74 @@ namespace flutter_turbo_fetch {
 struct RequestContext {
   std::mutex handle_mutex;
   HINTERNET h_request = nullptr;
+  int active_calls = 0;
   std::atomic<bool> is_cancelled{false};
 
   bool SetRequestHandle(HINTERNET handle) {
-    std::lock_guard<std::mutex> lock(handle_mutex);
-    if (is_cancelled.load()) {
+    bool rejected = false;
+    {
+      std::lock_guard<std::mutex> lock(handle_mutex);
+      if (is_cancelled.load()) {
+        rejected = true;
+      } else {
+        h_request = handle;
+      }
+    }
+    if (rejected) {
       if (handle != nullptr) {
         WinHttpCloseHandle(handle);
       }
       return false;
     }
-    h_request = handle;
+    return true;
+  }
+
+  template <typename Fn>
+  bool WithRequestHandle(Fn&& fn) {
+    HINTERNET handle = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(handle_mutex);
+      if (is_cancelled.load() || h_request == nullptr) {
+        return false;
+      }
+      handle = h_request;
+      ++active_calls;
+    }
+    struct ActiveCallGuard {
+      RequestContext* ctx;
+      ~ActiveCallGuard() {
+        std::lock_guard<std::mutex> lock(ctx->handle_mutex);
+        --ctx->active_calls;
+      }
+    } guard{this};
+
+    fn(handle);
     return true;
   }
 
   void CloseRequestHandle() {
-    std::lock_guard<std::mutex> lock(handle_mutex);
-    if (h_request != nullptr) {
-      WinHttpCloseHandle(h_request);
+    HINTERNET to_close = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(handle_mutex);
+      to_close = h_request;
       h_request = nullptr;
+    }
+    if (to_close != nullptr) {
+      WinHttpCloseHandle(to_close);
     }
   }
 
   void Cancel() {
-    is_cancelled = true;
-    CloseRequestHandle();
+    HINTERNET to_close = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(handle_mutex);
+      is_cancelled.store(true);
+      to_close = h_request;
+      h_request = nullptr;
+    }
+    if (to_close != nullptr) {
+      WinHttpCloseHandle(to_close);
+    }
   }
 };
 
@@ -99,10 +142,10 @@ class WinHttpTransport {
       const RequestContext& ctx,
       const ReadDataFn& read_fn);
 
-  // Applies the registered request configurator followed by mandatory plugin
-  // request constraints (explicit per-phase timeouts, followRedirects=false,
-  // deprecated allowBadCertificates=true) to raw_request before handle
-  // registration and sending.
+  // Applies default stateless autologon policy, the registered request
+  // configurator, and mandatory plugin request constraints (cookie disable,
+  // explicit per-phase timeouts, followRedirects=false, deprecated
+  // allowBadCertificates=true) to raw_request before handle registration.
   static ConfigureRequestOutcome PrepareRequestHandle(
       HINTERNET raw_request,
       const ValidatedWinHttpRequest& request,

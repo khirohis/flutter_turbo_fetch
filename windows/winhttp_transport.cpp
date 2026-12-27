@@ -15,9 +15,10 @@ namespace {
 
 constexpr DWORD kInitialUnknownBodyBytes = 8 * 1024;
 constexpr DWORD kReadBufferSizeBytes = 64 * 1024;
-constexpr int64_t kMaxPreallocBytes = 64 * 1024 * 1024;
+constexpr int64_t kMaxInitialReserveBytes = kReadBufferSizeBytes;
 constexpr size_t kStatusTextStackChars = 64;
 constexpr size_t kRawHeadersStackChars = 2048;
+constexpr int kMaxResendAttempts = 10;
 
 LPCWSTR ResolveMethodWide(std::string_view method,
                           std::wstring* custom_storage) {
@@ -146,7 +147,16 @@ ConfigureRequestOutcome WinHttpTransport::PrepareRequestHandle(
     LPCWSTR method_w) {
   ConfigureRequestOutcome outcome;
 
-  // 1. Run registered per-request configurator before enforcing mandatory
+  // 1. Apply stateless default autologon policy BEFORE the request configurator
+  //    so ambient Windows intranet credentials are not sent implicitly unless
+  //    the host explicitly opts in via RequestConfigurator.
+  if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_AUTOLOGON_POLICY,
+                             WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
+                             "WinHttpSetOption (autologon policy)", &outcome)) {
+    return outcome;
+  }
+
+  // 2. Run registered per-request configurator before enforcing mandatory
   //    plugin per-request constraints.
   const auto req_entry = WinHttpConfiguratorRegistry::GetRequestConfigurator();
   if (req_entry.fn != nullptr) {
@@ -183,8 +193,21 @@ ConfigureRequestOutcome WinHttpTransport::PrepareRequestHandle(
     }
   }
 
-  // 2. Override only timeout phases explicitly specified on the Dio request
+  // 3. Enforce stateless cookie handling (and non-redirect when requested).
+  DWORD disable_features = WINHTTP_DISABLE_COOKIES;
+  if (!request.follow_redirects) {
+    disable_features |= WINHTTP_DISABLE_REDIRECTS;
+  }
+  if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_DISABLE_FEATURE,
+                             disable_features,
+                             "WinHttpSetOption (disable features)", &outcome)) {
+    return outcome;
+  }
+
+  // 4. Override only timeout phases explicitly specified on the Dio request
   //    so unset phases inherit session-level defaults.
+  //    WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT (header total deadline, default
+  //    90s) is intentionally left to OS defaults / configurator hooks.
   if (request.connect_timeout_ms.has_value()) {
     const DWORD connect_ms =
         ClampTimeoutMsToDword(*request.connect_timeout_ms);
@@ -218,15 +241,6 @@ ConfigureRequestOutcome WinHttpTransport::PrepareRequestHandle(
     }
   }
 
-  if (!request.follow_redirects) {
-    if (!SetRequestDwordOption(raw_request, WINHTTP_OPTION_DISABLE_FEATURE,
-                               WINHTTP_DISABLE_REDIRECTS,
-                               "WinHttpSetOption (disable redirects)",
-                               &outcome)) {
-      return outcome;
-    }
-  }
-
   if (request.allow_bad_certificates && request.parsed_url.is_https) {
     const DWORD sec_flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
                             SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
@@ -248,16 +262,30 @@ void WinHttpTransport::Shutdown() { session_manager_.Shutdown(); }
 TurboHttpResponse WinHttpTransport::Execute(
     const ValidatedWinHttpRequest& request,
     RequestContext& ctx) {
+  // Check cancellation BEFORE acquiring session/connection so pre-cancelled
+  // requests do not trigger SessionConfigurator or lock registration.
+  if (ctx.is_cancelled.load()) {
+    return MakeCancelResponse();
+  }
+
   std::string session_configurator_error;
+  DWORD connect_win32_error = ERROR_SUCCESS;
   auto h_connect = session_manager_.AcquireConnection(
       request.parsed_url.host, request.parsed_url.port,
-      &session_configurator_error);
+      &session_configurator_error, &connect_win32_error);
   if (h_connect == nullptr || h_connect->handle == nullptr) {
+    if (ctx.is_cancelled.load()) {
+      return MakeCancelResponse();
+    }
     if (!session_configurator_error.empty()) {
       return MakeErrorResponse("unknown", session_configurator_error);
     }
     return MakeWinHttpError(ctx, RequestPhase::kConnecting, "WinHttpConnect",
-                            GetLastError());
+                            connect_win32_error);
+  }
+
+  if (ctx.is_cancelled.load()) {
+    return MakeCancelResponse();
   }
 
   std::wstring custom_method_w;
@@ -284,6 +312,9 @@ TurboHttpResponse WinHttpTransport::Execute(
       PrepareRequestHandle(raw_request, request, method_w);
   if (!prep.ok) {
     WinHttpCloseHandle(raw_request);
+    if (ctx.is_cancelled.load()) {
+      return MakeCancelResponse();
+    }
     if (prep.configurator_failed) {
       return MakeErrorResponse("unknown", prep.error_message);
     }
@@ -294,95 +325,167 @@ TurboHttpResponse WinHttpTransport::Execute(
   if (!ctx.SetRequestHandle(raw_request)) {
     return MakeCancelResponse();
   }
+  // Never reference raw_request directly after registration; all WinHTTP calls
+  // borrow the handle through ctx.WithRequestHandle to prevent ABA/UAC.
+  raw_request = nullptr;
 
   const DWORD total_body_len =
       request.body.has_value() ? static_cast<DWORD>(request.body->size()) : 0;
 
-  // Phase 1: Connect & send request headers
-  if (ctx.is_cancelled.load()) {
-    return MakeCancelResponse();
-  }
+  // Send -> WriteBody -> ReceiveResponse loop supporting 307/308 body resend
+  // via ERROR_WINHTTP_RESEND_REQUEST.
   RequestPhase phase = RequestPhase::kConnecting;
-  LPCWSTR headers_ptr = request.formatted_headers.empty()
-                            ? WINHTTP_NO_ADDITIONAL_HEADERS
-                            : request.formatted_headers.c_str();
-  if (!WinHttpSendRequest(raw_request, headers_ptr,
-                          static_cast<DWORD>(request.formatted_headers.size()),
-                          WINHTTP_NO_REQUEST_DATA, 0, total_body_len, 0)) {
-    return MakeWinHttpError(ctx, phase, "WinHttpSendRequest", GetLastError());
-  }
-
-  // Phase 2: Send request body (handling partial writes safely)
-  if (total_body_len > 0) {
-    phase = RequestPhase::kSendingBody;
-    DWORD write_err = ERROR_SUCCESS;
-    if (!WriteAllRequestBody(
-            *request.body, ctx,
-            [raw_request, &write_err](const uint8_t* data, DWORD len,
-                                      DWORD* bytes_written) -> bool {
-              if (!WinHttpWriteData(raw_request, data, len, bytes_written)) {
-                write_err = GetLastError();
-                return false;
-              }
-              return true;
-            },
-            &write_err)) {
-      return MakeWinHttpError(ctx, phase, "WinHttpWriteData", write_err);
+  for (int attempt = 0;; ++attempt) {
+    // Phase 1: Connect & send request headers
+    phase = RequestPhase::kConnecting;
+    const LPCWSTR headers_ptr =
+        (attempt == 0 && !request.formatted_headers.empty())
+            ? request.formatted_headers.c_str()
+            : WINHTTP_NO_ADDITIONAL_HEADERS;
+    const DWORD headers_len =
+        (attempt == 0) ? static_cast<DWORD>(request.formatted_headers.size())
+                       : 0;
+    BOOL send_ok = FALSE;
+    DWORD send_err = ERROR_SUCCESS;
+    if (!ctx.WithRequestHandle([&](HINTERNET h) {
+          send_ok = WinHttpSendRequest(h, headers_ptr, headers_len,
+                                       WINHTTP_NO_REQUEST_DATA, 0,
+                                       total_body_len, 0);
+          if (!send_ok) {
+            send_err = GetLastError();
+          }
+        })) {
+      return MakeCancelResponse();
     }
-  }
+    if (!send_ok) {
+      return MakeWinHttpError(ctx, phase, "WinHttpSendRequest", send_err);
+    }
 
-  // Phase 3: Receive response headers
-  if (ctx.is_cancelled.load()) {
-    return MakeCancelResponse();
-  }
-  phase = RequestPhase::kReceiving;
-  if (!WinHttpReceiveResponse(raw_request, nullptr)) {
-    return MakeWinHttpError(ctx, phase, "WinHttpReceiveResponse",
-                            GetLastError());
+    // Phase 2: Send request body (handling partial writes safely)
+    if (total_body_len > 0) {
+      phase = RequestPhase::kSendingBody;
+      DWORD write_err = ERROR_SUCCESS;
+      if (!WriteAllRequestBody(
+              *request.body, ctx,
+              [&ctx, &write_err](const uint8_t* data, DWORD len,
+                                 DWORD* bytes_written) -> bool {
+                BOOL write_ok = FALSE;
+                if (!ctx.WithRequestHandle([&](HINTERNET h) {
+                      write_ok = WinHttpWriteData(h, data, len, bytes_written);
+                      if (!write_ok) {
+                        write_err = GetLastError();
+                      }
+                    })) {
+                  write_err = ERROR_WINHTTP_OPERATION_CANCELLED;
+                  return false;
+                }
+                return write_ok != FALSE;
+              },
+              &write_err)) {
+        return MakeWinHttpError(ctx, phase, "WinHttpWriteData", write_err);
+      }
+    }
+
+    // Phase 3: Receive response headers
+    phase = RequestPhase::kReceiving;
+    BOOL recv_ok = FALSE;
+    DWORD recv_err = ERROR_SUCCESS;
+    if (!ctx.WithRequestHandle([&](HINTERNET h) {
+          recv_ok = WinHttpReceiveResponse(h, nullptr);
+          if (!recv_ok) {
+            recv_err = GetLastError();
+          }
+        })) {
+      return MakeCancelResponse();
+    }
+    if (recv_ok) {
+      break;
+    }
+    if (recv_err == ERROR_WINHTTP_RESEND_REQUEST && !ctx.is_cancelled.load() &&
+        attempt < kMaxResendAttempts) {
+      continue;
+    }
+    return MakeWinHttpError(ctx, phase, "WinHttpReceiveResponse", recv_err);
   }
 
   DWORD status_code = 0;
   DWORD status_code_size = sizeof(status_code);
-  if (!WinHttpQueryHeaders(
-          raw_request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-          WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_code_size,
-          WINHTTP_NO_HEADER_INDEX)) {
+  BOOL status_ok = FALSE;
+  DWORD status_err = ERROR_SUCCESS;
+  if (!ctx.WithRequestHandle([&](HINTERNET h) {
+        status_ok = WinHttpQueryHeaders(
+            h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_code_size,
+            WINHTTP_NO_HEADER_INDEX);
+        if (!status_ok) {
+          status_err = GetLastError();
+        }
+      })) {
+    return MakeCancelResponse();
+  }
+  if (!status_ok) {
     return MakeWinHttpError(ctx, phase, "WinHttpQueryHeaders (status code)",
-                            GetLastError());
+                            status_err);
   }
 
   wchar_t status_text_stack[kStatusTextStackChars];
   std::wstring status_text_heap;
-  const std::string status_message = WideToUtf8(QueryWinHttpHeaderString(
-      raw_request, WINHTTP_QUERY_STATUS_TEXT, status_text_stack,
-      static_cast<DWORD>(sizeof(status_text_stack)), &status_text_heap));
+  std::string status_message;
+  if (!ctx.WithRequestHandle([&](HINTERNET h) {
+        status_message = WideToUtf8(QueryWinHttpHeaderString(
+            h, WINHTTP_QUERY_STATUS_TEXT, status_text_stack,
+            static_cast<DWORD>(sizeof(status_text_stack)), &status_text_heap));
+      })) {
+    return MakeCancelResponse();
+  }
 
   wchar_t raw_headers_stack[kRawHeadersStackChars];
   std::wstring raw_headers_heap;
   DWORD headers_err = ERROR_SUCCESS;
-  const std::wstring_view raw_headers_view = QueryWinHttpHeaderString(
-      raw_request, WINHTTP_QUERY_RAW_HEADERS_CRLF, raw_headers_stack,
-      static_cast<DWORD>(sizeof(raw_headers_stack)), &raw_headers_heap,
-      &headers_err);
+  std::wstring_view raw_headers_view;
+  if (!ctx.WithRequestHandle([&](HINTERNET h) {
+        raw_headers_view = QueryWinHttpHeaderString(
+            h, WINHTTP_QUERY_RAW_HEADERS_CRLF, raw_headers_stack,
+            static_cast<DWORD>(sizeof(raw_headers_stack)), &raw_headers_heap,
+            &headers_err);
+      })) {
+    return MakeCancelResponse();
+  }
   if (headers_err != ERROR_SUCCESS) {
     return MakeWinHttpError(ctx, phase, "WinHttpQueryHeaders (raw headers)",
                             headers_err);
   }
+
   std::optional<int64_t> content_length;
   flutter::EncodableMap parsed_headers =
       ParseRawHttpHeaders(raw_headers_view, &content_length);
 
+  // Exclude bodyless responses (HEAD / 1xx / 204 / 304) from stage-1
+  // Content-Length pre-validation.
+  const bool is_bodyless_response =
+      request.method == "HEAD" ||
+      (status_code >= 100 && status_code < 200) || status_code == 204 ||
+      status_code == 304;
+  const std::optional<int64_t> stage1_content_length =
+      is_bodyless_response ? std::nullopt : content_length;
+
   // Phase 4: Read response body directly without intermediate chunk copies
   DWORD read_win32_err = ERROR_SUCCESS;
   ReadBodyResult read_result = ReadResponseBodyDirect(
-      content_length, request.max_response_bytes, ctx,
-      [raw_request, &read_win32_err](uint8_t* dst, DWORD max_len,
-                                     DWORD* bytes_read) -> bool {
-        if (!WinHttpReadData(raw_request, dst, max_len, bytes_read)) {
-          read_win32_err = GetLastError();
+      stage1_content_length, request.max_response_bytes, ctx,
+      [&ctx, &read_win32_err](uint8_t* dst, DWORD max_len,
+                              DWORD* bytes_read) -> bool {
+        BOOL read_ok = FALSE;
+        if (!ctx.WithRequestHandle([&](HINTERNET h) {
+              read_ok = WinHttpReadData(h, dst, max_len, bytes_read);
+              if (!read_ok) {
+                read_win32_err = GetLastError();
+              }
+            })) {
+          read_win32_err = ERROR_WINHTTP_OPERATION_CANCELLED;
           return false;
         }
-        return true;
+        return read_ok != FALSE;
       });
 
   if (!read_result.ok) {
@@ -462,11 +565,11 @@ ReadBodyResult WinHttpTransport::ReadResponseBodyDirect(
             std::to_string(*safe_max) + " bytes)");
   }
 
-  // Reserve initial capacity without zero-filling unread pages (at least 1 byte
-  // so boundary +1 detection works even when maxResponseBytes == 0).
+  // Reserve initial capacity bounded by a small chunk ceiling so an untrusted
+  // Content-Length header cannot force megabytes of upfront allocation.
   int64_t reserve_size = kInitialUnknownBodyBytes;
   if (content_length.has_value() && *content_length > 0) {
-    reserve_size = std::min<int64_t>(*content_length, kMaxPreallocBytes);
+    reserve_size = std::min<int64_t>(*content_length, kMaxInitialReserveBytes);
   }
   if (safe_max.has_value()) {
     const int64_t capped_max =
@@ -518,9 +621,11 @@ ReadBodyResult WinHttpTransport::ReadResponseBodyDirect(
 
     total_read += static_cast<size_t>(bytes_read);
     if (safe_max.has_value() && static_cast<int64_t>(total_read) > *safe_max) {
-      return MakeReadError("maxResponseBytesExceeded",
-                           "Response body exceeded maxResponseBytes limit (" +
-                               std::to_string(*safe_max) + " bytes)");
+      return MakeReadError(
+          "maxResponseBytesExceeded",
+          "Response body (" + std::to_string(total_read) +
+              " bytes) exceeded maxResponseBytes limit (" +
+              std::to_string(*safe_max) + " bytes)");
     }
   }
 
