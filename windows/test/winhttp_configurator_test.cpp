@@ -610,6 +610,36 @@ TURBO_TEST(
     ASSERT_TRUE(captured.path_and_query == L"/discover");
   }
 
+  // Case 3: IPv6 literal keeps brackets in host, lowercase method is ASCII
+  // uppercased, and #fragment is stripped with empty path defaulting to "/".
+  {
+    auto ipv6_conn = manager.AcquireConnection(L"[::1]", 8443);
+    ASSERT_NE(nullptr, ipv6_conn);
+    HINTERNET raw_req = WinHttpOpenRequest(
+        ipv6_conn->handle, L"PATCH", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-ipv6-info", "https://[::1]:8443#sec", "patch",
+                        /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/false),
+        &validated, &err_msg));
+
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"PATCH");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_EQ(3, captured.call_count);
+    ASSERT_TRUE(captured.host == L"[::1]");
+    ASSERT_EQ(static_cast<uint16_t>(8443), captured.port);
+    ASSERT_TRUE(captured.is_https);
+    ASSERT_TRUE(captured.method == L"PATCH");
+    ASSERT_TRUE(captured.path_and_query == L"/");
+  }
+
   manager.Shutdown();
 }
 
@@ -1060,6 +1090,7 @@ TURBO_TEST(
       std::condition_variable cv;
       int hook_calls = 0;
       bool entered = false;
+      bool t2_entering = false;
       bool release = false;
     } state;
 
@@ -1094,8 +1125,21 @@ TURBO_TEST(
                                     [&] { return state.entered; }));
     }
 
-    std::thread t2([&]() { res2 = manager.AcquireSession(&err2); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::thread t2([&]() {
+      {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.t2_entering = true;
+      }
+      state.cv.notify_all();
+      res2 = manager.AcquireSession(&err2);
+    });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.t2_entering; }));
+    }
+    // Brief grace window for t2 to park on init_cv_ before releasing t1.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     {
       std::lock_guard<std::mutex> lock(state.mtx);
@@ -1158,7 +1202,7 @@ TURBO_TEST(
                                     [&] { return state->done; });
     }
     if (!finished) {
-      // Detach so Step 2 failure exits cleanly instead of hanging in join().
+      // Detach so a deadlock failure reports cleanly instead of hanging in join.
       worker.detach();
       ASSERT_TRUE(finished);
     }

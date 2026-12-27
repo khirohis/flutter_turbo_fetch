@@ -17,6 +17,9 @@ namespace {
 
 class FakeBinaryMessenger : public flutter::BinaryMessenger {
  public:
+  explicit FakeBinaryMessenger(std::vector<std::string>* events = nullptr)
+      : events_(events) {}
+
   void Send(const std::string& /*channel*/,
             const uint8_t* /*message*/,
             size_t /*message_size*/,
@@ -29,6 +32,9 @@ class FakeBinaryMessenger : public flutter::BinaryMessenger {
     } else {
       active_handlers_.erase(channel);
       cleared_channels_[channel] += 1;
+      if (events_ != nullptr) {
+        events_->push_back("unregister:" + channel);
+      }
     }
   }
 
@@ -39,12 +45,17 @@ class FakeBinaryMessenger : public flutter::BinaryMessenger {
   }
 
  private:
+  std::vector<std::string>* events_ = nullptr;
   std::map<std::string, flutter::BinaryMessageHandler> active_handlers_;
   std::map<std::string, int> cleared_channels_;
 };
 
 class FakeTurboHttpExecutor : public TurboHttpExecutor {
  public:
+  explicit FakeTurboHttpExecutor(int* external_shutdown_calls = nullptr,
+                                 std::vector<std::string>* events = nullptr)
+      : external_shutdown_calls_(external_shutdown_calls), events_(events) {}
+
   void Execute(const TurboHttpRequest& request,
                std::function<void(TurboHttpResponse)> on_result) override {
     captured_request_id = request.request_id();
@@ -55,31 +66,44 @@ class FakeTurboHttpExecutor : public TurboHttpExecutor {
     canceled_request_id = request_id;
   }
 
-  void Shutdown() override { ++shutdown_calls; }
+  void Shutdown() override {
+    ++shutdown_calls;
+    if (external_shutdown_calls_ != nullptr) {
+      ++(*external_shutdown_calls_);
+    }
+    if (events_ != nullptr) {
+      events_->push_back("shutdown");
+    }
+  }
 
   std::string captured_request_id;
   std::function<void(TurboHttpResponse)> captured_on_result;
   std::string canceled_request_id;
   int shutdown_calls = 0;
+
+ private:
+  int* external_shutdown_calls_ = nullptr;
+  std::vector<std::string>* events_ = nullptr;
 };
 
 }  // namespace
 
 TURBO_TEST(FlutterTurboFetchPlugin_DestructorUnregistersHostApiAndShutsDown) {
-  FakeBinaryMessenger messenger;
-  int shutdown_calls_observed = 0;
+  std::vector<std::string> events;
+  int shutdown_calls = 0;
+  FakeBinaryMessenger messenger(&events);
 
   {
-    auto fake_executor = std::make_unique<FakeTurboHttpExecutor>();
-    FakeTurboHttpExecutor* raw_fake = fake_executor.get();
+    auto fake_executor =
+        std::make_unique<FakeTurboHttpExecutor>(&shutdown_calls, &events);
     FlutterTurboFetchPlugin plugin(std::move(fake_executor), &messenger);
     TurboFetchHostApi::SetUp(&messenger, &plugin);
     ASSERT_EQ(static_cast<size_t>(2), messenger.active_handler_count());
-    shutdown_calls_observed = raw_fake->shutdown_calls;
-    ASSERT_EQ(0, shutdown_calls_observed);
+    ASSERT_EQ(0, shutdown_calls);
   }
 
   ASSERT_EQ(static_cast<size_t>(0), messenger.active_handler_count());
+  ASSERT_EQ(1, shutdown_calls);
   ASSERT_EQ(
       1, messenger.cleared_count(
              "dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi."
@@ -88,6 +112,11 @@ TURBO_TEST(FlutterTurboFetchPlugin_DestructorUnregistersHostApiAndShutsDown) {
       1, messenger.cleared_count(
              "dev.flutter.pigeon.flutter_turbo_fetch.TurboFetchHostApi."
              "cancelRequest"));
+  // Host API channels must be unregistered before executor Shutdown() runs.
+  ASSERT_EQ(static_cast<size_t>(3), events.size());
+  ASSERT_EQ(std::string("shutdown"), events.back());
+  ASSERT_TRUE(events[0].rfind("unregister:", 0) == 0);
+  ASSERT_TRUE(events[1].rfind("unregister:", 0) == 0);
 }
 
 TURBO_TEST(FlutterTurboFetchPlugin_ExecuteAndCancelDelegateToExecutor) {

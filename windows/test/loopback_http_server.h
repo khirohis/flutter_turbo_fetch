@@ -22,7 +22,8 @@ namespace test {
 struct RecordedHttpRequest {
   std::string method;
   std::string target;
-  std::map<std::string, std::string> headers;  // Lowercase keys.
+  std::map<std::string, std::string> headers;  // Last value per lowercase key.
+  std::map<std::string, std::vector<std::string>> multi_headers;
   std::string body;
 };
 
@@ -96,9 +97,19 @@ class LoopbackHttpServer {
     if (stopped_.exchange(true)) {
       return;
     }
-    if (listen_socket_ != INVALID_SOCKET) {
-      closesocket(listen_socket_);
-      listen_socket_ = INVALID_SOCKET;
+    SOCKET client_to_close = INVALID_SOCKET;
+    {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
+      if (listen_socket_ != INVALID_SOCKET) {
+        closesocket(listen_socket_);
+        listen_socket_ = INVALID_SOCKET;
+      }
+      client_to_close = active_client_;
+      active_client_ = INVALID_SOCKET;
+    }
+    if (client_to_close != INVALID_SOCKET) {
+      shutdown(client_to_close, SD_BOTH);
+      closesocket(client_to_close);
     }
     if (server_thread_.joinable()) {
       server_thread_.join();
@@ -186,6 +197,7 @@ class LoopbackHttpServer {
       const std::string key = ToLowerAscii(TrimSpaces(line.substr(0, colon)));
       const std::string val = TrimSpaces(line.substr(colon + 1));
       req.headers[key] = val;
+      req.multi_headers[key].push_back(val);
       if (key == "content-length") {
         try {
           content_length = static_cast<size_t>(std::stoull(val));
@@ -226,10 +238,28 @@ class LoopbackHttpServer {
 
   void ServeLoop() {
     while (!stopped_.load()) {
-      SOCKET client = accept(listen_socket_, nullptr, nullptr);
+      SOCKET listen_sock = INVALID_SOCKET;
+      {
+        std::lock_guard<std::mutex> lock(socket_mutex_);
+        listen_sock = listen_socket_;
+      }
+      if (listen_sock == INVALID_SOCKET) {
+        break;
+      }
+
+      SOCKET client = accept(listen_sock, nullptr, nullptr);
       if (client == INVALID_SOCKET) {
         break;
       }
+      {
+        std::lock_guard<std::mutex> lock(socket_mutex_);
+        if (stopped_.load()) {
+          closesocket(client);
+          break;
+        }
+        active_client_ = client;
+      }
+
       RecordedHttpRequest req;
       if (RecvRequest(client, &req)) {
         {
@@ -237,15 +267,30 @@ class LoopbackHttpServer {
           recorded_requests_.push_back(req);
         }
         const std::string response = handler_(req);
-        SendAll(client, response);
+        if (!response.empty()) {
+          SendAll(client, response);
+        }
       }
-      shutdown(client, SD_BOTH);
-      closesocket(client);
+
+      SOCKET to_close = INVALID_SOCKET;
+      {
+        std::lock_guard<std::mutex> lock(socket_mutex_);
+        if (active_client_ == client) {
+          to_close = active_client_;
+          active_client_ = INVALID_SOCKET;
+        }
+      }
+      if (to_close != INVALID_SOCKET) {
+        shutdown(to_close, SD_BOTH);
+        closesocket(to_close);
+      }
     }
   }
 
   Handler handler_;
+  mutable std::mutex socket_mutex_;
   SOCKET listen_socket_ = INVALID_SOCKET;
+  SOCKET active_client_ = INVALID_SOCKET;
   uint16_t port_ = 0;
   std::atomic<bool> stopped_{false};
   std::thread server_thread_;
