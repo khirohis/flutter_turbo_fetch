@@ -10,11 +10,14 @@
 #include <climits>
 #include <condition_variable>
 #include <cwchar>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 #include "test/test_assertions.h"
 #include "turbo_http_executor.h"
@@ -888,9 +891,15 @@ TURBO_TEST(
 }
 
 TURBO_TEST(
-    WinHttpConfigurator_PreCancelledRequestContext_SkipsRequestConfiguratorAndReturnsCancel) {
+    WinHttpConfigurator_PreCancelledRequestContext_SkipsSessionAndRequestConfiguratorsWithoutLocking) {
   ScopedConfiguratorReset guard;
 
+  std::atomic<int> session_hook_calls{0};
+  auto session_hook = [](TurboWinHttpHandle /*session_handle*/,
+                         void* user_data) -> bool {
+    static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
+    return true;
+  };
   std::atomic<int> req_hook_calls{0};
   auto req_hook = [](TurboWinHttpHandle /*request_handle*/,
                      const TurboWinHttpRequestInfo* /*info*/,
@@ -898,6 +907,8 @@ TURBO_TEST(
     static_cast<std::atomic<int>*>(user_data)->fetch_add(1);
     return true;
   };
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                 +session_hook, &session_hook_calls));
   ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
                                  +req_hook, &req_hook_calls));
 
@@ -914,8 +925,359 @@ TURBO_TEST(
   TurboHttpResponse response = transport.Execute(validated, ctx);
   ASSERT_NE(nullptr, response.error_code());
   ASSERT_EQ(std::string("cancel"), *response.error_code());
+  ASSERT_EQ(0, session_hook_calls.load());
   ASSERT_EQ(0, req_hook_calls.load());
+  ASSERT_FALSE(WinHttpConfiguratorRegistry::IsInitialized());
   transport.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_PrepareRequestHandle_AppliesDefaultAutologonHighBeforeHookAndPreservesReceiveResponseTimeout) {
+  ScopedConfiguratorReset guard;
+
+  struct HookObservation {
+    DWORD observed_autologon_before = 999;
+    bool query_ok = false;
+    bool override_to_medium = false;
+    bool set_custom_receive_response_timeout = false;
+  } obs;
+
+  auto req_hook = [](TurboWinHttpHandle request_handle,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    auto* o = static_cast<HookObservation*>(user_data);
+    DWORD size = sizeof(DWORD);
+    o->query_ok = WinHttpQueryOption(request_handle,
+                                     WINHTTP_OPTION_AUTOLOGON_POLICY,
+                                     &o->observed_autologon_before,
+                                     &size) != FALSE;
+    if (o->override_to_medium) {
+      DWORD medium = WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM;
+      if (!WinHttpSetOption(request_handle, WINHTTP_OPTION_AUTOLOGON_POLICY,
+                            &medium, sizeof(medium))) {
+        return false;
+      }
+    }
+    if (o->set_custom_receive_response_timeout) {
+      DWORD resp_timeout = 12345;
+      if (!WinHttpSetOption(request_handle,
+                            WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT,
+                            &resp_timeout, sizeof(resp_timeout))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &obs));
+
+  TurboSessionManager manager;
+  auto conn = manager.AcquireConnection(L"example.com", 443);
+  ASSERT_NE(nullptr, conn);
+
+  // Case 1: Default autologon policy is HIGH before RequestConfigurator runs,
+  // and explicit receive_timeout_ms does NOT clobber
+  // WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT set by the hook (SP-S3 Plan A).
+  {
+    obs.override_to_medium = false;
+    obs.set_custom_receive_response_timeout = true;
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-autologon-default", "https://example.com/", "GET",
+                        /*follow_redirects=*/true,
+                        /*allow_bad_certificates=*/false,
+                        /*connect_timeout_ms=*/std::nullopt,
+                        /*send_timeout_ms=*/std::nullopt,
+                        /*receive_timeout_ms=*/5555),
+        &validated, &err_msg));
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+    ASSERT_TRUE(obs.query_ok);
+    ASSERT_EQ(static_cast<DWORD>(WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH),
+              obs.observed_autologon_before);
+
+    DWORD receive_ms = 0;
+    DWORD receive_resp_ms = 0;
+    ASSERT_TRUE(
+        QueryDwordOption(raw_req, WINHTTP_OPTION_RECEIVE_TIMEOUT, &receive_ms));
+    ASSERT_TRUE(QueryDwordOption(
+        raw_req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &receive_resp_ms));
+    ASSERT_EQ(static_cast<DWORD>(5555), receive_ms);
+    ASSERT_EQ(static_cast<DWORD>(12345), receive_resp_ms);
+  }
+
+  // Case 2: RequestConfigurator can override autologon policy back to MEDIUM.
+  {
+    obs.override_to_medium = true;
+    obs.set_custom_receive_response_timeout = false;
+    HINTERNET raw_req = WinHttpOpenRequest(
+        conn->handle, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    ASSERT_NE(nullptr, raw_req);
+    ScopedWinHttpHandle req_guard(raw_req);
+
+    ValidatedWinHttpRequest validated;
+    std::string err_msg;
+    ASSERT_TRUE(ValidateWinHttpRequest(
+        MakeTestRequest("req-autologon-override", "https://example.com/",
+                        "GET"),
+        &validated, &err_msg));
+    auto outcome =
+        WinHttpTransport::PrepareRequestHandle(raw_req, validated, L"GET");
+    ASSERT_TRUE(outcome.ok);
+
+    DWORD final_policy = 999;
+    ASSERT_TRUE(QueryDwordOption(raw_req, WINHTTP_OPTION_AUTOLOGON_POLICY,
+                                 &final_policy));
+    ASSERT_EQ(static_cast<DWORD>(WINHTTP_AUTOLOGON_SECURITY_LEVEL_MEDIUM),
+              final_policy);
+  }
+
+  manager.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_SessionConfigurator_SingleFlightSharesFailureAndReentryDoesNotDeadlock) {
+  // Subcase 1: Concurrent AcquireSession calls serialize via single-flight;
+  // hook runs once, failure is shared to all waiters, and registry stays
+  // unlocked for retry.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct SingleFlightState {
+      std::mutex mtx;
+      std::condition_variable cv;
+      int hook_calls = 0;
+      bool entered = false;
+      bool release = false;
+    } state;
+
+    auto slow_failing_hook = [](TurboWinHttpHandle /*session_handle*/,
+                                void* user_data) -> bool {
+      auto* s = static_cast<SingleFlightState*>(user_data);
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        ++s->hook_calls;
+        s->entered = true;
+      }
+      s->cv.notify_all();
+
+      std::unique_lock<std::mutex> lock(s->mtx);
+      s->cv.wait_for(lock, std::chrono::seconds(5), [&] { return s->release; });
+      return false;
+    };
+
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +slow_failing_hook, &state));
+
+    TurboSessionManager manager;
+    HINTERNET res1 = nullptr;
+    HINTERNET res2 = nullptr;
+    std::string err1;
+    std::string err2;
+
+    std::thread t1([&]() { res1 = manager.AcquireSession(&err1); });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.entered; }));
+    }
+
+    std::thread t2([&]() { res2 = manager.AcquireSession(&err2); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    {
+      std::lock_guard<std::mutex> lock(state.mtx);
+      state.release = true;
+    }
+    state.cv.notify_all();
+
+    t1.join();
+    t2.join();
+
+    ASSERT_EQ(1, state.hook_calls);
+    ASSERT_EQ(nullptr, res1);
+    ASSERT_EQ(nullptr, res2);
+    ASSERT_FALSE(err1.empty());
+    ASSERT_FALSE(err2.empty());
+    ASSERT_FALSE(WinHttpConfiguratorRegistry::IsInitialized());
+  }
+
+  // Subcase 2: Reentrant AcquireSession from inside SessionConfigurator must
+  // not deadlock and must fail with a non-empty configurator error.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct ReentryState {
+      std::shared_ptr<TurboSessionManager> manager;
+      std::mutex mtx;
+      std::condition_variable cv;
+      bool done = false;
+      HINTERNET reentrant_result = reinterpret_cast<HINTERNET>(1);
+      std::string reentrant_error;
+    };
+    auto state = std::make_shared<ReentryState>();
+    state->manager = std::make_shared<TurboSessionManager>();
+
+    auto reentrant_acquire_hook = [](TurboWinHttpHandle /*session_handle*/,
+                                     void* user_data) -> bool {
+      auto* s = static_cast<ReentryState*>(user_data);
+      s->reentrant_result = s->manager->AcquireSession(&s->reentrant_error);
+      return true;
+    };
+
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +reentrant_acquire_hook, state.get()));
+
+    std::thread worker([state]() {
+      std::string err;
+      HINTERNET session = state->manager->AcquireSession(&err);
+      (void)session;
+      {
+        std::lock_guard<std::mutex> lock(state->mtx);
+        state->done = true;
+      }
+      state->cv.notify_all();
+    });
+
+    bool finished = false;
+    {
+      std::unique_lock<std::mutex> lock(state->mtx);
+      finished = state->cv.wait_for(lock, std::chrono::seconds(2),
+                                    [&] { return state->done; });
+    }
+    if (!finished) {
+      // Detach so Step 2 failure exits cleanly instead of hanging in join().
+      worker.detach();
+      ASSERT_TRUE(finished);
+    }
+    worker.join();
+    ASSERT_EQ(nullptr, state->reentrant_result);
+    ASSERT_FALSE(state->reentrant_error.empty());
+    state->manager->Shutdown();
+  }
+
+  // Subcase 3: Post-Shutdown recreation failure keeps process-lifetime lock.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct FlakyState {
+      int calls = 0;
+    } flaky;
+    auto flaky_hook = [](TurboWinHttpHandle /*session_handle*/,
+                         void* user_data) -> bool {
+      auto* s = static_cast<FlakyState*>(user_data);
+      return (++s->calls) == 1;
+    };
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +flaky_hook, &flaky));
+
+    TurboSessionManager manager;
+    ASSERT_NE(nullptr, manager.AcquireSession());
+    ASSERT_TRUE(WinHttpConfiguratorRegistry::IsInitialized());
+
+    manager.Shutdown();
+    std::string err;
+    ASSERT_EQ(nullptr, manager.AcquireSession(&err));
+    ASSERT_FALSE(err.empty());
+    ASSERT_TRUE(WinHttpConfiguratorRegistry::IsInitialized());
+    ASSERT_EQ(kTurboWinHttpAlreadyInitialized,
+              FlutterTurboFetchWinHttpSetSessionConfigurator(
+                  &NoOpSessionConfigurator, nullptr));
+  }
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_ReentrantExecutorShutdownFromHooks_DoesNotDeadlock) {
+  // 1. Reentrant Shutdown() from SessionConfigurator.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct HookCtx {
+      std::shared_ptr<TurboHttpExecutor> executor;
+      std::mutex mtx;
+      std::condition_variable cv;
+      bool done = false;
+    };
+    auto ctx = std::make_shared<HookCtx>();
+    ctx->executor = std::make_shared<TurboHttpExecutor>();
+
+    auto hook = [](TurboWinHttpHandle /*session_handle*/,
+                   void* user_data) -> bool {
+      auto* c = static_cast<HookCtx*>(user_data);
+      c->executor->Shutdown();
+      return false;
+    };
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +hook, ctx.get()));
+
+    ctx->executor->Execute(
+        MakeTestRequest("req-reenter-sess-shutdown"),
+        [ctx](TurboHttpResponse /*res*/) {
+          {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->done = true;
+          }
+          ctx->cv.notify_all();
+        });
+
+    std::unique_lock<std::mutex> lock(ctx->mtx);
+    const bool finished = ctx->cv.wait_for(lock, std::chrono::seconds(2),
+                                           [&] { return ctx->done; });
+    ASSERT_TRUE(finished);
+    lock.unlock();
+    ctx->executor->Shutdown();
+  }
+
+  // 2. Reentrant Shutdown() from RequestConfigurator.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct HookCtx {
+      std::shared_ptr<TurboHttpExecutor> executor;
+      std::mutex mtx;
+      std::condition_variable cv;
+      bool done = false;
+    };
+    auto ctx = std::make_shared<HookCtx>();
+    ctx->executor = std::make_shared<TurboHttpExecutor>();
+
+    auto hook = [](TurboWinHttpHandle /*request_handle*/,
+                   const TurboWinHttpRequestInfo* /*info*/,
+                   void* user_data) -> bool {
+      auto* c = static_cast<HookCtx*>(user_data);
+      c->executor->Shutdown();
+      return false;
+    };
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                   +hook, ctx.get()));
+
+    ctx->executor->Execute(
+        MakeTestRequest("req-reenter-req-shutdown"),
+        [ctx](TurboHttpResponse /*res*/) {
+          {
+            std::lock_guard<std::mutex> lock(ctx->mtx);
+            ctx->done = true;
+          }
+          ctx->cv.notify_all();
+        });
+
+    std::unique_lock<std::mutex> lock(ctx->mtx);
+    const bool finished = ctx->cv.wait_for(lock, std::chrono::seconds(2),
+                                           [&] { return ctx->done; });
+    ASSERT_TRUE(finished);
+    lock.unlock();
+    ctx->executor->Shutdown();
+  }
 }
 
 }  // namespace test

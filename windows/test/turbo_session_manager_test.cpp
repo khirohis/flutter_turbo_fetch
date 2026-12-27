@@ -138,6 +138,20 @@ TURBO_TEST(
   manager.Shutdown();
 }
 
+TURBO_TEST(
+    TurboSessionManager_AcquireConnection_NormalizesAsciiHostCaseInCache) {
+  TurboSessionManager manager;
+
+  auto lower = manager.AcquireConnection(L"example.com", 443);
+  auto upper = manager.AcquireConnection(L"Example.COM", 443);
+  ASSERT_NE(nullptr, lower);
+  ASSERT_NE(nullptr, upper);
+  ASSERT_EQ(lower->handle, upper->handle);
+  ASSERT_EQ(static_cast<size_t>(1), manager.CachedConnectionCount());
+
+  manager.Shutdown();
+}
+
 }  // namespace test
 }  // namespace flutter_turbo_fetch
 

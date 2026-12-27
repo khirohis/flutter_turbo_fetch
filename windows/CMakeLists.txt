@@ -118,6 +118,7 @@ if(BUILD_TESTING)
   target_link_libraries(${TEST_BINARY_NAME} PRIVATE
     "${FLUTTER_LIB_DIR}/flutter_windows.dll.lib"
     winhttp
+    ws2_32
   )
 
   add_custom_command(TARGET ${TEST_BINARY_NAME} POST_BUILD
