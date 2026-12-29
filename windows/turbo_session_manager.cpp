@@ -37,13 +37,14 @@ HINTERNET TurboSessionManager::EnsureSession(
   }
 
   uint64_t start_shutdown_epoch = 0;
+  std::shared_ptr<InitAttempt> current_attempt;
   {
     std::unique_lock<std::mutex> lock(mutex_);
     if (session_handle_ != nullptr) {
       return session_handle_;
     }
 
-    if (init_in_progress_) {
+    if (active_init_ != nullptr) {
       if (init_thread_id_ == std::this_thread::get_id()) {
         if (out_configurator_error != nullptr) {
           *out_configurator_error =
@@ -53,37 +54,80 @@ HINTERNET TurboSessionManager::EnsureSession(
         return nullptr;
       }
 
-      const uint64_t my_generation = init_generation_;
-      init_cv_.wait(lock, [&] {
-        return !init_in_progress_ || init_generation_ != my_generation;
-      });
-      if (last_init_result_.succeeded && session_handle_ != nullptr) {
-        return session_handle_;
+      std::shared_ptr<InitAttempt> awaited = active_init_;
+      ++init_waiter_count_;
+      struct WaiterCountGuard {
+        size_t* count;
+        ~WaiterCountGuard() { --(*count); }
+      } waiter_guard{&init_waiter_count_};
+
+      init_cv_.wait(lock, [&] { return awaited->done; });
+      if (awaited->succeeded) {
+        if (session_handle_ != nullptr) {
+          return session_handle_;
+        }
+        // Session was shut down after the awaited attempt succeeded.
+        if (out_win32_error != nullptr) {
+          *out_win32_error = ERROR_WINHTTP_SHUTDOWN;
+        }
+        SetLastError(ERROR_WINHTTP_SHUTDOWN);
+        return nullptr;
       }
       if (out_configurator_error != nullptr) {
-        *out_configurator_error = last_init_result_.configurator_error;
+        *out_configurator_error = awaited->configurator_error;
       }
       if (out_win32_error != nullptr) {
-        *out_win32_error = last_init_result_.win32_error;
+        *out_win32_error = awaited->win32_error;
       }
-      if (last_init_result_.win32_error != ERROR_SUCCESS) {
-        SetLastError(last_init_result_.win32_error);
+      if (awaited->win32_error != ERROR_SUCCESS) {
+        SetLastError(awaited->win32_error);
       }
       return nullptr;
     }
 
-    init_in_progress_ = true;
+    current_attempt = std::make_shared<InitAttempt>();
+    active_init_ = current_attempt;
     init_thread_id_ = std::this_thread::get_id();
-    ++init_generation_;
     start_shutdown_epoch = shutdown_epoch_;
   }
 
   // Perform WinHTTP session creation and SessionConfigurator outside mutex_
   // so reentrant calls (registration, Shutdown, or acquisition) never deadlock.
+  // Keep init_scope alive across the final epoch check so the registry only
+  // locks irreversibly once a usable session is published (and ~init_scope
+  // still runs outside mutex_ to preserve lock ordering).
   HINTERNET candidate = nullptr;
+  HINTERNET discarded_candidate = nullptr;
+  HINTERNET result_session = nullptr;
   DWORD win32_error = ERROR_SUCCESS;
   std::string configurator_error;
   bool init_succeeded = false;
+
+  struct AttemptAbortGuard {
+    TurboSessionManager* self;
+    std::shared_ptr<InitAttempt> attempt;
+    HINTERNET* candidate_ptr;
+    bool committed = false;
+
+    ~AttemptAbortGuard() {
+      if (committed) {
+        return;
+      }
+      if (candidate_ptr != nullptr && *candidate_ptr != nullptr) {
+        WinHttpCloseHandle(*candidate_ptr);
+        *candidate_ptr = nullptr;
+      }
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      attempt->succeeded = false;
+      attempt->win32_error = ERROR_NOT_ENOUGH_MEMORY;
+      attempt->done = true;
+      if (self->active_init_ == attempt) {
+        self->active_init_.reset();
+        self->init_thread_id_ = std::thread::id{};
+      }
+      self->init_cv_.notify_all();
+    }
+  } abort_guard{this, current_attempt, &candidate, false};
 
   {
     WinHttpConfiguratorRegistry::SessionInitializationScope init_scope;
@@ -156,37 +200,46 @@ HINTERNET TurboSessionManager::EnsureSession(
           WinHttpCloseHandle(candidate);
           candidate = nullptr;
         } else {
-          init_scope.MarkSucceeded();
           init_succeeded = true;
         }
       }
     }
-  }  // init_scope releases in-flight count / commits lock before re-locking.
 
-  HINTERNET result_session = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (init_succeeded && candidate != nullptr) {
-      if (shutdown_epoch_ != start_shutdown_epoch) {
-        // Shutdown occurred concurrently/reentrantly during initialization.
-        WinHttpCloseHandle(candidate);
-        candidate = nullptr;
-        init_succeeded = false;
-        win32_error = ERROR_WINHTTP_SHUTDOWN;
-      } else {
-        session_handle_ = candidate;
-        result_session = session_handle_;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (init_succeeded && candidate != nullptr) {
+        if (shutdown_epoch_ != start_shutdown_epoch) {
+          // Shutdown occurred concurrently/reentrantly during initialization;
+          // discard candidate without locking the configurator registry.
+          discarded_candidate = candidate;
+          candidate = nullptr;
+          init_succeeded = false;
+          win32_error = ERROR_WINHTTP_SHUTDOWN;
+        } else {
+          session_handle_ = candidate;
+          candidate = nullptr;
+          result_session = session_handle_;
+          init_scope.MarkSucceeded();
+        }
       }
+
+      current_attempt->succeeded = init_succeeded;
+      current_attempt->win32_error = win32_error;
+      current_attempt->configurator_error = configurator_error;
+      current_attempt->done = true;
+
+      if (active_init_ == current_attempt) {
+        active_init_.reset();
+        init_thread_id_ = std::thread::id{};
+      }
+      abort_guard.committed = true;
+      init_cv_.notify_all();
     }
+  }  // ~SessionInitializationScope commits lock state outside mutex_.
 
-    last_init_result_.succeeded = init_succeeded;
-    last_init_result_.win32_error = win32_error;
-    last_init_result_.configurator_error = configurator_error;
-
-    init_in_progress_ = false;
-    init_thread_id_ = std::thread::id{};
+  if (discarded_candidate != nullptr) {
+    WinHttpCloseHandle(discarded_candidate);
   }
-  init_cv_.notify_all();
 
   if (result_session != nullptr) {
     return result_session;
@@ -245,16 +298,22 @@ std::shared_ptr<ScopedWinHttpHandle> TurboSessionManager::AcquireConnection(
       if (h_connect == nullptr) {
         connect_error = GetLastError();
       } else {
-        if (connection_cache_.size() >= kMaxCachedConnections &&
-            !connection_order_.empty()) {
+        // Wrap handle in RAII immediately so allocation failures never leak.
+        auto owned = std::make_unique<ScopedWinHttpHandle>(h_connect);
+        std::shared_ptr<ScopedWinHttpHandle> handle(std::move(owned));
+        ConnectionKey key{std::move(normalized_host), port};
+        connection_order_.push_back(key);
+        try {
+          connection_cache_.emplace(std::move(key), handle);
+        } catch (...) {
+          connection_order_.pop_back();
+          throw;
+        }
+        while (connection_cache_.size() > kMaxCachedConnections &&
+               !connection_order_.empty()) {
           connection_cache_.erase(connection_order_.front());
           connection_order_.pop_front();
         }
-
-        ConnectionKey key{std::move(normalized_host), port};
-        auto handle = std::make_shared<ScopedWinHttpHandle>(h_connect);
-        connection_order_.push_back(key);
-        connection_cache_.emplace(std::move(key), handle);
         return handle;
       }
     }
@@ -286,6 +345,11 @@ bool TurboSessionManager::IsShutdown() const {
 size_t TurboSessionManager::CachedConnectionCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return connection_cache_.size();
+}
+
+size_t TurboSessionManager::InitWaiterCount() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return init_waiter_count_;
 }
 
 }  // namespace flutter_turbo_fetch

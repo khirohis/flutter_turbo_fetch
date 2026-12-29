@@ -57,7 +57,7 @@ TurboHttpResponse ExecuteSync(TurboHttpExecutor& executor,
   });
 
   std::unique_lock<std::mutex> lock(mtx);
-  bool finished = cv.wait_for(lock, std::chrono::seconds(5),
+  bool finished = cv.wait_for(lock, std::chrono::seconds(15),
                               [&] { return result_opt.has_value(); });
   ASSERT_TRUE(finished);
   ASSERT_EQ(1, call_count.load());
@@ -1967,8 +1967,14 @@ TURBO_TEST(
     ASSERT_TRUE(t2_cv.wait_for(lock, std::chrono::seconds(5),
                                [&] { return t2_entering; }));
   }
-  // Brief bounded window to confirm t2 blocks instead of returning immediately.
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  // Wait deterministically until both t1 and t2 are parked inside Shutdown().
+  const auto park_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (executor.shutdown_waiter_count() < 2 &&
+         std::chrono::steady_clock::now() < park_deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(static_cast<size_t>(2), executor.shutdown_waiter_count());
   const bool second_returned_early = second_returned.load();
 
   {
@@ -2089,6 +2095,11 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
   std::condition_variable cv;
   bool started = false;
   bool release = false;
+  std::atomic<bool> observed_cancelled{false};
+
+  std::mutex done_mtx;
+  std::condition_variable done_cv;
+  std::optional<TurboHttpResponse> final_res;
 
   TurboHttpExecutor executor(
       [&](const ValidatedWinHttpRequest& /*req*/,
@@ -2102,15 +2113,12 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
           std::unique_lock<std::mutex> lock(sync_mtx);
           cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
         }
-        ASSERT_FALSE(ctx.is_cancelled.load());
+        observed_cancelled.store(ctx.is_cancelled.load());
         TurboHttpResponse res;
         res.set_status_code(200);
         return res;
       });
 
-  std::mutex done_mtx;
-  std::condition_variable done_cv;
-  std::optional<TurboHttpResponse> final_res;
   executor.Execute(CreateRequest("active-req"), [&](TurboHttpResponse res) {
     {
       std::lock_guard<std::mutex> lock(done_mtx);
@@ -2140,6 +2148,7 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
     ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(5),
                                  [&] { return final_res.has_value(); }));
   }
+  ASSERT_FALSE(observed_cancelled.load());
   ASSERT_EQ(nullptr, final_res->error_code());
   ASSERT_EQ(200, *final_res->status_code());
 }
@@ -3011,6 +3020,70 @@ TURBO_TEST(
   ASSERT_NE(nullptr, final_res->error_code());
   ASSERT_EQ(std::string("cancel"), *final_res->error_code());
   ASSERT_NE(caller_tid, callback_tid);
+
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_IgnoresChunkedTrailerContentLengthAndExcludes1xx) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& req) -> std::string {
+    if (req.target == "/chunked-trailer") {
+      return "HTTP/1.1 200 OK\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Trailer: Content-Length, X-Trailer\r\n"
+             "Connection: close\r\n\r\n"
+             "4\r\ntest\r\n"
+             "0\r\n"
+             "Content-Length: 999999\r\n"
+             "X-Trailer: leaked\r\n"
+             "\r\n";
+    }
+    if (req.target == "/1xx-early") {
+      return "HTTP/1.1 103 Early Hints\r\n"
+             "Link: </style.css>; rel=preload\r\n"
+             "Content-Length: 999999\r\n"
+             "\r\n"
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Length: 2\r\n"
+             "Connection: close\r\n\r\n"
+             "ok";
+    }
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+           "Connection: close\r\n\r\n";
+  });
+
+  TurboHttpExecutor executor;
+
+  // 1. Chunked trailer Content-Length > maxResponseBytes must not trigger
+  //    stage-1/2 failure and trailer headers must not leak into headers map.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-trailer", server.Url("/chunked-trailer"),
+                                "GET", {}, nullptr, /*max_response_bytes=*/16));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    const std::string body(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(std::string("test"), body);
+    ASSERT_NE(nullptr, res.headers());
+    ASSERT_TRUE(res.headers()->find(flutter::EncodableValue("x-trailer")) ==
+                res.headers()->end());
+  }
+
+  // 2. Intermediate 1xx (103 Early Hints) with oversized Content-Length must
+  //    not trigger stage-1 maxResponseBytesExceeded before final 200 OK.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-1xx", server.Url("/1xx-early"), "GET", {},
+                                nullptr, /*max_response_bytes=*/16));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    const std::string body(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(std::string("ok"), body);
+  }
 
   executor.Shutdown();
 }

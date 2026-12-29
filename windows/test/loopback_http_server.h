@@ -97,26 +97,43 @@ class LoopbackHttpServer {
     if (stopped_.exchange(true)) {
       return;
     }
-    SOCKET client_to_close = INVALID_SOCKET;
+    // Only shutdown() the active client socket from Stop(); ServeLoop() owns
+    // closesocket() for both listen_socket_ and accepted client sockets so no
+    // thread ever closes a socket handle while another thread is in
+    // accept()/recv()/send() (prevents STATUS_INVALID_HANDLE under strict
+    // handle checks).
     {
       std::lock_guard<std::mutex> lock(socket_mutex_);
-      if (listen_socket_ != INVALID_SOCKET) {
-        closesocket(listen_socket_);
-        listen_socket_ = INVALID_SOCKET;
+      if (active_client_ != INVALID_SOCKET) {
+        shutdown(active_client_, SD_BOTH);
       }
-      client_to_close = active_client_;
-      active_client_ = INVALID_SOCKET;
     }
-    if (client_to_close != INVALID_SOCKET) {
-      shutdown(client_to_close, SD_BOTH);
-      closesocket(client_to_close);
-    }
+    WakeAcceptLoop();
     if (server_thread_.joinable()) {
       server_thread_.join();
     }
   }
 
  private:
+  void WakeAcceptLoop() {
+    SOCKET wake = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (wake == INVALID_SOCKET) {
+      return;
+    }
+    DWORD timeout_ms = 1000;
+    setsockopt(wake, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(wake, SOL_SOCKET, SO_SNDTIMEO,
+               reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port_);
+    connect(wake, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    shutdown(wake, SD_BOTH);
+    closesocket(wake);
+  }
+
   static std::string ToLowerAscii(std::string s) {
     for (char& ch : s) {
       unsigned char c = static_cast<unsigned char>(ch);
@@ -142,6 +159,8 @@ class LoopbackHttpServer {
   static bool RecvRequest(SOCKET client, RecordedHttpRequest* out_req) {
     DWORD timeout_ms = 5000;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+               reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
                reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
 
     std::string raw;
@@ -238,16 +257,11 @@ class LoopbackHttpServer {
 
   void ServeLoop() {
     while (!stopped_.load()) {
-      SOCKET listen_sock = INVALID_SOCKET;
-      {
-        std::lock_guard<std::mutex> lock(socket_mutex_);
-        listen_sock = listen_socket_;
-      }
-      if (listen_sock == INVALID_SOCKET) {
+      if (listen_socket_ == INVALID_SOCKET) {
         break;
       }
 
-      SOCKET client = accept(listen_sock, nullptr, nullptr);
+      SOCKET client = accept(listen_socket_, nullptr, nullptr);
       if (client == INVALID_SOCKET) {
         break;
       }
@@ -272,18 +286,17 @@ class LoopbackHttpServer {
         }
       }
 
-      SOCKET to_close = INVALID_SOCKET;
       {
         std::lock_guard<std::mutex> lock(socket_mutex_);
-        if (active_client_ == client) {
-          to_close = active_client_;
-          active_client_ = INVALID_SOCKET;
-        }
+        active_client_ = INVALID_SOCKET;
       }
-      if (to_close != INVALID_SOCKET) {
-        shutdown(to_close, SD_BOTH);
-        closesocket(to_close);
-      }
+      shutdown(client, SD_BOTH);
+      closesocket(client);
+    }
+
+    if (listen_socket_ != INVALID_SOCKET) {
+      closesocket(listen_socket_);
+      listen_socket_ = INVALID_SOCKET;
     }
   }
 

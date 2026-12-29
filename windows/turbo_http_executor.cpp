@@ -314,6 +314,12 @@ void TurboHttpExecutor::Shutdown() {
   bool perform_teardown = false;
   {
     std::unique_lock<std::mutex> lock(mutex_);
+    ++shutdown_waiters_;
+    struct ShutdownWaiterGuard {
+      size_t* count;
+      ~ShutdownWaiterGuard() { --(*count); }
+    } waiter_guard{&shutdown_waiters_};
+
     shutdown_cv_.wait(lock, [&] {
       return in_flight_workers_ == 0 && in_flight_async_ops_ == 0;
     });
@@ -346,6 +352,11 @@ bool TurboHttpExecutor::has_active_request(
     const std::string& request_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
   return active_requests_.find(request_id) != active_requests_.end();
+}
+
+size_t TurboHttpExecutor::shutdown_waiter_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return shutdown_waiters_;
 }
 
 }  // namespace flutter_turbo_fetch
