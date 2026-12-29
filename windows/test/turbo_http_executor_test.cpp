@@ -1617,6 +1617,75 @@ TURBO_TEST(
   ASSERT_EQ(std::string("cancel"), *response.error_code());
 }
 
+TURBO_TEST(TurboHttpExecutor_Execute_AfterShutdown_InvokesCallbackOutsideLock) {
+  struct ReentryState {
+    std::shared_ptr<TurboHttpExecutor> executor;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool completed = false;
+    bool caught_exception = false;
+    std::string outer_error_code;
+    std::string inner_error_code;
+    size_t observed_active_count = 999;
+    bool observed_has_active = true;
+  };
+  auto state = std::make_shared<ReentryState>();
+  state->executor = std::make_shared<TurboHttpExecutor>();
+  state->executor->Shutdown();
+
+  std::thread worker([state]() {
+    try {
+      state->executor->Execute(
+          CreateRequest("req-after-shutdown-reenter"),
+          [state](TurboHttpResponse outer_res) {
+            if (outer_res.error_code() != nullptr) {
+              state->outer_error_code = *outer_res.error_code();
+            }
+            // Reentrant calls from inside the post-shutdown completion callback
+            // must not deadlock or throw resource_deadlock_would_occur.
+            state->executor->Shutdown();
+            state->executor->Cancel("req-after-shutdown-reenter");
+            state->observed_active_count =
+                state->executor->active_request_count();
+            state->observed_has_active =
+                state->executor->has_active_request("req-after-shutdown-reenter");
+            state->executor->Execute(
+                CreateRequest("req-after-shutdown-nested"),
+                [state](TurboHttpResponse inner_res) {
+                  if (inner_res.error_code() != nullptr) {
+                    state->inner_error_code = *inner_res.error_code();
+                  }
+                });
+          });
+    } catch (...) {
+      state->caught_exception = true;
+    }
+    {
+      std::lock_guard<std::mutex> lock(state->mtx);
+      state->completed = true;
+    }
+    state->cv.notify_all();
+  });
+
+  bool completed = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mtx);
+    completed = state->cv.wait_for(lock, std::chrono::seconds(2),
+                                   [&] { return state->completed; });
+  }
+  if (!completed) {
+    worker.detach();
+    ASSERT_TRUE(completed);
+  }
+  worker.join();
+
+  ASSERT_FALSE(state->caught_exception);
+  ASSERT_EQ(std::string("cancel"), state->outer_error_code);
+  ASSERT_EQ(std::string("cancel"), state->inner_error_code);
+  ASSERT_EQ(static_cast<size_t>(0), state->observed_active_count);
+  ASSERT_FALSE(state->observed_has_active);
+}
+
 // === maxResponseBytes, Content-Length & Preallocation ===
 
 TURBO_TEST(

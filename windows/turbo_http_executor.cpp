@@ -78,13 +78,18 @@ void TurboHttpExecutor::ExitCallbackThreadLocked(std::thread::id tid) {
 void TurboHttpExecutor::Execute(
     const TurboHttpRequest& request,
     std::function<void(TurboHttpResponse)> on_result) {
-  // 1. Check irreversible shutdown state BEFORE pre-validation.
+  // 1. Check irreversible shutdown state BEFORE pre-validation, invoking the
+  // completion callback outside mutex_ so reentrant calls never deadlock.
+  bool already_shutdown = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_) {
+    already_shutdown = is_shutdown_;
+  }
+  if (already_shutdown) {
+    if (on_result) {
       on_result(MakeErrorResponse("cancel", "Executor is shut down."));
-      return;
     }
+    return;
   }
 
   // 2. Synchronous pre-dispatch validation & normalization.
