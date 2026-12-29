@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "test/loopback_http_server.h"
 #include "test/test_assertions.h"
 #include "turbo_http_executor.h"
 #include "turbo_session_manager.h"
@@ -1324,6 +1325,155 @@ TURBO_TEST(
     lock.unlock();
     ctx->executor->Shutdown();
   }
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_RequestConfigurator_CannotBreakInternalAsyncCallbackOrContext) {
+  ScopedConfiguratorReset guard;
+
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+           "async";
+  });
+
+  struct TamperState {
+    std::atomic<int> dummy_callback_calls{0};
+  } tamper;
+
+  auto req_hook = [](TurboWinHttpHandle request_handle,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    auto* s = static_cast<TamperState*>(user_data);
+    DWORD_PTR bogus_ctx = reinterpret_cast<DWORD_PTR>(s);
+    if (!WinHttpSetOption(request_handle, WINHTTP_OPTION_CONTEXT_VALUE,
+                          &bogus_ctx, sizeof(bogus_ctx))) {
+      return false;
+    }
+    struct DummyHandler {
+      static void CALLBACK OnStatus(HINTERNET /*h*/,
+                                    DWORD_PTR context,
+                                    DWORD /*status*/,
+                                    LPVOID /*info*/,
+                                    DWORD /*info_len*/) {
+        if (context != 0) {
+          reinterpret_cast<TamperState*>(context)
+              ->dummy_callback_calls.fetch_add(1);
+        }
+      }
+    };
+    return WinHttpSetStatusCallback(
+               request_handle, &DummyHandler::OnStatus,
+               WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
+                   WINHTTP_CALLBACK_FLAG_HANDLES,
+               0) != WINHTTP_INVALID_STATUS_CALLBACK;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &tamper));
+
+  TurboHttpExecutor executor;
+  TurboHttpResponse response = ExecuteSyncForConfiguratorTest(
+      executor, MakeTestRequest("req-tamper-cb", server.Url("/check"), "GET"));
+
+  ASSERT_EQ(nullptr, response.error_code());
+  ASSERT_NE(nullptr, response.status_code());
+  ASSERT_EQ(200, *response.status_code());
+  ASSERT_NE(nullptr, response.body());
+  const std::string body(response.body()->begin(), response.body()->end());
+  ASSERT_EQ(std::string("async"), body);
+  ASSERT_EQ(0, tamper.dummy_callback_calls.load());
+
+  executor.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_CancelDuringRequestConfigurator_ClosesDirectlyAndReturnsCancel) {
+  ScopedConfiguratorReset guard;
+
+  struct HookSyncState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool hook_entered = false;
+    bool allow_return = false;
+  } hook_sync;
+
+  struct HookReleaseGuard {
+    HookSyncState* s;
+    ~HookReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->allow_return = true;
+      }
+      s->cv.notify_all();
+    }
+  } release_guard{&hook_sync};
+
+  auto req_hook = [](TurboWinHttpHandle /*request_handle*/,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    auto* s = static_cast<HookSyncState*>(user_data);
+    {
+      std::lock_guard<std::mutex> lock(s->mtx);
+      s->hook_entered = true;
+    }
+    s->cv.notify_all();
+
+    std::unique_lock<std::mutex> lock(s->mtx);
+    s->cv.wait_for(lock, std::chrono::seconds(5),
+                   [&] { return s->allow_return; });
+    return true;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &hook_sync));
+
+  // Declare callback state BEFORE executor so ~TurboHttpExecutor() finishes
+  // callbacks before captured state is destroyed on unwind.
+  std::mutex res_mtx;
+  std::condition_variable res_cv;
+  std::optional<TurboHttpResponse> final_res;
+  std::atomic<int> call_count{0};
+
+  TurboHttpExecutor executor;
+  executor.Execute(
+      MakeTestRequest("req-cancel-in-hook", "https://example.com/", "GET"),
+      [&](TurboHttpResponse res) {
+        call_count.fetch_add(1);
+        {
+          std::lock_guard<std::mutex> lock(res_mtx);
+          final_res = std::move(res);
+        }
+        res_cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_sync.mtx);
+    ASSERT_TRUE(hook_sync.cv.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return hook_sync.hook_entered; }));
+  }
+
+  // Cancel arrives BEFORE WinHttpSetStatusCallback / handle registration; the
+  // handle must be closed directly without hanging on HANDLE_CLOSING.
+  executor.Cancel("req-cancel-in-hook");
+  {
+    std::lock_guard<std::mutex> lock(hook_sync.mtx);
+    hook_sync.allow_return = true;
+  }
+  hook_sync.cv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lock(res_mtx);
+    ASSERT_TRUE(res_cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return final_res.has_value(); }));
+  }
+
+  ASSERT_EQ(1, call_count.load());
+  ASSERT_NE(nullptr, final_res->error_code());
+  ASSERT_EQ(std::string("cancel"), *final_res->error_code());
+  ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
+
+  executor.Shutdown();
 }
 
 }  // namespace test
