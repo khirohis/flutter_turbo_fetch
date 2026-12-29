@@ -40,10 +40,14 @@ class TurboHttpExecutor {
 
   virtual void Shutdown();
 
+  // Returns true when invoked on the internal libcurl event-loop thread.
+  bool IsOnEventLoopThread() const;
+
   size_t active_request_count() const;
   bool has_active_request(const std::string& request_id) const;
 
  private:
+  bool IsShutDown() const;
   void ExecuteValidated(ValidatedCurlRequest&& validated,
                         std::function<void(TurboHttpResponse)> on_result);
   void UnregisterRequestLocked(const std::string& request_id,
@@ -53,11 +57,10 @@ class TurboHttpExecutor {
   TransportOverride transport_override_;
 
   mutable std::mutex mutex_;
-  std::unordered_map<std::string, std::shared_ptr<CurlRequestContext>>
+  std::unordered_map<std::string,
+                     std::vector<std::shared_ptr<CurlRequestContext>>>
       active_requests_;
-  // Populated only when a duplicate request_id supersedes an in-flight request,
-  // avoiding a second hash-table insert/erase on the common path.
-  std::vector<std::shared_ptr<CurlRequestContext>> overflow_contexts_;
+  size_t active_request_count_ = 0;
   bool is_shutdown_ = false;
 };
 

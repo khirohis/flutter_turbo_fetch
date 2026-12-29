@@ -5,11 +5,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -35,22 +37,32 @@ class CurlMultiTransport {
 
   // Enqueues a validated request without invoking Wakeup() (caller must call
   // Wakeup() outside its own mutex when *out_should_wakeup is true).
-  // Returns false if transport has already been shut down.
+  // Returns false if transport has already been shut down (*out_start_failed
+  // is false) or if the event-loop thread could not be started
+  // (*out_start_failed is true, with internal state rolled back).
   bool Enqueue(ValidatedCurlRequest request,
                std::shared_ptr<CurlRequestContext> ctx,
                std::function<void(TurboHttpResponse)> on_complete,
-               bool* out_should_wakeup);
+               bool* out_should_wakeup,
+               bool* out_start_failed = nullptr,
+               std::string* out_error_message = nullptr);
 
   // Wakes curl_multi_poll() outside caller locks.
   void Wakeup();
 
-  // Marks that at least one active request was cancelled and wakes curl_multi_poll().
+  // Marks that at least one active request was canceled and wakes curl_multi_poll().
   void WakeupForCancel();
 
-  // Cancels all pending/in-flight transfers and joins the event-loop thread.
-  void Shutdown();
+  // Cancels all pending/in-flight transfers and waits for event-loop exit and
+  // teardown completion. Returns false without self-joining when invoked
+  // reentrantly from the event-loop thread.
+  bool Shutdown();
 
-  // Builds the curl_slist of headers (including Expect: suppression when needed).
+  // Returns true if the current thread is this transport's event-loop thread.
+  bool IsOnEventLoopThread() const;
+
+  // Builds the curl_slist of headers (using "Name;" for empty values and
+  // suppressing Expect: 100-continue unless supplied by caller).
   static struct curl_slist* BuildCurlHeaderList(
       const ValidatedCurlRequest& request);
 
@@ -91,12 +103,12 @@ class CurlMultiTransport {
     size_t timed_in_flight_count = 0;
   };
 
-  void EnsureEventLoopStartedLocked();
-  void RunEventLoop(CURLM* multi_handle);
+  bool EnsureEventLoopStartedLocked(std::string* out_error_message);
+  void RunEventLoop();
 
-  static void RegisterPendingBatch(EventLoopState& state,
-                                   std::deque<PendingRequest>& batch,
-                                   bool should_stop);
+  void RegisterPendingBatch(EventLoopState& state,
+                            std::deque<PendingRequest>& batch,
+                            bool should_stop);
   static void AbortInactiveOrTimedOut(EventLoopState& state,
                                       bool should_stop,
                                       bool cancel_flag);
@@ -135,11 +147,17 @@ class CurlMultiTransport {
 
   TurboSessionManager& session_manager_;
 
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
+  std::condition_variable idle_cv_;
+  std::condition_variable shutdown_cv_;
   std::deque<PendingRequest> pending_requests_;
   std::thread event_loop_thread_;
+  std::thread::id event_loop_thread_id_{};
   bool event_loop_started_ = false;
+  bool event_loop_exited_ = false;
   bool stop_requested_ = false;
+  bool teardown_started_ = false;
+  bool teardown_done_ = false;
   std::atomic<bool> has_pending_or_stop_{false};
   std::atomic<bool> cancel_requested_{false};
 };

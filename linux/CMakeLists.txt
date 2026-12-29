@@ -77,6 +77,7 @@ if(BUILD_TESTING)
   set(TEST_BINARY_NAME "${PROJECT_NAME}_linux_test")
 
   add_executable(${TEST_BINARY_NAME}
+    "test/loopback_http_server.h"
     "test/turbo_session_manager_test.cpp"
     "test/turbo_http_executor_test.cpp"
     "test/flutter_turbo_fetch_plugin_test.cpp"

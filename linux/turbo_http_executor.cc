@@ -1,5 +1,6 @@
 #include "turbo_http_executor.h"
 
+#include <algorithm>
 #include <exception>
 #include <utility>
 #include <vector>
@@ -16,47 +17,70 @@ TurboHttpExecutor::TurboHttpExecutor(TurboSessionManager& session_manager,
 
 TurboHttpExecutor::~TurboHttpExecutor() { Shutdown(); }
 
+bool TurboHttpExecutor::IsOnEventLoopThread() const {
+  return !transport_override_ && transport_.IsOnEventLoopThread();
+}
+
+bool TurboHttpExecutor::IsShutDown() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return is_shutdown_;
+}
+
 size_t TurboHttpExecutor::active_request_count() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return active_requests_.size() + overflow_contexts_.size();
+  return active_request_count_;
 }
 
 bool TurboHttpExecutor::has_active_request(
     const std::string& request_id) const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return active_requests_.find(request_id) != active_requests_.end();
+  auto it = active_requests_.find(request_id);
+  return it != active_requests_.end() && !it->second.empty();
 }
 
 void TurboHttpExecutor::UnregisterRequestLocked(
     const std::string& request_id,
     const std::shared_ptr<CurlRequestContext>& ctx) {
   auto it = active_requests_.find(request_id);
-  if (it != active_requests_.end() && it->second == ctx) {
-    active_requests_.erase(it);
+  if (it == active_requests_.end()) {
     return;
   }
 
-  for (size_t i = 0; i < overflow_contexts_.size(); ++i) {
-    if (overflow_contexts_[i] == ctx) {
-      overflow_contexts_[i] = std::move(overflow_contexts_.back());
-      overflow_contexts_.pop_back();
-      return;
-    }
+  auto& entries = it->second;
+  const size_t before = entries.size();
+  entries.erase(std::remove(entries.begin(), entries.end(), ctx),
+                entries.end());
+  const size_t removed = before - entries.size();
+  if (removed <= active_request_count_) {
+    active_request_count_ -= removed;
+  } else {
+    active_request_count_ = 0;
+  }
+  if (entries.empty()) {
+    active_requests_.erase(it);
   }
 }
 
 void TurboHttpExecutor::CancelRequest(const std::string& request_id) {
-  std::shared_ptr<CurlRequestContext> ctx;
+  if (request_id.empty()) {
+    return;
+  }
+
+  std::vector<std::shared_ptr<CurlRequestContext>> to_cancel;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = active_requests_.find(request_id);
     if (it != active_requests_.end()) {
-      ctx = it->second;
+      to_cancel = it->second;
     }
   }
 
-  if (ctx != nullptr) {
-    ctx->is_cancelled.store(true, std::memory_order_release);
+  if (!to_cancel.empty()) {
+    for (auto& ctx : to_cancel) {
+      if (ctx != nullptr) {
+        ctx->is_canceled.store(true, std::memory_order_release);
+      }
+    }
     if (!transport_override_) {
       transport_.WakeupForCancel();
     }
@@ -67,26 +91,27 @@ void TurboHttpExecutor::Shutdown() {
   std::vector<std::shared_ptr<CurlRequestContext>> to_cancel;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (is_shutdown_) {
-      return;
-    }
     is_shutdown_ = true;
-    to_cancel.reserve(active_requests_.size() + overflow_contexts_.size());
-    for (auto& [id, ctx] : active_requests_) {
+    to_cancel.reserve(active_request_count_);
+    for (auto& [id, entries] : active_requests_) {
       (void)id;
-      to_cancel.push_back(std::move(ctx));
-    }
-    for (auto& ctx : overflow_contexts_) {
-      to_cancel.push_back(std::move(ctx));
+      for (auto& ctx : entries) {
+        to_cancel.push_back(std::move(ctx));
+      }
     }
     active_requests_.clear();
-    overflow_contexts_.clear();
+    active_request_count_ = 0;
   }
 
   for (auto& ctx : to_cancel) {
-    ctx->is_cancelled.store(true, std::memory_order_release);
+    if (ctx != nullptr) {
+      ctx->is_canceled.store(true, std::memory_order_release);
+    }
   }
 
+  // Always delegate to transport_.Shutdown() so all concurrent external
+  // Shutdown() callers wait for event-loop exit and teardown completion
+  // (while reentrant calls on the event-loop thread return without self-join).
   if (!transport_override_) {
     transport_.Shutdown();
   }
@@ -95,6 +120,16 @@ void TurboHttpExecutor::Shutdown() {
 void TurboHttpExecutor::Execute(
     const TurboHttpRequest& request,
     std::function<void(TurboHttpResponse)> on_result) {
+  // 1. Shutdown check precedes pre-validation; invoke callback outside mutex_.
+  if (IsShutDown()) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kCancel,
+                                  "Executor is shut down."));
+    }
+    return;
+  }
+
+  // 2. Synchronous pre-dispatch validation & normalization.
   ValidatedCurlRequest validated;
   std::string validation_error;
   if (!ValidateCurlRequest(request, &validated, &validation_error)) {
@@ -110,6 +145,16 @@ void TurboHttpExecutor::Execute(
 void TurboHttpExecutor::Execute(
     TurboHttpRequest&& request,
     std::function<void(TurboHttpResponse)> on_result) {
+  // 1. Shutdown check precedes pre-validation; invoke callback outside mutex_.
+  if (IsShutDown()) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kCancel,
+                                  "Executor is shut down."));
+    }
+    return;
+  }
+
+  // 2. Synchronous pre-dispatch validation & normalization.
   ValidatedCurlRequest validated;
   std::string validation_error;
   if (!ValidateCurlRequest(std::move(request), &validated, &validation_error)) {
@@ -147,22 +192,24 @@ void TurboHttpExecutor::ExecuteValidated(
   // under mutex_ so Shutdown() cannot complete transport shutdown while a new
   // request is still mid-submission.
   bool shut_down = false;
+  bool start_failed = false;
+  std::string start_error;
   bool should_wakeup = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (is_shutdown_) {
       shut_down = true;
     } else {
-      auto [it, inserted] = active_requests_.emplace(request_id, ctx);
-      if (!inserted) {
-        overflow_contexts_.push_back(std::move(it->second));
-        it->second = ctx;
-      }
+      active_requests_[request_id].push_back(ctx);
+      ++active_request_count_;
       if (!transport_override_) {
         if (!transport_.Enqueue(std::move(validated), ctx,
-                                std::move(complete_once), &should_wakeup)) {
+                                std::move(complete_once), &should_wakeup,
+                                &start_failed, &start_error)) {
           UnregisterRequestLocked(request_id, ctx);
-          shut_down = true;
+          if (!start_failed) {
+            shut_down = true;
+          }
         }
       }
     }
@@ -172,6 +219,17 @@ void TurboHttpExecutor::ExecuteValidated(
     auto cb = std::move(ctx->on_result);
     if (cb) {
       cb(MakeErrorResponse(TurboErrorCodes::kCancel, "Executor is shut down."));
+    }
+    return;
+  }
+
+  if (start_failed) {
+    auto cb = std::move(ctx->on_result);
+    if (cb) {
+      cb(MakeErrorResponse(
+          TurboErrorCodes::kUnknown,
+          start_error.empty() ? "Failed to start libcurl event-loop thread."
+                              : start_error));
     }
     return;
   }

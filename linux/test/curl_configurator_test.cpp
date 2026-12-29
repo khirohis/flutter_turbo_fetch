@@ -3,9 +3,6 @@
 #include "include/flutter_turbo_fetch/flutter_turbo_fetch_plugin.h"
 
 #include <curl/curl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +22,7 @@
 #include "curl_configurator_registry.h"
 #include "curl_helpers.h"
 #include "curl_transport.h"
+#include "test/loopback_http_server.h"
 #include "test/test_assertions.h"
 #include "turbo_http_executor.h"
 #include "turbo_session_manager.h"
@@ -50,95 +48,6 @@ class ScopedCurlConfiguratorReset {
   ScopedCurlConfiguratorReset& operator=(const ScopedCurlConfiguratorReset&) =
       delete;
 };
-
-class ConfiguratorLoopbackServer {
- public:
-  using Handler = std::function<void(int client_fd, const std::string& req)>;
-
-  explicit ConfiguratorLoopbackServer(Handler handler)
-      : handler_(std::move(handler)) {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_TRUE(listen_fd_ >= 0);
-
-    int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    ASSERT_EQ(0, ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr),
-                        sizeof(addr)));
-    ASSERT_EQ(0, ::listen(listen_fd_, 8));
-
-    socklen_t len = sizeof(addr);
-    ASSERT_EQ(0, ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr),
-                               &len));
-    port_ = ntohs(addr.sin_port);
-
-    server_thread_ = std::thread([this]() { ServeLoop(); });
-  }
-
-  ~ConfiguratorLoopbackServer() { Stop(); }
-
-  ConfiguratorLoopbackServer(const ConfiguratorLoopbackServer&) = delete;
-  ConfiguratorLoopbackServer& operator=(const ConfiguratorLoopbackServer&) =
-      delete;
-
-  uint16_t port() const { return port_; }
-
-  void Stop() {
-    if (stopped_.exchange(true)) return;
-    if (listen_fd_ >= 0) {
-      ::shutdown(listen_fd_, SHUT_RDWR);
-    }
-    if (server_thread_.joinable()) {
-      server_thread_.join();
-    }
-    if (listen_fd_ >= 0) {
-      ::close(listen_fd_);
-      listen_fd_ = -1;
-    }
-  }
-
- private:
-  void ServeLoop() {
-    while (!stopped_.load()) {
-      int client_fd = ::accept(listen_fd_, nullptr, nullptr);
-      if (client_fd < 0) {
-        break;
-      }
-      std::string raw_req;
-      char buf[1024];
-      while (raw_req.find("\r\n\r\n") == std::string::npos) {
-        ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        raw_req.append(buf, static_cast<size_t>(n));
-      }
-      if (!raw_req.empty()) {
-        handler_(client_fd, raw_req);
-      }
-      ::close(client_fd);
-    }
-  }
-
-  Handler handler_;
-  int listen_fd_ = -1;
-  uint16_t port_ = 0;
-  std::atomic<bool> stopped_{false};
-  std::thread server_thread_;
-};
-
-void SendAll(int fd, const std::string& data) {
-  size_t sent = 0;
-  while (sent < data.size()) {
-    ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
-    if (n <= 0) {
-      break;
-    }
-    sent += static_cast<size_t>(n);
-  }
-}
 
 TurboHttpRequest MakeConfiguratorRequest(
     const std::string& request_id = "cfg-req",
@@ -171,8 +80,8 @@ TurboHttpResponse ExecuteSyncForConfiguratorTest(
     {
       std::lock_guard<std::mutex> lock(mtx);
       result_opt = std::move(response);
+      cv.notify_one();
     }
-    cv.notify_one();
   });
 
   std::unique_lock<std::mutex> lock(mtx);
@@ -285,14 +194,13 @@ TURBO_TEST(CurlConfigurator_SetBeforeInit_SupportsOverwriteAndNullReset) {
     ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
                                 nullptr, nullptr));
 
-    ConfiguratorLoopbackServer server([](int client_fd,
-                                         const std::string& /*req*/) {
-      SendAll(client_fd,
-              "HTTP/1.1 200 OK\r\n"
-              "Content-Length: 2\r\n"
-              "Connection: close\r\n"
-              "\r\n"
-              "ok");
+    LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+      return std::string(
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: 2\r\n"
+          "Connection: close\r\n"
+          "\r\n"
+          "ok");
     });
 
     TurboSessionManager manager;
@@ -394,18 +302,19 @@ TURBO_TEST(
                 &NoOpRequestConfigurator, nullptr));
 
   std::mutex req_mtx;
-  std::string captured_request;
-  ConfiguratorLoopbackServer server([&](int client_fd, const std::string& req) {
+  std::string captured_user_agent;
+  LoopbackHttpServer server([&](const RecordedHttpRequest& req) {
     {
       std::lock_guard<std::mutex> lock(req_mtx);
-      captured_request = req;
+      auto it = req.headers.find("user-agent");
+      captured_user_agent = (it != req.headers.end()) ? it->second : "";
     }
-    SendAll(client_fd,
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Length: 2\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "ok");
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
   });
 
   TurboHttpExecutor executor(manager);
@@ -419,8 +328,7 @@ TURBO_TEST(
   ASSERT_EQ(1, hook_calls.load());
   {
     std::lock_guard<std::mutex> lock(req_mtx);
-    ASSERT_TRUE(captured_request.find("User-Agent: TurboPersist/1.0") !=
-                std::string::npos);
+    ASSERT_EQ(std::string("TurboPersist/1.0"), captured_user_agent);
   }
 
   executor.Shutdown();
@@ -560,7 +468,9 @@ TURBO_TEST(
 
   struct Case {
     std::string url;
+    std::string expected_url;
     std::string method;
+    std::string expected_method;
     std::string expected_host;
     uint16_t expected_port;
     bool expected_is_https;
@@ -568,14 +478,18 @@ TURBO_TEST(
   };
 
   const std::vector<Case> cases = {
-      {"https://example.com:8443/v1/items?a=1&b=2#frag", "POST", "example.com",
-       8443, true, "/v1/items?a=1&b=2"},
-      {"http://localhost", "GET", "localhost", 80, false, "/"},
-      {"https://api.example.com?token=abc#sec", "DELETE", "api.example.com",
-       443, true, "/?token=abc"},
-      {"https://user:pass@[::1]:9443/ipv6/path?q=1", "PUT", "[::1]", 9443, true,
-       "/ipv6/path?q=1"},
-      {"http://[::1]/plain", "HEAD", "[::1]", 80, false, "/plain"},
+      {"https://example.com:8443/v1/items?a=1&b=2#frag",
+       "https://example.com:8443/v1/items?a=1&b=2", "post", "POST",
+       "example.com", 8443, true, "/v1/items?a=1&b=2"},
+      {"http://localhost", "http://localhost", "get", "GET", "localhost", 80,
+       false, "/"},
+      {"https://api.example.com?token=abc#sec",
+       "https://api.example.com?token=abc", "delete", "DELETE",
+       "api.example.com", 443, true, "/?token=abc"},
+      {"https://[::1]:9443/ipv6/path?q=1", "https://[::1]:9443/ipv6/path?q=1",
+       "put", "PUT", "[::1]", 9443, true, "/ipv6/path?q=1"},
+      {"http://[::1]/plain", "http://[::1]/plain", "HEAD", "HEAD", "[::1]", 80,
+       false, "/plain"},
   };
 
   for (size_t i = 0; i < cases.size(); ++i) {
@@ -590,11 +504,11 @@ TURBO_TEST(
   for (size_t i = 0; i < cases.size(); ++i) {
     ASSERT_TRUE(captured[i].all_pointers_non_null);
     ASSERT_EQ(sizeof(TurboCurlRequestInfo), captured[i].struct_size);
-    ASSERT_EQ(cases[i].url, captured[i].url);
+    ASSERT_EQ(cases[i].expected_url, captured[i].url);
     ASSERT_EQ(cases[i].expected_host, captured[i].host);
     ASSERT_EQ(cases[i].expected_port, captured[i].port);
     ASSERT_EQ(cases[i].expected_is_https, captured[i].is_https);
-    ASSERT_EQ(cases[i].method, captured[i].method);
+    ASSERT_EQ(cases[i].expected_method, captured[i].method);
     ASSERT_EQ(cases[i].expected_path_and_query, captured[i].path_and_query);
   }
 
@@ -607,52 +521,58 @@ TURBO_TEST(
   ScopedCurlConfiguratorReset guard;
 
   std::mutex req_mtx;
-  std::string last_request;
+  std::string last_user_agent;
   std::mutex slow_mtx;
   std::condition_variable slow_cv;
   bool release_slow = false;
-  ConfiguratorLoopbackServer server([&](int client_fd, const std::string& req) {
+  LoopbackHttpServer server([&](int client_fd, const RecordedHttpRequest& req) {
     {
       std::lock_guard<std::mutex> lock(req_mtx);
-      last_request = req;
+      auto it = req.headers.find("user-agent");
+      last_user_agent = (it != req.headers.end()) ? it->second : "";
     }
-    if (req.rfind("GET /custom", 0) == 0) {
-      SendAll(client_fd,
-              "HTTP/1.1 200 OK\r\n"
-              "X-Echo: preserved\r\n"
-              "Content-Length: 5\r\n"
-              "Connection: close\r\n"
-              "\r\n"
-              "hello");
-    } else if (req.rfind("GET /redir-stop", 0) == 0) {
-      SendAll(client_fd,
-              "HTTP/1.1 302 Found\r\n"
-              "Location: /custom\r\n"
-              "Content-Length: 0\r\n"
-              "Connection: close\r\n"
-              "\r\n");
-    } else if (req.rfind("GET /redir-file", 0) == 0) {
-      SendAll(client_fd,
-              "HTTP/1.1 302 Found\r\n"
-              "Location: file:///etc/hosts\r\n"
-              "Content-Length: 0\r\n"
-              "Connection: close\r\n"
-              "\r\n");
-    } else if (req.rfind("GET /redir-hop1", 0) == 0) {
-      SendAll(client_fd,
-              "HTTP/1.1 302 Found\r\n"
-              "Location: /redir-hop2\r\n"
-              "Content-Length: 0\r\n"
-              "Connection: close\r\n"
-              "\r\n");
-    } else if (req.rfind("GET /redir-hop2", 0) == 0) {
-      SendAll(client_fd,
-              "HTTP/1.1 302 Found\r\n"
-              "Location: /custom\r\n"
-              "Content-Length: 0\r\n"
-              "Connection: close\r\n"
-              "\r\n");
-    } else if (req.rfind("GET /slow", 0) == 0) {
+    if (req.method == "GET" && req.target == "/custom") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 200 OK\r\n"
+          "X-Echo: preserved\r\n"
+          "Content-Length: 5\r\n"
+          "Connection: close\r\n"
+          "\r\n"
+          "hello");
+    } else if (req.method == "GET" && req.target == "/redir-stop") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /custom\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.method == "GET" && req.target == "/redir-file") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: file:///etc/hosts\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.method == "GET" && req.target == "/redir-hop1") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /redir-hop2\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.method == "GET" && req.target == "/redir-hop2") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /custom\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.method == "GET" && req.target == "/slow") {
       std::unique_lock<std::mutex> lock(slow_mtx);
       slow_cv.wait_for(lock, std::chrono::seconds(2),
                        [&] { return release_slow; });
@@ -711,8 +631,7 @@ TURBO_TEST(
     ASSERT_EQ(std::string("preserved"), res.headers().at("x-echo")[0]);
     ASSERT_EQ(std::vector<uint8_t>({'h', 'e', 'l', 'l', 'o'}), *res.body());
     std::lock_guard<std::mutex> lock(req_mtx);
-    ASSERT_TRUE(last_request.find("User-Agent: TurboCurlCustom/2.0") !=
-                std::string::npos);
+    ASSERT_EQ(std::string("TurboCurlCustom/2.0"), last_user_agent);
   }
 
   // 2. followRedirects == false overrides CURLOPT_FOLLOWLOCATION = 1L set by
@@ -767,8 +686,8 @@ TURBO_TEST(
   {
     std::lock_guard<std::mutex> lock(slow_mtx);
     release_slow = true;
+    slow_cv.notify_all();
   }
-  slow_cv.notify_all();
 
   executor.Shutdown();
   manager.Shutdown();
@@ -781,19 +700,20 @@ TURBO_TEST(
 
   std::atomic<int> server_hits{0};
   std::mutex req_mtx;
-  std::string captured_request;
-  ConfiguratorLoopbackServer server([&](int client_fd, const std::string& req) {
+  std::string captured_user_agent;
+  LoopbackHttpServer server([&](const RecordedHttpRequest& req) {
     server_hits.fetch_add(1);
     {
       std::lock_guard<std::mutex> lock(req_mtx);
-      captured_request = req;
+      auto it = req.headers.find("user-agent");
+      captured_user_agent = (it != req.headers.end()) ? it->second : "";
     }
-    SendAll(client_fd,
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Length: 2\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "ok");
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
   });
 
   enum class Mode { kReturnFalse, kThrowStdException, kThrowUnknown, kSucceed };
@@ -875,7 +795,7 @@ TURBO_TEST(
     ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
     ASSERT_EQ(1, server_hits.load());
     std::lock_guard<std::mutex> lock(req_mtx);
-    ASSERT_TRUE(captured_request.find("ShouldNotLeak/0.0") ==
+    ASSERT_TRUE(captured_user_agent.find("ShouldNotLeak/0.0") ==
                 std::string::npos);
   }
 
@@ -885,7 +805,7 @@ TURBO_TEST(
 }
 
 TURBO_TEST(
-    CurlConfigurator_PreCancelledRequestContext_SkipsConfiguratorAndReturnsCancel) {
+    CurlConfigurator_PreCanceledRequestContext_SkipsConfiguratorAndReturnsCancel) {
   ScopedCurlConfiguratorReset guard;
 
   std::atomic<int> hook_calls{0};
@@ -908,7 +828,7 @@ TURBO_TEST(
                                   &validated, &err));
 
   auto ctx = std::make_shared<CurlRequestContext>();
-  ctx->is_cancelled.store(true, std::memory_order_release);
+  ctx->is_canceled.store(true, std::memory_order_release);
 
   std::mutex mtx;
   std::condition_variable cv;
@@ -921,8 +841,8 @@ TURBO_TEST(
         {
           std::lock_guard<std::mutex> lock(mtx);
           result_opt = std::move(res);
+          cv.notify_one();
         }
-        cv.notify_one();
       },
       &should_wakeup));
   if (should_wakeup) {
@@ -935,6 +855,8 @@ TURBO_TEST(
   ASSERT_NE(nullptr, result_opt->error_code());
   ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *result_opt->error_code());
   ASSERT_EQ(0, hook_calls.load());
+  // Pre-canceled request must NOT acquire CURLM or irreversibly lock registry.
+  ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
 
   transport.Shutdown();
   manager.Shutdown();
@@ -944,14 +866,13 @@ TURBO_TEST(
     CurlConfigurator_ConcurrentInitAndRegistration_IsThreadSafeAndFailClosed) {
   ScopedCurlConfiguratorReset guard;
 
-  ConfiguratorLoopbackServer server([](int client_fd,
-                                       const std::string& /*req*/) {
-    SendAll(client_fd,
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Length: 2\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "ok");
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
   });
 
   const std::string url =
@@ -988,8 +909,8 @@ TURBO_TEST(
             {
               std::lock_guard<std::mutex> lock(req_done_mtx);
               result_opt = std::move(response);
+              req_done_cv.notify_one();
             }
-            req_done_cv.notify_one();
           });
       std::unique_lock<std::mutex> lock(req_done_mtx);
       if (req_done_cv.wait_for(lock, std::chrono::seconds(5),
@@ -1025,8 +946,8 @@ TURBO_TEST(
   {
     std::lock_guard<std::mutex> lock(start_mtx);
     start = true;
+    start_cv.notify_all();
   }
-  start_cv.notify_all();
 
   for (auto& th : threads) {
     th.join();
@@ -1040,6 +961,197 @@ TURBO_TEST(
             flutter_turbo_fetch_curl_set_request_configurator(
                 &NoOpRequestConfigurator, nullptr));
 
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_ReentrantShutdown_FromConfiguratorHook_DoesNotDeadlockOrTerminate) {
+  ScopedCurlConfiguratorReset guard;
+
+  struct HookState {
+    TurboHttpExecutor* executor = nullptr;
+    std::atomic<int> calls{0};
+  } hook_state;
+
+  auto hook = [](TurboCurlHandle /*easy_handle*/,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* user_data) -> bool {
+    auto* state = static_cast<HookState*>(user_data);
+    state->calls.fetch_add(1);
+    state->executor->Shutdown();  // Reentrant on event-loop thread.
+    return false;
+  };
+
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              hook, &hook_state));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+  hook_state.executor = &executor;
+
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor, MakeConfiguratorRequest("reentrant-hook-shutdown"));
+  ASSERT_NE(nullptr, res.error_code());
+  // Reentrant Shutdown() sets canceled before hook returns false; cancel takes
+  // precedence over unknown (native-layer.md §5.1).
+  ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *res.error_code());
+  ASSERT_EQ(1, hook_state.calls.load());
+
+  // External Shutdown() completes final join cleanly.
+  executor.Shutdown();
+  manager.Shutdown();
+}
+
+TURBO_TEST(
+    CurlConfigurator_ConnectTimeoutZeroOrNegative_OverridesHookConnectTimeout) {
+  ScopedCurlConfiguratorReset guard;
+
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
+  });
+
+  // Hook sets an explicit CURLOPT_CONNECTTIMEOUT_MS = 1L. Passing
+  // connectTimeoutMs <= 0 on the Dio request must explicitly reset
+  // CURLOPT_CONNECTTIMEOUT_MS to 0L (libcurl's built-in 300s default) and
+  // disable the plugin's connect phase timer.
+  auto hook = [](TurboCurlHandle easy_handle,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* /*user_data*/) -> bool {
+    return curl_easy_setopt(easy_handle, CURLOPT_CONNECTTIMEOUT_MS, 1L) ==
+           CURLE_OK;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, nullptr));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  for (int64_t ct : {int64_t{0}, int64_t{-5}}) {
+    auto res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest(
+                      "ct-reset-" + std::to_string(ct), server.Url("/ok"),
+                      "GET", /*follow_redirects=*/true,
+                      /*allow_bad_certificates=*/false,
+                      /*connect_timeout_ms=*/ct));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+  }
+
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_SlowHook_DoesNotConsumeConnectTimeoutOfCurrentOrNextRequest) {
+  ScopedCurlConfiguratorReset guard;
+
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
+  });
+
+  // Simulate a slow configurator hook (~120ms) on the first request; a request
+  // with connectTimeoutMs = 80ms must measure its start_time AFTER the hook
+  // completes rather than from a pre-hook batch_now timestamp.
+  auto slow_hook = [](TurboCurlHandle /*easy_handle*/,
+                      const TurboCurlRequestInfo* /*info*/,
+                      void* /*user_data*/) -> bool {
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    return true;
+  };
+
+  ASSERT_EQ(kTurboCurlOk, flutter_turbo_fetch_curl_set_request_configurator(
+                              slow_hook, nullptr));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor, MakeConfiguratorRequest(
+                    "slow-hook-ct", server.Url("/ok"), "GET",
+                    /*follow_redirects=*/true,
+                    /*allow_bad_certificates=*/false,
+                    /*connect_timeout_ms=*/80));
+  ASSERT_EQ(nullptr, res.error_code());
+  ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_RedirectHop2BodyTimeoutWithHookTimeoutMs_ClassifiesAsReceiveTimeout) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::mutex stall_mtx;
+  std::condition_variable stall_cv;
+  bool release_stall = false;
+
+  LoopbackHttpServer server([&](int client_fd,
+                                const RecordedHttpRequest& req) {
+    if (req.target == "/hop1") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /hop2-body-stall\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.target == "/hop2-body-stall") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: 100\r\n"
+          "Connection: close\r\n"
+          "\r\n"
+          "hi");
+      std::unique_lock<std::mutex> lock(stall_mtx);
+      stall_cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return release_stall; });
+    }
+  });
+
+  // Configurator sets CURLOPT_TIMEOUT_MS = 150L while Dio timeouts are all
+  // unset (XferInfoCallback disabled). Because hop 2 already delivered 200 OK
+  // headers and stalled mid-body, the timeout must classify as receiveTimeout
+  // rather than being overwritten to connectionTimeout.
+  auto hook = [](TurboCurlHandle easy_handle,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* /*user_data*/) -> bool {
+    return curl_easy_setopt(easy_handle, CURLOPT_TIMEOUT_MS, 150L) == CURLE_OK;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, nullptr));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor, MakeConfiguratorRequest("hook-redir-body-timeout",
+                                        server.Url("/hop1"), "GET"));
+  ASSERT_NE(nullptr, res.error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kReceiveTimeout), *res.error_code());
+
+  {
+    std::lock_guard<std::mutex> lock(stall_mtx);
+    release_stall = true;
+    stall_cv.notify_all();
+  }
   executor.Shutdown();
   manager.Shutdown();
   server.Stop();

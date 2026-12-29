@@ -9,6 +9,8 @@ namespace flutter_turbo_fetch {
 
 class TurboSessionManager {
  public:
+  static constexpr long kMaxCachedConnections = 32L;
+
   TurboSessionManager();
   ~TurboSessionManager();
 

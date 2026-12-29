@@ -1,10 +1,14 @@
 #include "flutter_turbo_fetch_plugin.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
+#include "test/loopback_http_server.h"
 #include "test/test_assertions.h"
 
 namespace flutter_turbo_fetch {
@@ -42,7 +46,7 @@ TURBO_TEST(FlutterTurboFetchPlugin_ExecuteAndCancelDelegateToExecutor) {
 
   ASSERT_NE(nullptr, captured_ctx.get());
   plugin.CancelRequest("test-plugin-req");
-  ASSERT_TRUE(captured_ctx->is_cancelled.load());
+  ASSERT_TRUE(captured_ctx->is_canceled.load());
 
   captured_complete(MakeCancelResponse());
   ASSERT_EQ(1, callback_count.load());
@@ -72,8 +76,65 @@ TURBO_TEST(FlutterTurboFetchPlugin_Shutdown_CleansUpExecutorAndOwnedSessionSafel
 
   ASSERT_EQ(1, callback_count.load());
 
+  // Invalid request after Shutdown must also return cancel (shutdown precedes
+  // pre-validation).
+  TurboHttpRequest invalid_req("", "ftp://invalid.example.com", "BAD METHOD",
+                               {}, nullptr, &timeout_ms, &timeout_ms,
+                               &timeout_ms, true, false, nullptr);
+  plugin.Execute(invalid_req, [&](const TurboHttpResponse& res) {
+    if (res.error_code() != nullptr &&
+        *res.error_code() == TurboErrorCodes::kCancel) {
+      callback_count.fetch_add(1);
+    }
+  });
+  ASSERT_EQ(2, callback_count.load());
+
   // Repeated Shutdown must be idempotent and safe.
   plugin.Shutdown();
+}
+
+TURBO_TEST(
+    FlutterTurboFetchPlugin_ReentrantShutdown_FromCompletionCallback_DoesNotUafOrTerminate) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return std::string(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 2\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+        "ok");
+  });
+
+  FlutterTurboFetchPlugin plugin;
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  bool callback_done = false;
+  std::atomic<int> callback_count{0};
+
+  TurboHttpRequest req("plugin-reentrant-shutdown", server.Url("/ok"), "GET");
+  plugin.Execute(req, [&](const TurboHttpResponse& res) {
+    callback_count.fetch_add(1);
+    ASSERT_EQ(nullptr, res.error_code());
+    // Reentrant Shutdown() on the event-loop thread must neither self-join nor
+    // call curl_multi_cleanup() while the event loop is still active.
+    plugin.Shutdown();
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      callback_done = true;
+      cv.notify_one();
+    }
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(mtx);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5),
+                            [&] { return callback_done; }));
+  }
+
+  // External Shutdown() completes event-loop join and CURLM cleanup cleanly.
+  plugin.Shutdown();
+  ASSERT_EQ(1, callback_count.load());
+  server.Stop();
 }
 
 }  // namespace test
