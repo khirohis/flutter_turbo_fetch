@@ -266,6 +266,10 @@ std::string ToLowerAscii(std::string_view str);
 // Case-insensitive ASCII equality check without allocation.
 bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs);
 
+// Ensures text is valid UTF-8 with no embedded NUL bytes, replacing any
+// embedded NUL or invalid UTF-8 sequences with U+FFFD (\xEF\xBF\xBD).
+std::string SanitizeUtf8Text(std::string_view input);
+
 // Response constructors for error, cancellation, and size-limit outcomes.
 TurboHttpResponse MakeErrorResponse(std::string_view code,
                                     std::string_view message);

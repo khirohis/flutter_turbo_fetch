@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <limits>
 
 namespace flutter_turbo_fetch {
 
@@ -9,12 +10,14 @@ namespace {
 
 constexpr size_t kInitialUnknownBodyBytes = 8 * 1024;
 constexpr size_t kInitialHeaderBuckets = 16;
-constexpr int64_t kMaxPreallocBytes = 64 * 1024 * 1024;
+// Cap initial pre-allocation to a single read-buffer chunk (64 KiB) to prevent
+// untrusted Content-Length declarations from causing OOM spikes.
+constexpr int64_t kMaxPreallocBytes = 64 * 1024;
 
 }  // namespace
 
 void CurlRequestContext::RecordCallbackException(std::string_view message) {
-  callback_exception_message.assign(message.data(), message.size());
+  callback_exception_message = SanitizeUtf8Text(message);
   callback_exception.store(true, std::memory_order_relaxed);
 }
 
@@ -25,6 +28,11 @@ void CurlRequestContext::InitializeFromRequest(
   has_request_body = request.body.has_value() && !request.body->empty();
   follow_redirects = request.follow_redirects;
   response_headers.reserve(kInitialHeaderBuckets);
+
+  connect_timeout_ms.reset();
+  send_timeout_ms.reset();
+  receive_timeout_ms.reset();
+  max_response_bytes.reset();
 
   if (request.connect_timeout_ms.has_value() &&
       *request.connect_timeout_ms > 0) {
@@ -47,6 +55,60 @@ void CurlRequestContext::InitializeFromRequest(
   last_receive_activity = now;
   last_ulnow = 0;
   last_dlnow = 0;
+  last_redirect_count = 0;
+  redirect_baseline_pretransfer_us = 0;
+}
+
+void CurlRequestContext::ResetStartTime(
+    std::chrono::steady_clock::time_point now) {
+  start_time = now;
+  last_send_activity = now;
+  last_receive_activity = now;
+}
+
+void CurlRequestContext::ResetForRedirectHop(
+    long redirect_count,
+    curl_off_t pretransfer_time_us,
+    std::chrono::steady_clock::time_point now) {
+  last_redirect_count = redirect_count;
+  redirect_baseline_pretransfer_us = pretransfer_time_us;
+  phase = ExecutionPhase::kConnecting;
+  start_time = now;
+  last_send_activity = now;
+  last_receive_activity = now;
+  last_ulnow = 0;
+  last_dlnow = 0;
+}
+
+bool CurlRequestContext::FinalizeHeaders() {
+  if (headers_terminated) {
+    return true;
+  }
+  headers_terminated = true;
+
+  if (ShouldSkipStage1ContentLengthCheck() || content_length_invalid ||
+      !content_length.has_value()) {
+    return true;
+  }
+
+  const int64_t declared_len = *content_length;
+  if (max_response_bytes.has_value() && declared_len > *max_response_bytes) {
+    exceeded_observed_bytes = declared_len;
+    is_exceeded_limit.store(true, std::memory_order_relaxed);
+    return false;
+  }
+
+  if (!body_reserved && declared_len > 0) {
+    int64_t reserve_bytes = std::min<int64_t>(declared_len, kMaxPreallocBytes);
+    if (max_response_bytes.has_value()) {
+      reserve_bytes = std::min<int64_t>(reserve_bytes, *max_response_bytes);
+    }
+    if (reserve_bytes > 0) {
+      response_body.reserve(static_cast<size_t>(reserve_bytes));
+      body_reserved = true;
+    }
+  }
+  return true;
 }
 
 bool CurlRequestContext::OnHeaderLine(
@@ -61,15 +123,18 @@ bool CurlRequestContext::OnHeaderLine(
   if (ParseStatusLine(line, &parsed_status)) {
     current_status_code = parsed_status.status_code;
     has_location_header = false;
-    response_headers.clear();
+    headers_terminated = false;
     content_length = std::nullopt;
+    content_length_invalid = false;
+    response_headers.clear();
     if (IsInformationalResponse()) {
       // Do not advance phase out of kConnecting/kSendingBody on 1xx responses
       // (e.g. 100 Continue or 103 Early Hints).
       return true;
     }
 
-    // Reset state on every non-1xx status line so redirect intermediates are dropped.
+    // Reset state on every non-1xx status line so redirect/auth intermediates
+    // are dropped cleanly.
     phase = ExecutionPhase::kReceiving;
     if (receive_timeout_ms.has_value()) {
       last_receive_activity = now;
@@ -89,9 +154,24 @@ bool CurlRequestContext::OnHeaderLine(
     last_receive_activity = now;
   }
 
+  std::string_view stripped = line;
+  while (!stripped.empty() &&
+         (stripped.back() == '\r' || stripped.back() == '\n')) {
+    stripped.remove_suffix(1);
+  }
+  if (stripped.empty()) {
+    return FinalizeHeaders();
+  }
+
+  // Ignore HTTP/1.1 chunked trailers and HTTP/2 trailing HEADERS arriving
+  // after the header block terminator.
+  if (headers_terminated) {
+    return true;
+  }
+
   std::string key;
   std::string_view val_view;
-  if (!ParseHeaderLine(line, &key, &val_view)) {
+  if (!ParseHeaderLine(stripped, &key, &val_view)) {
     return true;
   }
 
@@ -100,36 +180,21 @@ bool CurlRequestContext::OnHeaderLine(
   }
 
   if (key == "content-length") {
-    std::optional<int64_t> parsed_len = ParseContentLength(val_view);
-    content_length = parsed_len;
-
-    // Defer Content-Length limit enforcement on redirectable 3xx responses
-    // because Location may arrive on a subsequent header line; if no Location
-    // is present, OnBodyChunk() enforces maxResponseBytes on the actual body.
-    if (!ShouldDeferContentLengthLimit() && !is_head_request &&
-        parsed_len.has_value()) {
-      if (max_response_bytes.has_value() &&
-          *parsed_len > *max_response_bytes) {
-        exceeded_observed_bytes = *parsed_len;
-        is_exceeded_limit.store(true, std::memory_order_relaxed);
-        return false;
-      }
-      if (!body_reserved && *parsed_len > 0) {
-        int64_t reserve_bytes =
-            std::min<int64_t>(*parsed_len, kMaxPreallocBytes);
-        if (max_response_bytes.has_value()) {
-          reserve_bytes = std::min<int64_t>(reserve_bytes, *max_response_bytes);
-        }
-        if (reserve_bytes > 0) {
-          response_body.reserve(static_cast<size_t>(reserve_bytes));
-          body_reserved = true;
-        }
+    const std::optional<int64_t> parsed_len = ParseContentLength(val_view);
+    if (!parsed_len.has_value()) {
+      content_length_invalid = true;
+      content_length.reset();
+    } else if (!content_length_invalid) {
+      if (!content_length.has_value()) {
+        content_length = parsed_len;
+      } else if (*content_length != *parsed_len) {
+        content_length_invalid = true;
+        content_length.reset();
       }
     }
   }
 
-  response_headers[std::move(key)].emplace_back(val_view.data(),
-                                                val_view.size());
+  response_headers[std::move(key)].push_back(SanitizeUtf8Text(val_view));
   return true;
 }
 
@@ -140,6 +205,14 @@ bool CurlRequestContext::OnBodyChunk(
   if (is_cancelled.load(std::memory_order_relaxed) ||
       is_exceeded_limit.load(std::memory_order_relaxed)) {
     return false;
+  }
+
+  // Defensive fallback if body arrives without an explicit blank terminator line.
+  if (!headers_terminated && !IsInformationalResponse() &&
+      current_status_code != 0) {
+    if (!FinalizeHeaders()) {
+      return false;
+    }
   }
 
   if (IsRedirectIntermediate()) {
@@ -164,6 +237,13 @@ bool CurlRequestContext::OnBodyChunk(
     const uint64_t limit = static_cast<uint64_t>(*max_response_bytes);
     const uint64_t current = static_cast<uint64_t>(response_body.size());
     if (current > limit || static_cast<uint64_t>(len) > limit - current) {
+      constexpr uint64_t kMaxI64 =
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+      const uint64_t observed =
+          (current >= kMaxI64 || static_cast<uint64_t>(len) > kMaxI64 - current)
+              ? kMaxI64
+              : (current + static_cast<uint64_t>(len));
+      exceeded_observed_bytes = static_cast<int64_t>(observed);
       is_exceeded_limit.store(true, std::memory_order_relaxed);
       response_body.clear();
       response_body.shrink_to_fit();
@@ -193,10 +273,13 @@ bool CurlRequestContext::OnProgress(curl_off_t dlnow,
                                     curl_off_t ultotal,
                                     bool connect_completed,
                                     std::chrono::steady_clock::time_point now) {
-  if (is_cancelled.load(std::memory_order_relaxed) ||
+  if (is_cancelled.load(std::memory_order_acquire) ||
       is_exceeded_limit.load(std::memory_order_relaxed)) {
     return false;
   }
+
+  const bool hop_has_body =
+      (ultotal > 0) || (last_redirect_count == 0 && has_request_body);
 
   if (phase == ExecutionPhase::kConnecting) {
     if (dlnow > 0) {
@@ -204,7 +287,7 @@ bool CurlRequestContext::OnProgress(curl_off_t dlnow,
       last_receive_activity = now;
     } else if (ulnow > 0 || connect_completed) {
       const bool upload_finished = (ultotal > 0 && ulnow >= ultotal);
-      if (has_request_body && !upload_finished) {
+      if (hop_has_body && !upload_finished) {
         phase = ExecutionPhase::kSendingBody;
         last_send_activity = now;
       } else {

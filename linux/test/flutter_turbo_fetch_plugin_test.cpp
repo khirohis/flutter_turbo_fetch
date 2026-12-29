@@ -121,8 +121,8 @@ TURBO_TEST(
     {
       std::lock_guard<std::mutex> lock(mtx);
       callback_done = true;
+      cv.notify_one();
     }
-    cv.notify_one();
   });
 
   {

@@ -18,7 +18,8 @@
 namespace flutter_turbo_fetch {
 
 // Per-request state machine managing response headers/body aggregation,
-// two-stage maxResponseBytes enforcement, redirect resets, and phase timeouts.
+// trailer separation, two-stage maxResponseBytes enforcement, redirect resets,
+// and phase timeouts.
 struct CurlRequestContext {
   std::atomic<bool> is_cancelled{false};
   std::atomic<bool> is_exceeded_limit{false};
@@ -37,6 +38,8 @@ struct CurlRequestContext {
 
   int current_status_code = 0;
   bool has_location_header = false;
+  bool headers_terminated = false;
+  bool content_length_invalid = false;
   std::string status_message;
   std::unordered_map<std::string, std::vector<std::string>> response_headers;
   std::optional<int64_t> content_length;
@@ -49,6 +52,8 @@ struct CurlRequestContext {
   std::chrono::steady_clock::time_point last_receive_activity{};
   curl_off_t last_ulnow = 0;
   curl_off_t last_dlnow = 0;
+  long last_redirect_count = 0;
+  curl_off_t redirect_baseline_pretransfer_us = 0;
 
   std::optional<int64_t> connect_timeout_ms;
   std::optional<int64_t> send_timeout_ms;
@@ -75,10 +80,6 @@ struct CurlRequestContext {
            current_status_code == 308;
   }
 
-  bool ShouldDeferContentLengthLimit() const {
-    return follow_redirects && IsRedirectStatusCode();
-  }
-
   bool IsRedirectIntermediate() const {
     return follow_redirects && IsRedirectStatusCode() && has_location_header;
   }
@@ -87,10 +88,31 @@ struct CurlRequestContext {
     return current_status_code >= 100 && current_status_code < 200;
   }
 
+  bool ShouldSkipStage1ContentLengthCheck() const {
+    return is_head_request || IsInformationalResponse() ||
+           current_status_code == 204 || current_status_code == 304 ||
+           current_status_code == 401 || current_status_code == 407 ||
+           IsRedirectIntermediate();
+  }
+
   void RecordCallbackException(std::string_view message);
 
   void InitializeFromRequest(const ValidatedCurlRequest& request,
                              std::chrono::steady_clock::time_point now);
+
+  // Resets phase activity timestamps after per-request configurator finishes.
+  void ResetStartTime(std::chrono::steady_clock::time_point now);
+
+  // Resets phase and transfer counters when libcurl transitions to a new
+  // redirect hop (detected via CURLINFO_REDIRECT_COUNT increment).
+  void ResetForRedirectHop(long redirect_count,
+                           curl_off_t pretransfer_time_us,
+                           std::chrono::steady_clock::time_point now);
+
+  // Finalizes the current response header block and evaluates Stage 1
+  // maxResponseBytes pre-check + bounded body pre-allocation.
+  // Returns false to abort the transfer on Stage 1 violation.
+  bool FinalizeHeaders();
 
   // Processes a single header line from libcurl; returns false to abort.
   bool OnHeaderLine(std::string_view line,

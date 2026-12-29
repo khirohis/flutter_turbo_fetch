@@ -55,8 +55,8 @@ TurboHttpResponse ExecuteSync(TurboHttpExecutor& executor,
     {
       std::lock_guard<std::mutex> lock(mtx);
       result_opt = std::move(response);
+      cv.notify_one();
     }
-    cv.notify_one();
   });
 
   std::unique_lock<std::mutex> lock(mtx);
@@ -1267,8 +1267,8 @@ TURBO_TEST(TurboHttpExecutor_Cancel_CancelsInFlightRequestExactlyOnce) {
           captured_ctx = std::move(ctx);
           captured_complete = std::move(on_complete);
           started = true;
+          gate_cv.notify_all();
         }
-        gate_cv.notify_all();
       });
 
   std::atomic<int> callback_count{0};
@@ -1501,8 +1501,8 @@ TURBO_TEST(TurboHttpExecutor_ExecuteAndShutdown_ConcurrentStress_CompletesSafely
         {
           std::lock_guard<std::mutex> lock(start_mtx);
           ++started;
+          start_cv.notify_one();
         }
-        start_cv.notify_one();
 
         std::lock_guard<std::mutex> lock(pool_mtx);
         worker_threads.emplace_back(
@@ -1535,8 +1535,8 @@ TURBO_TEST(TurboHttpExecutor_ExecuteAndShutdown_ConcurrentStress_CompletesSafely
           {
             std::lock_guard<std::mutex> lock(done_mtx);
             ++completed;
+            done_cv.notify_one();
           }
-          done_cv.notify_one();
         });
   }
 
@@ -1712,8 +1712,8 @@ TURBO_TEST(CurlMultiTransport_Loopback_EmptyPostRedirectAndCancel) {
           {
             std::lock_guard<std::mutex> lock(mtx);
             result_opt = std::move(res);
+            cv.notify_one();
           }
-          cv.notify_one();
         });
 
     ASSERT_TRUE(executor.has_active_request("lb-slow"));
@@ -1728,8 +1728,11 @@ TURBO_TEST(CurlMultiTransport_Loopback_EmptyPostRedirectAndCancel) {
 
   executor.Shutdown();
   session_manager.Shutdown();
-  release_slow.store(true);
-  slow_cv.notify_all();
+  {
+    std::lock_guard<std::mutex> lock(slow_mtx);
+    release_slow.store(true);
+    slow_cv.notify_all();
+  }
   server.Stop();
 }
 
@@ -1822,8 +1825,8 @@ TURBO_TEST(CurlMultiTransport_Loopback_NoTimeoutCancelAndEasyHandleReuse) {
       {
         std::lock_guard<std::mutex> lock(mtx);
         result_opt = std::move(res);
+        cv.notify_one();
       }
-      cv.notify_one();
     });
 
     ASSERT_TRUE(executor.has_active_request("no-timeout-cancel"));
@@ -1838,8 +1841,11 @@ TURBO_TEST(CurlMultiTransport_Loopback_NoTimeoutCancelAndEasyHandleReuse) {
 
   executor.Shutdown();
   session_manager.Shutdown();
-  release_slow.store(true);
-  slow_cv.notify_all();
+  {
+    std::lock_guard<std::mutex> lock(slow_mtx);
+    release_slow.store(true);
+    slow_cv.notify_all();
+  }
   server.Stop();
 }
 
@@ -2165,8 +2171,11 @@ TURBO_TEST(CurlMultiTransport_Loopback_RedirectHtmlBodyGetWithBodyAndMaxRedirs) 
 
   executor.Shutdown();
   session_manager.Shutdown();
-  release_stall.store(true);
-  stall_cv.notify_all();
+  {
+    std::lock_guard<std::mutex> lock(stall_mtx);
+    release_stall.store(true);
+    stall_cv.notify_all();
+  }
   server.Stop();
 }
 
@@ -2368,8 +2377,8 @@ TURBO_TEST(
           {
             std::lock_guard<std::mutex> lock(gate_mtx);
             in_callback = true;
+            gate_cv.notify_all();
           }
-          gate_cv.notify_all();
 
           std::unique_lock<std::mutex> lock(gate_mtx);
           gate_cv.wait_for(lock, std::chrono::seconds(5),
@@ -2394,8 +2403,8 @@ TURBO_TEST(
       {
         std::lock_guard<std::mutex> lock(start_mtx);
         ++shutdown_threads_started;
+        start_cv.notify_all();
       }
-      start_cv.notify_all();
       executor.Shutdown();
       saw_done.store(callback_finished.load(std::memory_order_acquire),
                      std::memory_order_release);
@@ -2416,8 +2425,8 @@ TURBO_TEST(
     {
       std::lock_guard<std::mutex> lock(gate_mtx);
       release_callback = true;
+      gate_cv.notify_all();
     }
-    gate_cv.notify_all();
 
     s1.join();
     s2.join();
@@ -2460,8 +2469,8 @@ TURBO_TEST(
           {
             std::lock_guard<std::mutex> lock(done_mtx);
             callback_done = true;
+            done_cv.notify_one();
           }
-          done_cv.notify_one();
         });
 
     {
@@ -2518,8 +2527,8 @@ TURBO_TEST(CurlMultiTransport_Loopback_RedirectNextHopResetsPhaseTimer) {
   {
     std::lock_guard<std::mutex> lock(stall_mtx);
     release_stall = true;
+    stall_cv.notify_all();
   }
-  stall_cv.notify_all();
   executor.Shutdown();
   session_manager.Shutdown();
   server.Stop();

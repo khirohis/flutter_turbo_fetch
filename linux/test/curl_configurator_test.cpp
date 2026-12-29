@@ -80,8 +80,8 @@ TurboHttpResponse ExecuteSyncForConfiguratorTest(
     {
       std::lock_guard<std::mutex> lock(mtx);
       result_opt = std::move(response);
+      cv.notify_one();
     }
-    cv.notify_one();
   });
 
   std::unique_lock<std::mutex> lock(mtx);
@@ -686,8 +686,8 @@ TURBO_TEST(
   {
     std::lock_guard<std::mutex> lock(slow_mtx);
     release_slow = true;
+    slow_cv.notify_all();
   }
-  slow_cv.notify_all();
 
   executor.Shutdown();
   manager.Shutdown();
@@ -841,8 +841,8 @@ TURBO_TEST(
         {
           std::lock_guard<std::mutex> lock(mtx);
           result_opt = std::move(res);
+          cv.notify_one();
         }
-        cv.notify_one();
       },
       &should_wakeup));
   if (should_wakeup) {
@@ -909,8 +909,8 @@ TURBO_TEST(
             {
               std::lock_guard<std::mutex> lock(req_done_mtx);
               result_opt = std::move(response);
+              req_done_cv.notify_one();
             }
-            req_done_cv.notify_one();
           });
       std::unique_lock<std::mutex> lock(req_done_mtx);
       if (req_done_cv.wait_for(lock, std::chrono::seconds(5),
@@ -946,8 +946,8 @@ TURBO_TEST(
   {
     std::lock_guard<std::mutex> lock(start_mtx);
     start = true;
+    start_cv.notify_all();
   }
-  start_cv.notify_all();
 
   for (auto& th : threads) {
     th.join();

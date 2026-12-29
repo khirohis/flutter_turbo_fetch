@@ -56,8 +56,10 @@ void TurboSessionManager::InitializeMultiHandleLocked() {
     return;
   }
 
-  // Enable HTTP/2 stream multiplexing across the single event-loop connection pool.
+  // Enable HTTP/2 stream multiplexing and bound the idle connection cache on
+  // the single event-loop multi handle.
   curl_multi_setopt(candidate, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
+  curl_multi_setopt(candidate, CURLMOPT_MAXCONNECTS, kMaxCachedConnections);
   multi_handle_ = candidate;
   is_shutdown_ = false;
   init_scope.MarkSucceeded();

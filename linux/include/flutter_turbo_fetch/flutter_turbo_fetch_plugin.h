@@ -42,6 +42,11 @@ typedef enum TurboCurlStatus {
 // Read-only metadata passed to TurboCurlRequestConfigurator before sending each
 // request. All string pointers are null-terminated UTF-8 views valid only for
 // the duration of the callback invocation.
+// - |url| has any "#fragment" stripped.
+// - |host| keeps brackets for IPv6 literals (e.g., "[::1]").
+// - |method| is ASCII-uppercased.
+// - |path_and_query| has any "#fragment" stripped and defaults to "/" (or
+//   prefixes "/" before "?query") when the path is empty.
 typedef struct TurboCurlRequestInfo {
   size_t struct_size;
   const char* url;
@@ -52,12 +57,29 @@ typedef struct TurboCurlRequestInfo {
   const char* path_and_query;
 } TurboCurlRequestInfo;
 
-// Invoked for each libcurl easy handle after default options are applied and
-// before plugin mandatory invariants (http/https protocol & redirect scheme
-// restrictions, followRedirects, NOSIGNAL, explicit connect timeout, deprecated
-// allowBadCertificates=true, and internal callbacks) are enforced.
-// Must be thread-safe and must not cleanup/reset easy_handle or throw C++
-// exceptions across the C ABI boundary.
+// Invoked synchronously on the plugin's single background curl_multi event-loop
+// thread for each libcurl easy handle after default options are applied and
+// before plugin mandatory invariants are enforced:
+// - http/https protocol & redirect scheme restrictions
+// - CURLOPT_FOLLOWLOCATION
+// - CURLOPT_NOSIGNAL
+// - CURLOPT_CONNECTTIMEOUT_MS when explicitly specified on the request
+//   (positive values clamped to INT_MAX ms; <= 0 passes 0L to reset any
+//   configurator value back to libcurl's built-in 300s default)
+// - deprecated allowBadCertificates=true TLS verification override
+// - internal HEADER / WRITE / XFERINFO callbacks and CURLOPT_NOPROGRESS
+//
+// Host contract:
+// - Must NOT perform blocking I/O or long waits (blocks all concurrent
+//   requests sharing the single event-loop thread).
+// - Must be thread-safe across plugin instances and must NOT call
+//   curl_easy_cleanup / curl_easy_reset on |easy_handle| or throw C++
+//   exceptions across the C ABI boundary.
+// - Easy handles are pooled with curl_easy_reset and reused across requests
+//   (no per-request teardown hook), so configure required options per request.
+// - |user_data| must remain valid for the lifetime of the process (cannot be
+//   unregistered once the first CURLM handle initializes).
+//
 // Return true on success, or false to abort the request with an "unknown"
 // error (discarding the easy handle without returning it to the pool).
 typedef bool (*TurboCurlRequestConfigurator)(
@@ -67,9 +89,11 @@ typedef bool (*TurboCurlRequestConfigurator)(
 
 // Registers or resets (when configurator == NULL and user_data == NULL) the
 // libcurl per-request configurator. Must be called before the first libcurl
-// multi handle is initialized; returns kTurboCurlAlreadyInitialized afterward.
-// Passing configurator == NULL with non-NULL user_data returns
-// kTurboCurlInvalidArgument.
+// multi handle initialization begins; returns kTurboCurlAlreadyInitialized
+// while initialization is in progress or after it succeeds. Passing
+// configurator == NULL with non-NULL user_data always returns
+// kTurboCurlInvalidArgument. The registered |user_data| pointer must remain
+// valid for the process lifetime.
 FLUTTER_PLUGIN_EXPORT TurboCurlStatus
 flutter_turbo_fetch_curl_set_request_configurator(
     TurboCurlRequestConfigurator configurator,
