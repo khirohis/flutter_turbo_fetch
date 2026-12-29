@@ -648,15 +648,15 @@ long ClampCurlTimeoutMs(int64_t timeout_ms) {
 
 std::pair<std::string, std::string> ClassifyCurlError(
     CURLcode curl_code,
-    bool is_cancelled,
+    bool is_canceled,
     ExecutionPhase phase,
     const char* timed_out_error_code) {
   if (timed_out_error_code != nullptr) {
     return {timed_out_error_code, "Operation timed out during transfer."};
   }
 
-  if (is_cancelled || curl_code == CURLE_ABORTED_BY_CALLBACK) {
-    return {TurboErrorCodes::kCancel, "Request was cancelled."};
+  if (is_canceled || curl_code == CURLE_ABORTED_BY_CALLBACK) {
+    return {TurboErrorCodes::kCancel, "Request was canceled."};
   }
 
   if (curl_code == CURLE_OPERATION_TIMEDOUT) {
@@ -815,7 +815,7 @@ TurboHttpResponse MakeErrorResponse(std::string_view code,
 }
 
 TurboHttpResponse MakeCancelResponse() {
-  return MakeErrorResponse(TurboErrorCodes::kCancel, "Request was cancelled.");
+  return MakeErrorResponse(TurboErrorCodes::kCancel, "Request was canceled.");
 }
 
 TurboHttpResponse MakeMaxResponseBytesExceededResponse(

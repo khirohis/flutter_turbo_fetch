@@ -46,7 +46,7 @@ TURBO_TEST(FlutterTurboFetchPlugin_ExecuteAndCancelDelegateToExecutor) {
 
   ASSERT_NE(nullptr, captured_ctx.get());
   plugin.CancelRequest("test-plugin-req");
-  ASSERT_TRUE(captured_ctx->is_cancelled.load());
+  ASSERT_TRUE(captured_ctx->is_canceled.load());
 
   captured_complete(MakeCancelResponse());
   ASSERT_EQ(1, callback_count.load());

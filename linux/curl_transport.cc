@@ -249,7 +249,7 @@ TurboHttpResponse CurlMultiTransport::BuildFinalResponse(
     return MakeErrorResponse(err_code, err_msg);
   }
 
-  if (ctx.is_cancelled.load(std::memory_order_acquire)) {
+  if (ctx.is_canceled.load(std::memory_order_acquire)) {
     return MakeCancelResponse();
   }
 
@@ -655,12 +655,18 @@ void CurlMultiTransport::CompleteInFlightEntry(
     std::unique_ptr<InFlightRequest> entry,
     CURLcode res) {
   // If a configurator-only connect timeout fired on a redirect hop while
-  // XferInfoCallback was disabled, ensure phase reflects kConnecting.
-  if (res == CURLE_OPERATION_TIMEDOUT && !entry->has_timeout) {
+  // XferInfoCallback was disabled, ensure phase reflects kConnecting only when
+  // the next hop has not yet connected or delivered a status line.
+  if (res == CURLE_OPERATION_TIMEDOUT && !entry->has_timeout &&
+      entry->ctx->IsRedirectIntermediate()) {
     long redirect_count = 0;
+    curl_off_t pretransfer_time_us = 0;
     if (curl_easy_getinfo(easy, CURLINFO_REDIRECT_COUNT, &redirect_count) ==
             CURLE_OK &&
-        redirect_count > entry->ctx->last_redirect_count) {
+        redirect_count > entry->ctx->last_redirect_count &&
+        curl_easy_getinfo(easy, CURLINFO_PRETRANSFER_TIME_T,
+                          &pretransfer_time_us) == CURLE_OK &&
+        pretransfer_time_us == 0) {
       entry->ctx->phase = ExecutionPhase::kConnecting;
     }
   }
@@ -688,15 +694,15 @@ void CurlMultiTransport::RegisterPendingBatch(
   }
 
   for (auto& pending : batch) {
-    if (pending.ctx->is_cancelled.load(std::memory_order_acquire) ||
+    if (pending.ctx->is_canceled.load(std::memory_order_acquire) ||
         should_stop) {
       state.completed_callbacks.emplace_back(std::move(pending.on_complete),
                                              MakeCancelResponse());
       continue;
     }
 
-    // Lazily acquire CURLM only for the first non-cancelled request so
-    // pre-cancelled requests never trigger curl_global_init or lock the
+    // Lazily acquire CURLM only for the first non-canceled request so
+    // pre-canceled requests never trigger curl_global_init or lock the
     // configurator registry.
     if (state.multi_handle == nullptr) {
       state.multi_handle = session_manager_.AcquireMultiHandle();
@@ -720,18 +726,25 @@ void CurlMultiTransport::RegisterPendingBatch(
                                      *in_flight_req, init_now, &config_error);
     if (easy == nullptr) {
       ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
-      state.completed_callbacks.emplace_back(
-          std::move(in_flight_req->on_complete),
-          MakeErrorResponse(
-              TurboErrorCodes::kUnknown,
-              config_error.empty() ? "Failed to initialize CURL handle."
-                                   : config_error));
+      // Enforce cancel > unknown priority if concurrent CancelRequest() or
+      // reentrant Shutdown() arrived during configurator execution.
+      if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
+        state.completed_callbacks.emplace_back(
+            std::move(in_flight_req->on_complete), MakeCancelResponse());
+      } else {
+        state.completed_callbacks.emplace_back(
+            std::move(in_flight_req->on_complete),
+            MakeErrorResponse(
+                TurboErrorCodes::kUnknown,
+                config_error.empty() ? "Failed to initialize CURL handle."
+                                     : config_error));
+      }
       continue;
     }
 
     // Re-check cancellation in case the configurator hook invoked Shutdown()
     // or CancelRequest() reentrantly.
-    if (in_flight_req->ctx->is_cancelled.load(std::memory_order_acquire)) {
+    if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
       in_flight_req->ctx->easy_handle = nullptr;
       ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
       state.completed_callbacks.emplace_back(
@@ -776,20 +789,20 @@ void CurlMultiTransport::AbortInactiveOrTimedOut(EventLoopState& state,
   for (auto it = state.in_flight.begin(); it != state.in_flight.end();) {
     CURL* easy = it->first;
     auto& entry = it->second;
-    const bool already_cancelled =
-        entry->ctx->is_cancelled.load(std::memory_order_acquire);
+    const bool already_canceled =
+        entry->ctx->is_canceled.load(std::memory_order_acquire);
     const bool already_timed_out = (entry->ctx->timed_out_error_code != nullptr);
 
     // Do not newly trigger a phase timeout after cancellation or shutdown has
     // already been requested (native-layer.md §5.1).
     const bool timed_out =
         already_timed_out ||
-        (!already_cancelled && !should_stop && entry->has_timeout &&
+        (!already_canceled && !should_stop && entry->has_timeout &&
          entry->ctx->CheckPhaseTimeout(now));
 
-    if (already_cancelled || should_stop || timed_out) {
+    if (already_canceled || should_stop || timed_out) {
       if (should_stop && !timed_out) {
-        entry->ctx->is_cancelled.store(true, std::memory_order_release);
+        entry->ctx->is_canceled.store(true, std::memory_order_release);
       }
       auto owned_entry = std::move(entry);
       it = state.in_flight.erase(it);
@@ -892,7 +905,7 @@ void CurlMultiTransport::RunEventLoop() {
       }
     }
 
-    // 2. Abort cancelled, timed-out, or shutting-down transfers.
+    // 2. Abort canceled, timed-out, or shutting-down transfers.
     const bool cancel_flag =
         cancel_requested_.exchange(false, std::memory_order_acq_rel);
     AbortInactiveOrTimedOut(state, should_stop, cancel_flag);
@@ -925,7 +938,7 @@ void CurlMultiTransport::RunEventLoop() {
       continue;
     }
 
-    // When CURLM has not yet been acquired (e.g., only pre-cancelled requests
+    // When CURLM has not yet been acquired (e.g., only pre-canceled requests
     // arrived or an earlier AcquireMultiHandle failed transiently), wait on
     // idle_cv_ until new work or Shutdown() arrives so subsequent requests can
     // retry cleanly.

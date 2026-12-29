@@ -114,7 +114,7 @@ bool CurlRequestContext::FinalizeHeaders() {
 bool CurlRequestContext::OnHeaderLine(
     std::string_view line,
     std::chrono::steady_clock::time_point now) {
-  if (is_cancelled.load(std::memory_order_relaxed) ||
+  if (is_canceled.load(std::memory_order_relaxed) ||
       is_exceeded_limit.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -202,7 +202,7 @@ bool CurlRequestContext::OnBodyChunk(
     const uint8_t* data,
     size_t len,
     std::chrono::steady_clock::time_point now) {
-  if (is_cancelled.load(std::memory_order_relaxed) ||
+  if (is_canceled.load(std::memory_order_relaxed) ||
       is_exceeded_limit.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -273,7 +273,7 @@ bool CurlRequestContext::OnProgress(curl_off_t dlnow,
                                     curl_off_t ultotal,
                                     bool connect_completed,
                                     std::chrono::steady_clock::time_point now) {
-  if (is_cancelled.load(std::memory_order_acquire) ||
+  if (is_canceled.load(std::memory_order_acquire) ||
       is_exceeded_limit.load(std::memory_order_relaxed)) {
     return false;
   }

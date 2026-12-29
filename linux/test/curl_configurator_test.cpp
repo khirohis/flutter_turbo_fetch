@@ -805,7 +805,7 @@ TURBO_TEST(
 }
 
 TURBO_TEST(
-    CurlConfigurator_PreCancelledRequestContext_SkipsConfiguratorAndReturnsCancel) {
+    CurlConfigurator_PreCanceledRequestContext_SkipsConfiguratorAndReturnsCancel) {
   ScopedCurlConfiguratorReset guard;
 
   std::atomic<int> hook_calls{0};
@@ -828,7 +828,7 @@ TURBO_TEST(
                                   &validated, &err));
 
   auto ctx = std::make_shared<CurlRequestContext>();
-  ctx->is_cancelled.store(true, std::memory_order_release);
+  ctx->is_canceled.store(true, std::memory_order_release);
 
   std::mutex mtx;
   std::condition_variable cv;
@@ -855,7 +855,7 @@ TURBO_TEST(
   ASSERT_NE(nullptr, result_opt->error_code());
   ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *result_opt->error_code());
   ASSERT_EQ(0, hook_calls.load());
-  // Pre-cancelled request must NOT acquire CURLM or irreversibly lock registry.
+  // Pre-canceled request must NOT acquire CURLM or irreversibly lock registry.
   ASSERT_FALSE(CurlConfiguratorRegistry::IsInitialized());
 
   transport.Shutdown();
@@ -994,6 +994,9 @@ TURBO_TEST(
   auto res = ExecuteSyncForConfiguratorTest(
       executor, MakeConfiguratorRequest("reentrant-hook-shutdown"));
   ASSERT_NE(nullptr, res.error_code());
+  // Reentrant Shutdown() sets canceled before hook returns false; cancel takes
+  // precedence over unknown (native-layer.md §5.1).
+  ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *res.error_code());
   ASSERT_EQ(1, hook_state.calls.load());
 
   // External Shutdown() completes final join cleanly.
@@ -1085,6 +1088,70 @@ TURBO_TEST(
   ASSERT_EQ(nullptr, res.error_code());
   ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
 
+  executor.Shutdown();
+  manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlConfigurator_RedirectHop2BodyTimeoutWithHookTimeoutMs_ClassifiesAsReceiveTimeout) {
+  ScopedCurlConfiguratorReset guard;
+
+  std::mutex stall_mtx;
+  std::condition_variable stall_cv;
+  bool release_stall = false;
+
+  LoopbackHttpServer server([&](int client_fd,
+                                const RecordedHttpRequest& req) {
+    if (req.target == "/hop1") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: /hop2-body-stall\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.target == "/hop2-body-stall") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: 100\r\n"
+          "Connection: close\r\n"
+          "\r\n"
+          "hi");
+      std::unique_lock<std::mutex> lock(stall_mtx);
+      stall_cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return release_stall; });
+    }
+  });
+
+  // Configurator sets CURLOPT_TIMEOUT_MS = 150L while Dio timeouts are all
+  // unset (XferInfoCallback disabled). Because hop 2 already delivered 200 OK
+  // headers and stalled mid-body, the timeout must classify as receiveTimeout
+  // rather than being overwritten to connectionTimeout.
+  auto hook = [](TurboCurlHandle easy_handle,
+                 const TurboCurlRequestInfo* /*info*/,
+                 void* /*user_data*/) -> bool {
+    return curl_easy_setopt(easy_handle, CURLOPT_TIMEOUT_MS, 150L) == CURLE_OK;
+  };
+
+  ASSERT_EQ(kTurboCurlOk,
+            flutter_turbo_fetch_curl_set_request_configurator(hook, nullptr));
+
+  TurboSessionManager manager;
+  TurboHttpExecutor executor(manager);
+
+  auto res = ExecuteSyncForConfiguratorTest(
+      executor, MakeConfiguratorRequest("hook-redir-body-timeout",
+                                        server.Url("/hop1"), "GET"));
+  ASSERT_NE(nullptr, res.error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kReceiveTimeout), *res.error_code());
+
+  {
+    std::lock_guard<std::mutex> lock(stall_mtx);
+    release_stall = true;
+    stall_cv.notify_all();
+  }
   executor.Shutdown();
   manager.Shutdown();
   server.Stop();

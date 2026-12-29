@@ -78,7 +78,7 @@ void TurboHttpExecutor::CancelRequest(const std::string& request_id) {
   if (!to_cancel.empty()) {
     for (auto& ctx : to_cancel) {
       if (ctx != nullptr) {
-        ctx->is_cancelled.store(true, std::memory_order_release);
+        ctx->is_canceled.store(true, std::memory_order_release);
       }
     }
     if (!transport_override_) {
@@ -105,7 +105,7 @@ void TurboHttpExecutor::Shutdown() {
 
   for (auto& ctx : to_cancel) {
     if (ctx != nullptr) {
-      ctx->is_cancelled.store(true, std::memory_order_release);
+      ctx->is_canceled.store(true, std::memory_order_release);
     }
   }
 

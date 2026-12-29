@@ -86,7 +86,7 @@ TURBO_TEST(CurlHelpers_ClassifyCurlError_ClassifiesCanceledRequest) {
       CURLE_ABORTED_BY_CALLBACK, true, ExecutionPhase::kReceiving, nullptr);
   ASSERT_EQ(std::string(TurboErrorCodes::kCancel), code1);
 
-  // Even with CURLE_OK, is_cancelled == true must classify as cancel.
+  // Even with CURLE_OK, is_canceled == true must classify as cancel.
   auto [code2, msg2] = ClassifyCurlError(
       CURLE_OK, true, ExecutionPhase::kReceiving, nullptr);
   ASSERT_EQ(std::string(TurboErrorCodes::kCancel), code2);
@@ -1286,7 +1286,7 @@ TURBO_TEST(TurboHttpExecutor_Cancel_CancelsInFlightRequestExactlyOnce) {
   ASSERT_EQ(static_cast<size_t>(1), executor.active_request_count());
 
   executor.CancelRequest("req-cancel");
-  ASSERT_TRUE(captured_ctx->is_cancelled.load());
+  ASSERT_TRUE(captured_ctx->is_canceled.load());
 
   // Complete from transport side with cancel response (even if called twice,
   // executor must invoke user callback once and leave zero active).
@@ -1372,9 +1372,9 @@ TURBO_TEST(TurboHttpExecutor_Shutdown_CancelsAllDuplicateAndHighConcurrencyReque
 
   executor.Shutdown();
 
-  // Every context—including both duplicate ID contexts—must be marked cancelled.
+  // Every context—including both duplicate ID contexts—must be marked canceled.
   for (auto& [ctx, complete] : in_flight) {
-    ASSERT_TRUE(ctx->is_cancelled.load());
+    ASSERT_TRUE(ctx->is_canceled.load());
     complete(MakeCancelResponse());
   }
 
@@ -1415,15 +1415,15 @@ TURBO_TEST(TurboHttpExecutor_DuplicateRequestId_CancelCancelsAllMatchingEntries)
   // Empty requestId cancel is a no-op.
   executor.CancelRequest("");
   for (const auto& ctx : captured_ctxs) {
-    ASSERT_FALSE(ctx->is_cancelled.load());
+    ASSERT_FALSE(ctx->is_canceled.load());
   }
 
-  // Cancelling "dup-cancel" must cancel ALL 3 matching entries and leave "other-id".
+  // Canceling "dup-cancel" must cancel ALL 3 matching entries and leave "other-id".
   executor.CancelRequest("dup-cancel");
-  ASSERT_TRUE(captured_ctxs[0]->is_cancelled.load());
-  ASSERT_TRUE(captured_ctxs[1]->is_cancelled.load());
-  ASSERT_TRUE(captured_ctxs[2]->is_cancelled.load());
-  ASSERT_FALSE(captured_ctxs[3]->is_cancelled.load());
+  ASSERT_TRUE(captured_ctxs[0]->is_canceled.load());
+  ASSERT_TRUE(captured_ctxs[1]->is_canceled.load());
+  ASSERT_TRUE(captured_ctxs[2]->is_canceled.load());
+  ASSERT_FALSE(captured_ctxs[3]->is_canceled.load());
 
   for (auto& complete : completions) {
     complete(MakeOkResponse());
@@ -1507,7 +1507,7 @@ TURBO_TEST(TurboHttpExecutor_ExecuteAndShutdown_ConcurrentStress_CompletesSafely
         std::lock_guard<std::mutex> lock(pool_mtx);
         worker_threads.emplace_back(
             [ctx = std::move(ctx), on_complete = std::move(on_complete)]() {
-              if (ctx->is_cancelled.load()) {
+              if (ctx->is_canceled.load()) {
                 on_complete(MakeCancelResponse());
               } else {
                 on_complete(MakeOkResponse());
@@ -1568,7 +1568,7 @@ TURBO_TEST(CurlRequestContext_BuildFinalResponse_EnforcesErrorPriority) {
     ctx.InitializeFromRequest(validated, t0);
     ctx.is_exceeded_limit.store(true);
     ctx.timed_out_error_code = TurboErrorCodes::kReceiveTimeout;
-    ctx.is_cancelled.store(true);
+    ctx.is_canceled.store(true);
 
     TurboHttpResponse res = CurlMultiTransport::BuildFinalResponse(
         200, CURLE_ABORTED_BY_CALLBACK, ctx);
@@ -1583,7 +1583,7 @@ TURBO_TEST(CurlRequestContext_BuildFinalResponse_EnforcesErrorPriority) {
     CurlRequestContext ctx;
     ctx.InitializeFromRequest(validated, t0);
     ctx.timed_out_error_code = TurboErrorCodes::kSendTimeout;
-    ctx.is_cancelled.store(true);
+    ctx.is_canceled.store(true);
     ctx.callback_exception.store(true);
     ctx.callback_exception_message = "callback boom";
 
@@ -1597,7 +1597,7 @@ TURBO_TEST(CurlRequestContext_BuildFinalResponse_EnforcesErrorPriority) {
   {
     CurlRequestContext ctx;
     ctx.InitializeFromRequest(validated, t0);
-    ctx.is_cancelled.store(true);
+    ctx.is_canceled.store(true);
     ctx.callback_exception.store(true);
     ctx.callback_exception_message = "callback boom";
 
@@ -1607,7 +1607,7 @@ TURBO_TEST(CurlRequestContext_BuildFinalResponse_EnforcesErrorPriority) {
     ASSERT_EQ(std::string(TurboErrorCodes::kCancel), *res.error_code());
   }
 
-  // 4. Non-cancelled callback_exception in XferInfoCallback produces
+  // 4. Non-canceled callback_exception in XferInfoCallback produces
   //    CURLE_ABORTED_BY_CALLBACK from libcurl and must classify as unknown,
   //    NOT cancel.
   {
@@ -1700,7 +1700,7 @@ TURBO_TEST(CurlMultiTransport_Loopback_EmptyPostRedirectAndCancel) {
     ASSERT_EQ(std::vector<uint8_t>({'d', 'o', 'n', 'e'}), *res.body());
   }
 
-  // 3. In-flight slow request cancelled promptly via curl_multi_wakeup().
+  // 3. In-flight slow request canceled promptly via curl_multi_wakeup().
   {
     std::mutex mtx;
     std::condition_variable cv;

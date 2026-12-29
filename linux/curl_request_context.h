@@ -21,7 +21,7 @@ namespace flutter_turbo_fetch {
 // trailer separation, two-stage maxResponseBytes enforcement, redirect resets,
 // and phase timeouts.
 struct CurlRequestContext {
-  std::atomic<bool> is_cancelled{false};
+  std::atomic<bool> is_canceled{false};
   std::atomic<bool> is_exceeded_limit{false};
   std::atomic<bool> completed{false};
   std::atomic<bool> callback_exception{false};

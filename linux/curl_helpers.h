@@ -241,7 +241,7 @@ long ClampCurlTimeoutMs(int64_t timeout_ms);
 // turbo-fetch error codes and messages.
 std::pair<std::string, std::string> ClassifyCurlError(
     CURLcode curl_code,
-    bool is_cancelled,
+    bool is_canceled,
     ExecutionPhase phase,
     const char* timed_out_error_code);
 

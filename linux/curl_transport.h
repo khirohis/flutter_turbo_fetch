@@ -50,7 +50,7 @@ class CurlMultiTransport {
   // Wakes curl_multi_poll() outside caller locks.
   void Wakeup();
 
-  // Marks that at least one active request was cancelled and wakes curl_multi_poll().
+  // Marks that at least one active request was canceled and wakes curl_multi_poll().
   void WakeupForCancel();
 
   // Cancels all pending/in-flight transfers and waits for event-loop exit and
