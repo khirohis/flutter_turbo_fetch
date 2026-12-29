@@ -57,7 +57,7 @@ TurboHttpResponse ExecuteSync(TurboHttpExecutor& executor,
   });
 
   std::unique_lock<std::mutex> lock(mtx);
-  bool finished = cv.wait_for(lock, std::chrono::seconds(5),
+  bool finished = cv.wait_for(lock, std::chrono::seconds(15),
                               [&] { return result_opt.has_value(); });
   ASSERT_TRUE(finished);
   ASSERT_EQ(1, call_count.load());
@@ -1617,6 +1617,75 @@ TURBO_TEST(
   ASSERT_EQ(std::string("cancel"), *response.error_code());
 }
 
+TURBO_TEST(TurboHttpExecutor_Execute_AfterShutdown_InvokesCallbackOutsideLock) {
+  struct ReentryState {
+    std::shared_ptr<TurboHttpExecutor> executor;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool completed = false;
+    bool caught_exception = false;
+    std::string outer_error_code;
+    std::string inner_error_code;
+    size_t observed_active_count = 999;
+    bool observed_has_active = true;
+  };
+  auto state = std::make_shared<ReentryState>();
+  state->executor = std::make_shared<TurboHttpExecutor>();
+  state->executor->Shutdown();
+
+  std::thread worker([state]() {
+    try {
+      state->executor->Execute(
+          CreateRequest("req-after-shutdown-reenter"),
+          [state](TurboHttpResponse outer_res) {
+            if (outer_res.error_code() != nullptr) {
+              state->outer_error_code = *outer_res.error_code();
+            }
+            // Reentrant calls from inside the post-shutdown completion callback
+            // must not deadlock or throw resource_deadlock_would_occur.
+            state->executor->Shutdown();
+            state->executor->Cancel("req-after-shutdown-reenter");
+            state->observed_active_count =
+                state->executor->active_request_count();
+            state->observed_has_active =
+                state->executor->has_active_request("req-after-shutdown-reenter");
+            state->executor->Execute(
+                CreateRequest("req-after-shutdown-nested"),
+                [state](TurboHttpResponse inner_res) {
+                  if (inner_res.error_code() != nullptr) {
+                    state->inner_error_code = *inner_res.error_code();
+                  }
+                });
+          });
+    } catch (...) {
+      state->caught_exception = true;
+    }
+    {
+      std::lock_guard<std::mutex> lock(state->mtx);
+      state->completed = true;
+    }
+    state->cv.notify_all();
+  });
+
+  bool completed = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mtx);
+    completed = state->cv.wait_for(lock, std::chrono::seconds(2),
+                                   [&] { return state->completed; });
+  }
+  if (!completed) {
+    worker.detach();
+    ASSERT_TRUE(completed);
+  }
+  worker.join();
+
+  ASSERT_FALSE(state->caught_exception);
+  ASSERT_EQ(std::string("cancel"), state->outer_error_code);
+  ASSERT_EQ(std::string("cancel"), state->inner_error_code);
+  ASSERT_EQ(static_cast<size_t>(0), state->observed_active_count);
+  ASSERT_FALSE(state->observed_has_active);
+}
+
 // === maxResponseBytes, Content-Length & Preallocation ===
 
 TURBO_TEST(
@@ -1898,8 +1967,14 @@ TURBO_TEST(
     ASSERT_TRUE(t2_cv.wait_for(lock, std::chrono::seconds(5),
                                [&] { return t2_entering; }));
   }
-  // Brief bounded window to confirm t2 blocks instead of returning immediately.
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  // Wait deterministically until both t1 and t2 are parked inside Shutdown().
+  const auto park_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (executor.shutdown_waiter_count() < 2 &&
+         std::chrono::steady_clock::now() < park_deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(static_cast<size_t>(2), executor.shutdown_waiter_count());
   const bool second_returned_early = second_returned.load();
 
   {
@@ -2020,6 +2095,11 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
   std::condition_variable cv;
   bool started = false;
   bool release = false;
+  std::atomic<bool> observed_cancelled{false};
+
+  std::mutex done_mtx;
+  std::condition_variable done_cv;
+  std::optional<TurboHttpResponse> final_res;
 
   TurboHttpExecutor executor(
       [&](const ValidatedWinHttpRequest& /*req*/,
@@ -2033,15 +2113,12 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
           std::unique_lock<std::mutex> lock(sync_mtx);
           cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
         }
-        ASSERT_FALSE(ctx.is_cancelled.load());
+        observed_cancelled.store(ctx.is_cancelled.load());
         TurboHttpResponse res;
         res.set_status_code(200);
         return res;
       });
 
-  std::mutex done_mtx;
-  std::condition_variable done_cv;
-  std::optional<TurboHttpResponse> final_res;
   executor.Execute(CreateRequest("active-req"), [&](TurboHttpResponse res) {
     {
       std::lock_guard<std::mutex> lock(done_mtx);
@@ -2071,6 +2148,7 @@ TURBO_TEST(TurboHttpExecutor_Cancel_EmptyRequestIdIsNoOp) {
     ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(5),
                                  [&] { return final_res.has_value(); }));
   }
+  ASSERT_FALSE(observed_cancelled.load());
   ASSERT_EQ(nullptr, final_res->error_code());
   ASSERT_EQ(200, *final_res->status_code());
 }
@@ -2105,6 +2183,137 @@ TURBO_TEST(RequestContext_WithRequestHandle_RejectsUseAfterCancelOrClose) {
   ASSERT_FALSE(
       ctx2.WithRequestHandle([&](HINTERNET /*h*/) { ++borrow_calls; }));
   ASSERT_EQ(1, borrow_calls);
+}
+
+TURBO_TEST(
+    RequestContext_WithRequestHandle_DefersCloseUntilActiveApiCallReturns) {
+  HINTERNET session = WinHttpOpen(
+      L"flutter_turbo_fetch_test/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
+  ASSERT_NE(nullptr, session);
+  ScopedWinHttpHandle session_guard(session);
+
+  HINTERNET conn = WinHttpConnect(session, L"127.0.0.1", 80, 0);
+  ASSERT_NE(nullptr, conn);
+  ScopedWinHttpHandle conn_guard(conn);
+
+  struct CloseObserver {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool closing_fired = false;
+  };
+  struct CloseHandler {
+    static void CALLBACK OnStatus(HINTERNET /*h*/,
+                                  DWORD_PTR context,
+                                  DWORD status,
+                                  LPVOID /*info*/,
+                                  DWORD /*info_len*/) {
+      if (context == 0 || status != WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        return;
+      }
+      auto* holder = reinterpret_cast<std::shared_ptr<CloseObserver>*>(context);
+      auto obs = *holder;
+      {
+        std::lock_guard<std::mutex> lock(obs->mtx);
+        obs->closing_fired = true;
+      }
+      obs->cv.notify_all();
+      delete holder;
+    }
+  };
+
+  auto verify_deferred_close = [&](bool use_cancel) {
+    HINTERNET req = WinHttpOpenRequest(conn, L"GET", L"/", nullptr,
+                                       WINHTTP_NO_REFERER,
+                                       WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    ASSERT_NE(nullptr, req);
+
+    auto observer = std::make_shared<CloseObserver>();
+    auto pinned = std::make_unique<std::shared_ptr<CloseObserver>>(observer);
+    DWORD_PTR ctx_val = reinterpret_cast<DWORD_PTR>(pinned.get());
+    ASSERT_TRUE(WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val,
+                                 sizeof(ctx_val)) != FALSE);
+    ASSERT_NE(WINHTTP_INVALID_STATUS_CALLBACK,
+              WinHttpSetStatusCallback(req, &CloseHandler::OnStatus,
+                                       WINHTTP_CALLBACK_FLAG_HANDLES, 0));
+    pinned.release();
+
+    RequestContext ctx;
+    ASSERT_TRUE(ctx.SetRequestHandle(req));
+
+    std::mutex sync_mtx;
+    std::condition_variable sync_cv;
+    bool entered = false;
+    bool close_returned = false;
+    bool handle_valid_during_call = false;
+    bool closing_during_call = true;
+
+    std::thread api_thread([&]() {
+      ctx.WithRequestHandle([&](HINTERNET h) {
+        {
+          std::lock_guard<std::mutex> lock(sync_mtx);
+          entered = true;
+        }
+        sync_cv.notify_all();
+
+        {
+          std::unique_lock<std::mutex> lock(sync_mtx);
+          sync_cv.wait_for(lock, std::chrono::seconds(5),
+                           [&] { return close_returned; });
+        }
+
+        // While inside WithRequestHandle, Cancel() / CloseRequestHandle() must
+        // defer WinHttpCloseHandle so the handle remains valid (no ABA/UAC).
+        DWORD timeout_ms = 0;
+        DWORD size = sizeof(timeout_ms);
+        handle_valid_during_call =
+            WinHttpQueryOption(h, WINHTTP_OPTION_CONNECT_TIMEOUT, &timeout_ms,
+                               &size) != FALSE;
+        {
+          std::lock_guard<std::mutex> lock(observer->mtx);
+          closing_during_call = observer->closing_fired;
+        }
+      });
+    });
+
+    {
+      std::unique_lock<std::mutex> lock(sync_mtx);
+      ASSERT_TRUE(sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                   [&] { return entered; }));
+    }
+
+    if (use_cancel) {
+      ctx.Cancel();
+    } else {
+      ctx.CloseRequestHandle();
+    }
+    {
+      std::lock_guard<std::mutex> lock(sync_mtx);
+      close_returned = true;
+    }
+    sync_cv.notify_all();
+
+    api_thread.join();
+
+    // Immediately after WithRequestHandle returns, the deferred close must fire.
+    bool closing_after_exit = false;
+    {
+      std::unique_lock<std::mutex> lock(observer->mtx);
+      closing_after_exit = observer->cv.wait_for(
+          lock, std::chrono::seconds(2),
+          [&] { return observer->closing_fired; });
+    }
+
+    ASSERT_TRUE(handle_valid_during_call);
+    ASSERT_FALSE(closing_during_call);
+    ASSERT_TRUE(closing_after_exit);
+    ASSERT_FALSE(ctx.WithRequestHandle([](HINTERNET /*h*/) {}));
+  };
+
+  // Subcase 1: Concurrent Cancel() defers close until active API call returns.
+  verify_deferred_close(/*use_cancel=*/true);
+  // Subcase 2: Concurrent CloseRequestHandle() also defers close safely.
+  verify_deferred_close(/*use_cancel=*/false);
 }
 
 // === Loopback WinHTTP Integration Tests ===
@@ -2454,6 +2663,428 @@ TURBO_TEST(
   }
   srv_cv.notify_all();
   server.Stop();
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_AsyncMultiChunkLargeBodyAndMaxResponseBytesStage2) {
+  const std::string large_payload(160 * 1024 + 37, 'A');
+  LoopbackHttpServer server(
+      [&large_payload](const RecordedHttpRequest& req) -> std::string {
+        if (req.target == "/empty") {
+          return "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                 "Connection: close\r\n\r\n";
+        }
+        if (req.target == "/large") {
+          return "HTTP/1.1 200 OK\r\n"
+                 "Content-Length: " +
+                 std::to_string(large_payload.size()) +
+                 "\r\nConnection: close\r\n\r\n" + large_payload;
+        }
+        if (req.target == "/chunked-oversize") {
+          // Chunked response without Content-Length exceeding maxResponseBytes.
+          const std::string chunk1(32, 'x');
+          const std::string chunk2(32, 'y');
+          return "HTTP/1.1 200 OK\r\n"
+                 "Transfer-Encoding: chunked\r\n"
+                 "Connection: close\r\n\r\n"
+                 "20\r\n" +
+                 chunk1 + "\r\n20\r\n" + chunk2 + "\r\n0\r\n\r\n";
+        }
+        return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+               "Connection: close\r\n\r\n";
+      });
+
+  TurboHttpExecutor executor;
+
+  // 1. Empty 200 OK completes cleanly via HEADERS_AVAILABLE -> READ_COMPLETE(0).
+  {
+    TurboHttpResponse res =
+        ExecuteSync(executor, CreateRequest("lb-empty", server.Url("/empty")));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    ASSERT_TRUE(res.body()->empty());
+  }
+
+  // 2. Multi-chunk (> 64 KiB) direct read completes with exact payload.
+  {
+    TurboHttpResponse res =
+        ExecuteSync(executor, CreateRequest("lb-large", server.Url("/large")));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    ASSERT_EQ(large_payload.size(), res.body()->size());
+    const std::string got(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(large_payload, got);
+  }
+
+  // 3. Stage-2 maxResponseBytes enforcement on chunked stream without
+  //    Content-Length aborts with maxResponseBytesExceeded and includes both
+  //    observed bytes (41) and limit (40) in the error message.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-chunked-limit",
+                                server.Url("/chunked-oversize"), "GET", {},
+                                nullptr, /*max_response_bytes=*/40));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string("maxResponseBytesExceeded"), *res.error_code());
+    ASSERT_NE(nullptr, res.error_message());
+    ASSERT_TRUE(res.error_message()->find("40") != std::string::npos);
+    ASSERT_TRUE(res.error_message()->find("41") != std::string::npos);
+  }
+
+  server.Stop();
+  executor.Shutdown();
+}
+
+TURBO_TEST(WinHttpTransport_Loopback_AsyncPostLargeBodyMultiWrite) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& req) -> std::string {
+    const std::string reply = std::to_string(req.body.size());
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Length: " +
+           std::to_string(reply.size()) +
+           "\r\nConnection: close\r\n\r\n" + reply;
+  });
+
+  TurboHttpExecutor executor;
+  std::vector<uint8_t> payload(128 * 1024 + 19);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>('a' + (i % 26));
+  }
+
+  TurboHttpResponse res = ExecuteSync(
+      executor, CreateRequest("lb-post-large", server.Url("/upload"), "POST",
+                              {}, &payload));
+  ASSERT_EQ(nullptr, res.error_code());
+  ASSERT_NE(nullptr, res.status_code());
+  ASSERT_EQ(200, *res.status_code());
+  ASSERT_NE(nullptr, res.body());
+  const std::string reply(res.body()->begin(), res.body()->end());
+  ASSERT_EQ(std::to_string(payload.size()), reply);
+
+  const auto recorded = server.recorded_requests();
+  ASSERT_EQ(static_cast<size_t>(1), recorded.size());
+  ASSERT_EQ(payload.size(), recorded[0].body.size());
+  const std::string expected_body(payload.begin(), payload.end());
+  ASSERT_EQ(expected_body, recorded[0].body);
+
+  server.Stop();
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_AsyncRequestErrorClassifiesTimeoutAndConnectionError) {
+  std::mutex srv_mtx;
+  std::condition_variable srv_cv;
+  bool release_server = false;
+
+  LoopbackHttpServer server(
+      [&](const RecordedHttpRequest& req) -> std::string {
+        if (req.target == "/stall-timeout") {
+          std::unique_lock<std::mutex> lock(srv_mtx);
+          srv_cv.wait_for(lock, std::chrono::seconds(5),
+                          [&] { return release_server; });
+          return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                 "Connection: close\r\n\r\nok";
+        }
+        // Returning empty string closes the socket without sending a response,
+        // triggering a wire-level connection error in WinHTTP.
+        return "";
+      });
+
+  struct ServerReleaseGuard {
+    std::mutex* mtx;
+    std::condition_variable* cv;
+    bool* flag;
+    ~ServerReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(*mtx);
+        *flag = true;
+      }
+      cv->notify_all();
+    }
+  } release_guard{&srv_mtx, &srv_cv, &release_server};
+
+  TurboHttpExecutor executor;
+
+  // 1. Premature EOF / missing response maps to connectionError via async
+  //    REQUEST_ERROR -> HANDLE_CLOSING.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-async-eof", server.Url("/drop")));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string("connectionError"), *res.error_code());
+  }
+
+  // 2. Stalled server triggers receiveTimeout via async
+  //    REQUEST_ERROR(ERROR_WINHTTP_TIMEOUT) -> HANDLE_CLOSING.
+  {
+    const int64_t connect_ms = 5000;
+    const int64_t send_ms = 5000;
+    const int64_t receive_ms = 200;
+    TurboHttpRequest timeout_req(
+        "lb-async-timeout", server.Url("/stall-timeout"), "GET",
+        flutter::EncodableMap{}, nullptr, &connect_ms, &receive_ms, &send_ms,
+        /*follow_redirects=*/true, /*allow_bad_certificates=*/false, nullptr);
+    TurboHttpResponse res = ExecuteSync(executor, timeout_req);
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string("receiveTimeout"), *res.error_code());
+  }
+
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_AsyncShutdownWaitsForHandleClosingAndCancelCallback) {
+  std::mutex srv_mtx;
+  std::condition_variable srv_cv;
+  bool request_received = false;
+  bool release_server = false;
+
+  LoopbackHttpServer server(
+      [&](const RecordedHttpRequest& /*req*/) -> std::string {
+        {
+          std::lock_guard<std::mutex> lock(srv_mtx);
+          request_received = true;
+        }
+        srv_cv.notify_all();
+
+        std::unique_lock<std::mutex> lock(srv_mtx);
+        srv_cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return release_server; });
+        return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+               "Connection: close\r\n\r\nok";
+      });
+
+  struct ServerReleaseGuard {
+    std::mutex* mtx;
+    std::condition_variable* cv;
+    bool* flag;
+    ~ServerReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(*mtx);
+        *flag = true;
+      }
+      cv->notify_all();
+    }
+  } release_guard{&srv_mtx, &srv_cv, &release_server};
+
+  // Declare callback state BEFORE executor so ~TurboHttpExecutor() finishes
+  // all callbacks before any captured objects are destroyed on unwind.
+  std::atomic<int> callback_count{0};
+  std::string observed_error_code;
+  std::mutex cb_mtx;
+
+  TurboHttpExecutor executor;
+
+  executor.Execute(
+      CreateRequest("lb-shutdown-inflight", server.Url("/stall")),
+      [&](TurboHttpResponse res) {
+        callback_count.fetch_add(1);
+        std::lock_guard<std::mutex> lock(cb_mtx);
+        if (res.error_code() != nullptr) {
+          observed_error_code = *res.error_code();
+        }
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(srv_mtx);
+    ASSERT_TRUE(srv_cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return request_received; }));
+  }
+
+  // External Shutdown() must interrupt the pending async handle and wait for
+  // HANDLE_CLOSING and completion callback delivery before returning.
+  executor.Shutdown();
+
+  ASSERT_EQ(1, callback_count.load());
+  {
+    std::lock_guard<std::mutex> lock(cb_mtx);
+    ASSERT_EQ(std::string("cancel"), observed_error_code);
+  }
+  ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_AsyncReentrantShutdownFromCompletionCallback_DoesNotDeadlock) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+  });
+
+  auto executor = std::make_shared<TurboHttpExecutor>();
+  auto mtx = std::make_shared<std::mutex>();
+  auto cv = std::make_shared<std::condition_variable>();
+  auto done = std::make_shared<bool>(false);
+  auto status_code = std::make_shared<int64_t>(0);
+
+  executor->Execute(
+      CreateRequest("lb-reentrant-shutdown", server.Url("/ok")),
+      [executor, mtx, cv, done, status_code](TurboHttpResponse res) {
+        if (res.status_code() != nullptr) {
+          *status_code = *res.status_code();
+        }
+        // Reentrant Shutdown() from WinHTTP's HANDLE_CLOSING callback thread
+        // must not deadlock.
+        executor->Shutdown();
+        {
+          std::lock_guard<std::mutex> lock(*mtx);
+          *done = true;
+        }
+        cv->notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(*mtx);
+    ASSERT_TRUE(cv->wait_for(lock, std::chrono::seconds(5),
+                             [&] { return *done; }));
+  }
+  ASSERT_EQ(200, *status_code);
+
+  // Final teardown on external thread completes cleanly.
+  executor->Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_AsyncCancelDoesNotInvokeCompletionSynchronouslyOnCallerThread) {
+  std::mutex srv_mtx;
+  std::condition_variable srv_cv;
+  bool request_received = false;
+  bool release_server = false;
+
+  LoopbackHttpServer server(
+      [&](const RecordedHttpRequest& /*req*/) -> std::string {
+        {
+          std::lock_guard<std::mutex> lock(srv_mtx);
+          request_received = true;
+        }
+        srv_cv.notify_all();
+
+        std::unique_lock<std::mutex> lock(srv_mtx);
+        srv_cv.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return release_server; });
+        return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+               "Connection: close\r\n\r\nok";
+      });
+
+  struct ServerReleaseGuard {
+    std::mutex* mtx;
+    std::condition_variable* cv;
+    bool* flag;
+    ~ServerReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(*mtx);
+        *flag = true;
+      }
+      cv->notify_all();
+    }
+  } release_guard{&srv_mtx, &srv_cv, &release_server};
+
+  // Declare callback state BEFORE executor so ~TurboHttpExecutor() finishes
+  // all callbacks before any captured objects are destroyed on unwind.
+  std::mutex res_mtx;
+  std::condition_variable res_cv;
+  std::optional<TurboHttpResponse> final_res;
+  std::thread::id callback_tid{};
+
+  TurboHttpExecutor executor;
+
+  executor.Execute(
+      CreateRequest("lb-cancel-thread", server.Url("/stall")),
+      [&](TurboHttpResponse res) {
+        {
+          std::lock_guard<std::mutex> lock(res_mtx);
+          callback_tid = std::this_thread::get_id();
+          final_res = std::move(res);
+        }
+        res_cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(srv_mtx);
+    ASSERT_TRUE(srv_cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return request_received; }));
+  }
+
+  const std::thread::id caller_tid = std::this_thread::get_id();
+  executor.Cancel("lb-cancel-thread");
+
+  {
+    std::unique_lock<std::mutex> lock(res_mtx);
+    ASSERT_TRUE(res_cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return final_res.has_value(); }));
+  }
+  ASSERT_NE(nullptr, final_res->error_code());
+  ASSERT_EQ(std::string("cancel"), *final_res->error_code());
+  ASSERT_NE(caller_tid, callback_tid);
+
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpTransport_Loopback_IgnoresChunkedTrailerContentLengthAndExcludes1xx) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& req) -> std::string {
+    if (req.target == "/chunked-trailer") {
+      return "HTTP/1.1 200 OK\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Trailer: Content-Length, X-Trailer\r\n"
+             "Connection: close\r\n\r\n"
+             "4\r\ntest\r\n"
+             "0\r\n"
+             "Content-Length: 999999\r\n"
+             "X-Trailer: leaked\r\n"
+             "\r\n";
+    }
+    if (req.target == "/1xx-early") {
+      return "HTTP/1.1 103 Early Hints\r\n"
+             "Link: </style.css>; rel=preload\r\n"
+             "Content-Length: 999999\r\n"
+             "\r\n"
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Length: 2\r\n"
+             "Connection: close\r\n\r\n"
+             "ok";
+    }
+    return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n"
+           "Connection: close\r\n\r\n";
+  });
+
+  TurboHttpExecutor executor;
+
+  // 1. Chunked trailer Content-Length > maxResponseBytes must not trigger
+  //    stage-1/2 failure and trailer headers must not leak into headers map.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-trailer", server.Url("/chunked-trailer"),
+                                "GET", {}, nullptr, /*max_response_bytes=*/16));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    const std::string body(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(std::string("test"), body);
+    ASSERT_NE(nullptr, res.headers());
+    ASSERT_TRUE(res.headers()->find(flutter::EncodableValue("x-trailer")) ==
+                res.headers()->end());
+  }
+
+  // 2. Intermediate 1xx (103 Early Hints) with oversized Content-Length must
+  //    not trigger stage-1 maxResponseBytesExceeded before final 200 OK.
+  {
+    TurboHttpResponse res = ExecuteSync(
+        executor, CreateRequest("lb-1xx", server.Url("/1xx-early"), "GET", {},
+                                nullptr, /*max_response_bytes=*/16));
+    ASSERT_EQ(nullptr, res.error_code());
+    ASSERT_NE(nullptr, res.status_code());
+    ASSERT_EQ(200, *res.status_code());
+    ASSERT_NE(nullptr, res.body());
+    const std::string body(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(std::string("ok"), body);
+  }
+
   executor.Shutdown();
 }
 

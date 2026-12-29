@@ -1,7 +1,11 @@
 #include "turbo_session_manager.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 
+#include "test/loopback_http_server.h"
 #include "test/test_assertions.h"
 
 namespace flutter_turbo_fetch {
@@ -165,6 +169,131 @@ TURBO_TEST(
   ASSERT_NE(static_cast<DWORD>(ERROR_SUCCESS), win32_error);
 
   manager.Shutdown();
+}
+
+TURBO_TEST(TurboSessionManager_AcquireSession_UsesAsyncWinHttpMode) {
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+  });
+
+  TurboSessionManager manager;
+  HINTERNET session = manager.AcquireSession();
+  ASSERT_NE(nullptr, session);
+
+  HINTERNET conn = WinHttpConnect(session, L"127.0.0.1", server.port(), 0);
+  ASSERT_NE(nullptr, conn);
+  ScopedWinHttpHandle conn_guard(conn);
+
+  HINTERNET req = WinHttpOpenRequest(conn, L"GET", L"/async-check", nullptr,
+                                     WINHTTP_NO_REFERER,
+                                     WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+  ASSERT_NE(nullptr, req);
+
+  struct CallbackState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool send_complete = false;
+    bool handle_closing = false;
+  };
+  auto state = std::make_shared<CallbackState>();
+  auto pinned_owner =
+      std::make_unique<std::shared_ptr<CallbackState>>(state);
+
+  struct RequestCleanupGuard {
+    HINTERNET handle = nullptr;
+    bool callback_armed = false;
+    std::shared_ptr<CallbackState> state;
+    std::shared_ptr<CallbackState>* pinned_raw = nullptr;
+
+    ~RequestCleanupGuard() {
+      if (handle != nullptr) {
+        WinHttpCloseHandle(handle);
+        handle = nullptr;
+      }
+      if (callback_armed && state != nullptr) {
+        std::unique_lock<std::mutex> lock(state->mtx);
+        state->cv.wait_for(lock, std::chrono::seconds(2),
+                           [&] { return state->handle_closing; });
+        if (!state->handle_closing && pinned_raw != nullptr) {
+          // Only safe if callback never fired (e.g. synchronous fallback).
+          delete pinned_raw;
+        }
+      }
+    }
+  } req_cleanup{req, false, state, nullptr};
+
+  DWORD_PTR ctx_val = reinterpret_cast<DWORD_PTR>(pinned_owner.get());
+  ASSERT_TRUE(WinHttpSetOption(req, WINHTTP_OPTION_CONTEXT_VALUE, &ctx_val,
+                               sizeof(ctx_val)) != FALSE);
+
+  struct StatusHandler {
+    static void CALLBACK OnStatus(HINTERNET /*h*/,
+                                  DWORD_PTR context,
+                                  DWORD status,
+                                  LPVOID /*info*/,
+                                  DWORD /*info_len*/) {
+      if (context == 0) {
+        return;
+      }
+      auto* holder = reinterpret_cast<std::shared_ptr<CallbackState>*>(context);
+      auto s = *holder;
+      if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) {
+        {
+          std::lock_guard<std::mutex> lock(s->mtx);
+          s->send_complete = true;
+        }
+        s->cv.notify_all();
+      } else if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) {
+        {
+          std::lock_guard<std::mutex> lock(s->mtx);
+          s->handle_closing = true;
+        }
+        s->cv.notify_all();
+        delete holder;
+      }
+    }
+  };
+
+  WINHTTP_STATUS_CALLBACK prev = WinHttpSetStatusCallback(
+      req, &StatusHandler::OnStatus,
+      WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+  ASSERT_NE(WINHTTP_INVALID_STATUS_CALLBACK, prev);
+  // Ownership of pinned holder transfers to StatusHandler::OnStatus once armed.
+  req_cleanup.pinned_raw = pinned_owner.release();
+  req_cleanup.callback_armed = true;
+
+  BOOL send_ok = WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                    WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+  ASSERT_TRUE(send_ok != FALSE);
+
+  // WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE is only delivered when the
+  // session was opened with WINHTTP_FLAG_ASYNC.
+  bool got_send_complete = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mtx);
+    got_send_complete = state->cv.wait_for(
+        lock, std::chrono::seconds(2), [&] { return state->send_complete; });
+  }
+
+  WinHttpCloseHandle(req);
+  req_cleanup.handle = nullptr;
+
+  bool got_handle_closing = false;
+  {
+    std::unique_lock<std::mutex> lock(state->mtx);
+    got_handle_closing = state->cv.wait_for(
+        lock, std::chrono::seconds(2), [&] { return state->handle_closing; });
+  }
+  if (got_handle_closing) {
+    req_cleanup.pinned_raw = nullptr;
+    req_cleanup.callback_armed = false;
+  }
+
+  server.Stop();
+  manager.Shutdown();
+
+  ASSERT_TRUE(got_send_complete);
+  ASSERT_TRUE(got_handle_closing);
 }
 
 }  // namespace test

@@ -41,6 +41,7 @@ class TurboHttpExecutor {
 
   size_t active_request_count() const;
   bool has_active_request(const std::string& request_id) const;
+  size_t shutdown_waiter_count() const;
 
  private:
   class WinThreadPool {
@@ -71,6 +72,9 @@ class TurboHttpExecutor {
   static void CALLBACK WorkCallback(PTP_CALLBACK_INSTANCE instance,
                                     PVOID parameter);
 
+  void EnterCallbackThreadLocked(std::thread::id tid);
+  void ExitCallbackThreadLocked(std::thread::id tid);
+
   void UnregisterRequestLocked(const std::string& request_id,
                                const std::shared_ptr<RequestContext>& ctx);
 
@@ -83,8 +87,10 @@ class TurboHttpExecutor {
   std::unordered_map<std::string, std::vector<std::shared_ptr<RequestContext>>>
       active_requests_;
   std::unordered_set<std::shared_ptr<RequestContext>> in_flight_contexts_;
-  std::unordered_set<std::thread::id> active_worker_threads_;
-  size_t in_flight_tasks_ = 0;
+  std::unordered_map<std::thread::id, size_t> active_callback_threads_;
+  size_t in_flight_workers_ = 0;
+  size_t in_flight_async_ops_ = 0;
+  size_t shutdown_waiters_ = 0;
   bool is_shutdown_ = false;
   bool teardown_started_ = false;
   bool teardown_done_ = false;

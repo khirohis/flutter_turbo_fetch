@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "test/loopback_http_server.h"
 #include "test/test_assertions.h"
 #include "turbo_http_executor.h"
 #include "turbo_session_manager.h"
@@ -78,7 +79,7 @@ TurboHttpResponse ExecuteSyncForConfiguratorTest(
   });
 
   std::unique_lock<std::mutex> lock(mtx);
-  bool finished = cv.wait_for(lock, std::chrono::seconds(5),
+  bool finished = cv.wait_for(lock, std::chrono::seconds(15),
                               [&] { return result_opt.has_value(); });
   ASSERT_TRUE(finished);
   ASSERT_EQ(1, call_count.load());
@@ -1138,8 +1139,14 @@ TURBO_TEST(
       ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
                                     [&] { return state.t2_entering; }));
     }
-    // Brief grace window for t2 to park on init_cv_ before releasing t1.
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // Wait deterministically until t2 parks on init_cv_ before releasing t1.
+    const auto park_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (manager.InitWaiterCount() < 1 &&
+           std::chrono::steady_clock::now() < park_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(static_cast<size_t>(1), manager.InitWaiterCount());
 
     {
       std::lock_guard<std::mutex> lock(state.mtx);
@@ -1323,6 +1330,412 @@ TURBO_TEST(
     ASSERT_TRUE(finished);
     lock.unlock();
     ctx->executor->Shutdown();
+  }
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_RequestConfigurator_CannotBreakInternalAsyncCallbackOrContext) {
+  ScopedConfiguratorReset guard;
+
+  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+    return "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
+           "async";
+  });
+
+  struct TamperState {
+    std::atomic<int> dummy_callback_calls{0};
+  } tamper;
+
+  auto req_hook = [](TurboWinHttpHandle request_handle,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    auto* s = static_cast<TamperState*>(user_data);
+    DWORD_PTR bogus_ctx = reinterpret_cast<DWORD_PTR>(s);
+    if (!WinHttpSetOption(request_handle, WINHTTP_OPTION_CONTEXT_VALUE,
+                          &bogus_ctx, sizeof(bogus_ctx))) {
+      return false;
+    }
+    struct DummyHandler {
+      static void CALLBACK OnStatus(HINTERNET /*h*/,
+                                    DWORD_PTR context,
+                                    DWORD /*status*/,
+                                    LPVOID /*info*/,
+                                    DWORD /*info_len*/) {
+        if (context != 0) {
+          reinterpret_cast<TamperState*>(context)
+              ->dummy_callback_calls.fetch_add(1);
+        }
+      }
+    };
+    return WinHttpSetStatusCallback(
+               request_handle, &DummyHandler::OnStatus,
+               WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS |
+                   WINHTTP_CALLBACK_FLAG_HANDLES,
+               0) != WINHTTP_INVALID_STATUS_CALLBACK;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &tamper));
+
+  TurboHttpExecutor executor;
+  TurboHttpResponse response = ExecuteSyncForConfiguratorTest(
+      executor, MakeTestRequest("req-tamper-cb", server.Url("/check"), "GET"));
+
+  ASSERT_EQ(nullptr, response.error_code());
+  ASSERT_NE(nullptr, response.status_code());
+  ASSERT_EQ(200, *response.status_code());
+  ASSERT_NE(nullptr, response.body());
+  const std::string body(response.body()->begin(), response.body()->end());
+  ASSERT_EQ(std::string("async"), body);
+  ASSERT_EQ(0, tamper.dummy_callback_calls.load());
+
+  executor.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_CancelDuringRequestConfigurator_ClosesDirectlyAndReturnsCancel) {
+  ScopedConfiguratorReset guard;
+
+  struct HookSyncState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool hook_entered = false;
+    bool allow_return = false;
+  } hook_sync;
+
+  struct HookReleaseGuard {
+    HookSyncState* s;
+    ~HookReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->allow_return = true;
+      }
+      s->cv.notify_all();
+    }
+  } release_guard{&hook_sync};
+
+  auto req_hook = [](TurboWinHttpHandle /*request_handle*/,
+                     const TurboWinHttpRequestInfo* /*info*/,
+                     void* user_data) -> bool {
+    auto* s = static_cast<HookSyncState*>(user_data);
+    {
+      std::lock_guard<std::mutex> lock(s->mtx);
+      s->hook_entered = true;
+    }
+    s->cv.notify_all();
+
+    std::unique_lock<std::mutex> lock(s->mtx);
+    s->cv.wait_for(lock, std::chrono::seconds(5),
+                   [&] { return s->allow_return; });
+    return true;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetRequestConfigurator(
+                                 +req_hook, &hook_sync));
+
+  // Declare callback state BEFORE executor so ~TurboHttpExecutor() finishes
+  // callbacks before captured state is destroyed on unwind.
+  std::mutex res_mtx;
+  std::condition_variable res_cv;
+  std::optional<TurboHttpResponse> final_res;
+  std::atomic<int> call_count{0};
+
+  TurboHttpExecutor executor;
+  executor.Execute(
+      MakeTestRequest("req-cancel-in-hook", "https://example.com/", "GET"),
+      [&](TurboHttpResponse res) {
+        call_count.fetch_add(1);
+        {
+          std::lock_guard<std::mutex> lock(res_mtx);
+          final_res = std::move(res);
+        }
+        res_cv.notify_all();
+      });
+
+  {
+    std::unique_lock<std::mutex> lock(hook_sync.mtx);
+    ASSERT_TRUE(hook_sync.cv.wait_for(lock, std::chrono::seconds(5),
+                                      [&] { return hook_sync.hook_entered; }));
+  }
+
+  // Cancel arrives BEFORE WinHttpSetStatusCallback / handle registration; the
+  // handle must be closed directly without hanging on HANDLE_CLOSING.
+  executor.Cancel("req-cancel-in-hook");
+  {
+    std::lock_guard<std::mutex> lock(hook_sync.mtx);
+    hook_sync.allow_return = true;
+  }
+  hook_sync.cv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lock(res_mtx);
+    ASSERT_TRUE(res_cv.wait_for(lock, std::chrono::seconds(5),
+                                [&] { return final_res.has_value(); }));
+  }
+
+  ASSERT_EQ(1, call_count.load());
+  ASSERT_NE(nullptr, final_res->error_code());
+  ASSERT_EQ(std::string("cancel"), *final_res->error_code());
+  ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
+
+  executor.Shutdown();
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_SessionConfigurator_ShutdownDuringInitialInit_DoesNotLockRegistry) {
+  ScopedConfiguratorReset guard;
+
+  struct InitSyncState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+  } sync;
+
+  struct ReleaseGuard {
+    InitSyncState* s;
+    ~ReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->release = true;
+      }
+      s->cv.notify_all();
+    }
+  } release_guard{&sync};
+
+  auto slow_success_hook = [](TurboWinHttpHandle /*session_handle*/,
+                              void* user_data) -> bool {
+    auto* s = static_cast<InitSyncState*>(user_data);
+    {
+      std::lock_guard<std::mutex> lock(s->mtx);
+      s->entered = true;
+    }
+    s->cv.notify_all();
+
+    std::unique_lock<std::mutex> lock(s->mtx);
+    s->cv.wait_for(lock, std::chrono::seconds(5), [&] { return s->release; });
+    return true;
+  };
+
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                 +slow_success_hook, &sync));
+
+  TurboSessionManager manager;
+  HINTERNET acquired = reinterpret_cast<HINTERNET>(1);
+  std::string cfg_err;
+  DWORD win32_err = ERROR_SUCCESS;
+
+  std::thread t1([&]() { acquired = manager.AcquireSession(&cfg_err, &win32_err); });
+  {
+    std::unique_lock<std::mutex> lock(sync.mtx);
+    ASSERT_TRUE(sync.cv.wait_for(lock, std::chrono::seconds(5),
+                                 [&] { return sync.entered; }));
+  }
+
+  // Shutdown arrives while initial SessionConfigurator is still running.
+  manager.Shutdown();
+  {
+    std::lock_guard<std::mutex> lock(sync.mtx);
+    sync.release = true;
+  }
+  sync.cv.notify_all();
+  t1.join();
+
+  // Candidate session was discarded due to Shutdown epoch mismatch, so no
+  // usable session was ever established and the registry must remain unlocked.
+  ASSERT_EQ(nullptr, acquired);
+  ASSERT_EQ(static_cast<DWORD>(ERROR_WINHTTP_SHUTDOWN), win32_err);
+  ASSERT_FALSE(WinHttpConfiguratorRegistry::IsInitialized());
+  ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                 &NoOpSessionConfigurator, nullptr));
+}
+
+TURBO_TEST(
+    WinHttpConfigurator_SessionConfigurator_SingleFlightSharesSuccessAndShutdownError) {
+  // Subcase 1: Concurrent AcquireSession calls share a single successful init.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct SharedSuccessState {
+      std::mutex mtx;
+      std::condition_variable cv;
+      int hook_calls = 0;
+      bool entered = false;
+      bool t2_entering = false;
+      bool release = false;
+    } state;
+
+    struct ReleaseGuard {
+      SharedSuccessState* s;
+      ~ReleaseGuard() {
+        {
+          std::lock_guard<std::mutex> lock(s->mtx);
+          s->release = true;
+        }
+        s->cv.notify_all();
+      }
+    } release_guard{&state};
+
+    auto slow_ok_hook = [](TurboWinHttpHandle /*session_handle*/,
+                           void* user_data) -> bool {
+      auto* s = static_cast<SharedSuccessState*>(user_data);
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        ++s->hook_calls;
+        s->entered = true;
+      }
+      s->cv.notify_all();
+
+      std::unique_lock<std::mutex> lock(s->mtx);
+      s->cv.wait_for(lock, std::chrono::seconds(5), [&] { return s->release; });
+      return true;
+    };
+
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +slow_ok_hook, &state));
+
+    TurboSessionManager manager;
+    HINTERNET res1 = nullptr;
+    HINTERNET res2 = nullptr;
+
+    std::thread t1([&]() { res1 = manager.AcquireSession(); });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.entered; }));
+    }
+
+    std::thread t2([&]() {
+      {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.t2_entering = true;
+      }
+      state.cv.notify_all();
+      res2 = manager.AcquireSession();
+    });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.t2_entering; }));
+    }
+    const auto park_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (manager.InitWaiterCount() < 1 &&
+           std::chrono::steady_clock::now() < park_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(static_cast<size_t>(1), manager.InitWaiterCount());
+
+    {
+      std::lock_guard<std::mutex> lock(state.mtx);
+      state.release = true;
+    }
+    state.cv.notify_all();
+
+    t1.join();
+    t2.join();
+
+    ASSERT_EQ(1, state.hook_calls);
+    ASSERT_NE(nullptr, res1);
+    ASSERT_EQ(res1, res2);
+    ASSERT_TRUE(WinHttpConfiguratorRegistry::IsInitialized());
+    manager.Shutdown();
+  }
+
+  // Subcase 2: Concurrent waiter when Shutdown races during single-flight init
+  // receives ERROR_WINHTTP_SHUTDOWN (never ERROR_SUCCESS) and leaves registry
+  // unlocked.
+  {
+    ScopedConfiguratorReset guard;
+
+    struct RaceState {
+      std::mutex mtx;
+      std::condition_variable cv;
+      bool entered = false;
+      bool t2_entering = false;
+      bool release = false;
+    } state;
+
+    struct ReleaseGuard {
+      RaceState* s;
+      ~ReleaseGuard() {
+        {
+          std::lock_guard<std::mutex> lock(s->mtx);
+          s->release = true;
+        }
+        s->cv.notify_all();
+      }
+    } release_guard{&state};
+
+    auto slow_ok_hook = [](TurboWinHttpHandle /*session_handle*/,
+                           void* user_data) -> bool {
+      auto* s = static_cast<RaceState*>(user_data);
+      {
+        std::lock_guard<std::mutex> lock(s->mtx);
+        s->entered = true;
+      }
+      s->cv.notify_all();
+
+      std::unique_lock<std::mutex> lock(s->mtx);
+      s->cv.wait_for(lock, std::chrono::seconds(5), [&] { return s->release; });
+      return true;
+    };
+
+    ASSERT_EQ(kTurboWinHttpOk, FlutterTurboFetchWinHttpSetSessionConfigurator(
+                                   +slow_ok_hook, &state));
+
+    TurboSessionManager manager;
+    HINTERNET res1 = reinterpret_cast<HINTERNET>(1);
+    HINTERNET res2 = reinterpret_cast<HINTERNET>(1);
+    std::string err1;
+    std::string err2;
+    DWORD win32_err1 = ERROR_SUCCESS;
+    DWORD win32_err2 = ERROR_SUCCESS;
+
+    std::thread t1([&]() { res1 = manager.AcquireSession(&err1, &win32_err1); });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.entered; }));
+    }
+
+    std::thread t2([&]() {
+      {
+        std::lock_guard<std::mutex> lock(state.mtx);
+        state.t2_entering = true;
+      }
+      state.cv.notify_all();
+      res2 = manager.AcquireSession(&err2, &win32_err2);
+    });
+    {
+      std::unique_lock<std::mutex> lock(state.mtx);
+      ASSERT_TRUE(state.cv.wait_for(lock, std::chrono::seconds(5),
+                                    [&] { return state.t2_entering; }));
+    }
+    const auto park_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (manager.InitWaiterCount() < 1 &&
+           std::chrono::steady_clock::now() < park_deadline) {
+      std::this_thread::yield();
+    }
+    ASSERT_EQ(static_cast<size_t>(1), manager.InitWaiterCount());
+
+    manager.Shutdown();
+    {
+      std::lock_guard<std::mutex> lock(state.mtx);
+      state.release = true;
+    }
+    state.cv.notify_all();
+
+    t1.join();
+    t2.join();
+
+    ASSERT_EQ(nullptr, res1);
+    ASSERT_EQ(nullptr, res2);
+    ASSERT_EQ(static_cast<DWORD>(ERROR_WINHTTP_SHUTDOWN), win32_err1);
+    ASSERT_EQ(static_cast<DWORD>(ERROR_WINHTTP_SHUTDOWN), win32_err2);
+    ASSERT_FALSE(WinHttpConfiguratorRegistry::IsInitialized());
   }
 }
 

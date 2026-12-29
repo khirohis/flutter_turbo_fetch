@@ -40,8 +40,9 @@ class TurboSessionManager {
   TurboSessionManager(const TurboSessionManager&) = delete;
   TurboSessionManager& operator=(const TurboSessionManager&) = delete;
 
-  // Acquires the shared synchronous WinHTTP session handle configured with
-  // HTTP/2 multiplexing and OS default connection limits.
+  // Acquires the shared asynchronous WinHTTP session handle
+  // (WINHTTP_FLAG_ASYNC) configured with HTTP/2 multiplexing and OS default
+  // connection limits.
   // Concurrent callers share a single-flight initialization attempt; the
   // registered SessionConfigurator runs outside the internal mutex.
   // Automatically recreates the session if previously shut down.
@@ -62,6 +63,7 @@ class TurboSessionManager {
 
   bool IsShutdown() const;
   size_t CachedConnectionCount() const;
+  size_t InitWaiterCount() const;
 
  private:
   struct ConnectionKey {
@@ -98,7 +100,8 @@ class TurboSessionManager {
     }
   };
 
-  struct InitResult {
+  struct InitAttempt {
+    bool done = false;
     bool succeeded = false;
     DWORD win32_error = ERROR_SUCCESS;
     std::string configurator_error;
@@ -112,11 +115,10 @@ class TurboSessionManager {
   mutable std::mutex mutex_;
   std::condition_variable init_cv_;
   HINTERNET session_handle_ = nullptr;
-  bool init_in_progress_ = false;
+  std::shared_ptr<InitAttempt> active_init_;
   std::thread::id init_thread_id_{};
-  uint64_t init_generation_ = 0;
+  size_t init_waiter_count_ = 0;
   uint64_t shutdown_epoch_ = 0;
-  InitResult last_init_result_{};
 
   std::map<ConnectionKey,
            std::shared_ptr<ScopedWinHttpHandle>,
