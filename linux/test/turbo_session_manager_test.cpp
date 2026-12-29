@@ -106,5 +106,38 @@ TURBO_TEST(
   ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
 }
 
+TURBO_TEST(
+    TurboSessionManager_ConcurrentAcquireAndWakeup_ReturnsSameMultiHandleSafely) {
+  struct ScopedReset {
+    ScopedReset() { CurlConfiguratorRegistry::ResetForTesting(); }
+    ~ScopedReset() { CurlConfiguratorRegistry::ResetForTesting(); }
+  } guard;
+
+  TurboSessionManager manager;
+  constexpr int kThreads = 8;
+  std::vector<CURLM*> handles(kThreads, nullptr);
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+
+  for (int i = 0; i < kThreads; ++i) {
+    workers.emplace_back([&, i]() {
+      handles[i] = manager.AcquireMultiHandle();
+      manager.Wakeup();
+    });
+  }
+  for (auto& w : workers) {
+    w.join();
+  }
+
+  ASSERT_NE(nullptr, handles[0]);
+  for (int i = 1; i < kThreads; ++i) {
+    ASSERT_EQ(handles[0], handles[i]);
+  }
+  ASSERT_TRUE(CurlConfiguratorRegistry::IsInitialized());
+
+  manager.Shutdown();
+  ASSERT_TRUE(manager.IsShutdown());
+}
+
 }  // namespace test
 }  // namespace flutter_turbo_fetch
