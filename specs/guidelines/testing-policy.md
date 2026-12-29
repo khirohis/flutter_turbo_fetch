@@ -14,7 +14,7 @@
 | **Dart 層** | `test/` | 責務別分割（adapter / transformer / options / benchmark / helpers）。`TurboFetchHostApi` のみ Fake 化 |
 | **Android** | `android/src/{test,testOkhttp,testCronet}/` | 変更時は `okhttp` / `cronet` **双方** のローカル JVM 単体テストを全件合格（不正エンジン値でのビルド即失敗も適宜確認） |
 | **Darwin** | `example/darwin/RunnerTests/` | iOS / macOS 単一ソース。[`.github/workflows/verify-darwin.yml`](../../.github/workflows/verify-darwin.yml) にて実ビルド兼テストを実行（失敗時は結果バンドル保存） |
-| **Windows** | `windows/test/` | 外部ネットワーク非依存（差し替えフック・ヘルパー単体）で決定論的検証・高警告レベルで警告ゼロ |
+| **Windows** | `windows/test/` | 外部ネットワーク非依存（差し替えフック・ヘルパー単体＋ローカルループバック検証）で決定論的検証・高警告レベルで警告ゼロ |
 | **Linux** | `linux/test/` | 差し替えフック＋ローカルループバック検証。GCC・Clang 双方での警告ゼロ、および ASan / UBSan / LSan でリーク・UB ゼロ |
 | **統合 (E2E)** | `example/integration_test/` | 実通信環境でのプラットフォームチャネル結合動作・ベンチマーク基盤確認 |
 | **監査ツール** | `tool/benchmark/test_export_benchmark.py` | 合成 JSONL によるログ整合性・プレフィックス互換・CSV 集計検証 |
