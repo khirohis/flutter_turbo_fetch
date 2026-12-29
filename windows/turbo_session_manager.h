@@ -40,8 +40,9 @@ class TurboSessionManager {
   TurboSessionManager(const TurboSessionManager&) = delete;
   TurboSessionManager& operator=(const TurboSessionManager&) = delete;
 
-  // Acquires the shared synchronous WinHTTP session handle configured with
-  // HTTP/2 multiplexing and OS default connection limits.
+  // Acquires the shared asynchronous WinHTTP session handle
+  // (WINHTTP_FLAG_ASYNC) configured with HTTP/2 multiplexing and OS default
+  // connection limits.
   // Concurrent callers share a single-flight initialization attempt; the
   // registered SessionConfigurator runs outside the internal mutex.
   // Automatically recreates the session if previously shut down.

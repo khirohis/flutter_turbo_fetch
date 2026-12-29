@@ -90,16 +90,19 @@ HINTERNET TurboSessionManager::EnsureSession(
 
     candidate = WinHttpOpen(L"flutter_turbo_fetch/1.0",
                             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
+                            WINHTTP_FLAG_ASYNC);
     if (candidate == nullptr) {
       candidate = WinHttpOpen(L"flutter_turbo_fetch/1.0",
                               WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS,
-                              0);
+                              WINHTTP_FLAG_ASYNC);
     }
 
     if (candidate == nullptr) {
       win32_error = GetLastError();
+      configurator_error = "WinHttpOpen failed (error " +
+                           std::to_string(win32_error) + ").";
     } else {
       // HTTP/2 is best-effort (allows automatic fallback to HTTP/1.1).
       DWORD http2_flag = WINHTTP_PROTOCOL_FLAG_HTTP2;

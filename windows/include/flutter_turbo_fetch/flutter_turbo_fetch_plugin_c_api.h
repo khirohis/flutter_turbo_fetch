@@ -40,8 +40,10 @@ typedef struct TurboWinHttpRequestInfo {
   const wchar_t* path_and_query;
 } TurboWinHttpRequestInfo;
 
-// Invoked after default synchronous WinHTTP session options are applied.
-// Must be thread-safe and must not close session_handle or throw C++ exceptions.
+// Invoked after default asynchronous WinHTTP session options
+// (WINHTTP_FLAG_ASYNC, auto-proxy, HTTP/2, decompression, default timeouts)
+// are applied. Must be thread-safe and must not close session_handle, register
+// a session-wide WinHttpSetStatusCallback, or throw C++ exceptions.
 // Return true on success, or false to abort session creation with an "unknown"
 // error (keeping the session uninitialized).
 typedef bool (*TurboWinHttpSessionConfigurator)(
@@ -51,10 +53,13 @@ typedef bool (*TurboWinHttpSessionConfigurator)(
 // Invoked for each request handle after default stateless autologon policy
 // (WINHTTP_OPTION_AUTOLOGON_POLICY = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
 // which the configurator may override) is applied, and before WinHttpSendRequest
-// and mandatory plugin per-request constraints (WINHTTP_DISABLE_COOKIES,
-// explicit per-phase timeouts via WINHTTP_OPTION_{RESOLVE,CONNECT,SEND,RECEIVE}_TIMEOUT
-// while leaving WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT untouched,
-// followRedirects=false, and deprecated allowBadCertificates=true) are applied.
+// and mandatory plugin per-request constraints (overwriting
+// WINHTTP_OPTION_DISABLE_FEATURE with WINHTTP_DISABLE_COOKIES and, when
+// followRedirects=false, WINHTTP_DISABLE_REDIRECTS; explicit per-phase timeouts
+// via WINHTTP_OPTION_{RESOLVE,CONNECT,SEND,RECEIVE}_TIMEOUT while leaving
+// WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT untouched; deprecated
+// allowBadCertificates=true; and internal WinHttpSetStatusCallback /
+// WINHTTP_OPTION_CONTEXT_VALUE) are applied.
 // Must be thread-safe and must not close request_handle or throw C++ exceptions.
 // Return true on success, or false to abort the request with an "unknown" error.
 typedef bool (*TurboWinHttpRequestConfigurator)(

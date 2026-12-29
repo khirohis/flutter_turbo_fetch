@@ -60,6 +60,21 @@ TurboHttpExecutor::TurboHttpExecutor(TransportOverride transport_override)
 
 TurboHttpExecutor::~TurboHttpExecutor() { Shutdown(); }
 
+void TurboHttpExecutor::EnterCallbackThreadLocked(std::thread::id tid) {
+  ++active_callback_threads_[tid];
+}
+
+void TurboHttpExecutor::ExitCallbackThreadLocked(std::thread::id tid) {
+  auto it = active_callback_threads_.find(tid);
+  if (it != active_callback_threads_.end()) {
+    if (it->second <= 1) {
+      active_callback_threads_.erase(it);
+    } else {
+      --(it->second);
+    }
+  }
+}
+
 void TurboHttpExecutor::Execute(
     const TurboHttpRequest& request,
     std::function<void(TurboHttpResponse)> on_result) {
@@ -97,15 +112,15 @@ void TurboHttpExecutor::Execute(
     } else {
       active_requests_[task->request.request_id].push_back(task->ctx);
       in_flight_contexts_.insert(task->ctx);
-      ++in_flight_tasks_;
+      ++in_flight_workers_;
       submitted =
           thread_pool_.TrySubmit(&TurboHttpExecutor::WorkCallback, task.get());
       if (submitted) {
         task.release();
       } else {
-        --in_flight_tasks_;
+        --in_flight_workers_;
         UnregisterRequestLocked(task->request.request_id, task->ctx);
-        if (in_flight_tasks_ == 0) {
+        if (in_flight_workers_ == 0 && in_flight_async_ops_ == 0) {
           shutdown_cv_.notify_all();
         }
       }
@@ -130,7 +145,7 @@ void CALLBACK TurboHttpExecutor::WorkCallback(
 
   {
     std::lock_guard<std::mutex> lock(self->mutex_);
-    self->active_worker_threads_.insert(worker_tid);
+    self->EnterCallbackThreadLocked(worker_tid);
   }
 
   struct WorkerExitGuard {
@@ -138,47 +153,94 @@ void CALLBACK TurboHttpExecutor::WorkCallback(
     std::thread::id tid;
     ~WorkerExitGuard() {
       std::lock_guard<std::mutex> lock(self->mutex_);
-      self->active_worker_threads_.erase(tid);
-      if (self->in_flight_tasks_ > 0) {
-        --self->in_flight_tasks_;
+      self->ExitCallbackThreadLocked(tid);
+      if (self->in_flight_workers_ > 0) {
+        --self->in_flight_workers_;
       }
-      if (self->in_flight_tasks_ == 0) {
+      if (self->in_flight_workers_ == 0 && self->in_flight_async_ops_ == 0) {
         self->shutdown_cv_.notify_all();
       }
     }
   } exit_guard{self, worker_tid};
 
-  TurboHttpResponse response;
-  try {
-    if (task->ctx->is_cancelled.load()) {
-      response = MakeCancelResponse();
-    } else if (self->transport_override_) {
-      response = self->transport_override_(task->request, *task->ctx);
-    } else {
-      response = self->transport_.Execute(task->request, *task->ctx);
+  // Pre-cancelled or unit-test TransportOverride path runs directly on this
+  // dispatch worker.
+  if (task->ctx->is_cancelled.load() || self->transport_override_) {
+    TurboHttpResponse response;
+    try {
+      if (task->ctx->is_cancelled.load()) {
+        response = MakeCancelResponse();
+      } else {
+        response = self->transport_override_(task->request, *task->ctx);
+      }
+    } catch (const std::exception& e) {
+      response = MakeErrorResponse("unknown", e.what());
+    } catch (...) {
+      response = MakeErrorResponse("unknown",
+                                   "Unexpected native runtime exception.");
     }
-  } catch (const std::exception& e) {
-    response = MakeErrorResponse("unknown", e.what());
-  } catch (...) {
-    response = MakeErrorResponse("unknown",
-                                 "Unexpected native runtime exception.");
+
+    task->ctx->CloseRequestHandle();
+    {
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      self->UnregisterRequestLocked(task->request.request_id, task->ctx);
+    }
+
+    auto on_result = std::move(task->on_result);
+    task.reset();
+
+    // Invoke completion callback outside internal locks; reentrant Shutdown()
+    // sees this thread in active_callback_threads_ and avoids self-wait.
+    if (on_result) {
+      on_result(std::move(response));
+    }
+    on_result = nullptr;
+    return;
   }
 
-  task->ctx->CloseRequestHandle();
+  // Production asynchronous WinHTTP path: dispatch setup & WinHttpSendRequest
+  // here without blocking on network I/O; subsequent state transitions and
+  // completion delivery happen on WinHTTP's async status callback.
   {
     std::lock_guard<std::mutex> lock(self->mutex_);
-    self->UnregisterRequestLocked(task->request.request_id, task->ctx);
+    ++self->in_flight_async_ops_;
   }
 
+  const std::string request_id = task->request.request_id;
+  std::shared_ptr<RequestContext> ctx = task->ctx;
   auto on_result = std::move(task->on_result);
+  ValidatedWinHttpRequest request = std::move(task->request);
   task.reset();
 
-  // Invoke completion callback outside internal locks; reentrant Shutdown()
-  // sees this thread in active_worker_threads_ and avoids self-wait deadlock.
-  if (on_result) {
-    on_result(std::move(response));
-  }
-  on_result = nullptr;
+  AsyncExecutionHooks hooks;
+  hooks.on_callback_enter = [self]() {
+    std::lock_guard<std::mutex> lock(self->mutex_);
+    self->EnterCallbackThreadLocked(std::this_thread::get_id());
+  };
+  hooks.on_callback_exit = [self]() {
+    std::lock_guard<std::mutex> lock(self->mutex_);
+    self->ExitCallbackThreadLocked(std::this_thread::get_id());
+  };
+  hooks.on_unregister = [self, request_id, ctx]() {
+    std::lock_guard<std::mutex> lock(self->mutex_);
+    self->UnregisterRequestLocked(request_id, ctx);
+  };
+  hooks.on_complete = std::move(on_result);
+  hooks.on_finished = [self](bool exit_callback_thread) {
+    std::lock_guard<std::mutex> lock(self->mutex_);
+    if (exit_callback_thread) {
+      self->ExitCallbackThreadLocked(std::this_thread::get_id());
+    }
+    if (self->in_flight_async_ops_ > 0) {
+      --self->in_flight_async_ops_;
+    }
+    if (self->in_flight_workers_ == 0 && self->in_flight_async_ops_ == 0) {
+      self->shutdown_cv_.notify_all();
+    }
+  };
+
+  self->transport_.StartRequest(std::move(request), std::move(ctx),
+                                std::move(hooks));
 }
 
 void TurboHttpExecutor::UnregisterRequestLocked(
@@ -218,11 +280,11 @@ void TurboHttpExecutor::Cancel(const std::string& request_id) {
 
 void TurboHttpExecutor::Shutdown() {
   std::vector<std::shared_ptr<RequestContext>> to_cancel;
-  bool on_worker_thread = false;
+  bool on_callback_thread = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    on_worker_thread =
-        active_worker_threads_.count(std::this_thread::get_id()) > 0;
+    on_callback_thread =
+        active_callback_threads_.count(std::this_thread::get_id()) > 0;
     if (!is_shutdown_) {
       is_shutdown_ = true;
       to_cancel.reserve(in_flight_contexts_.size());
@@ -238,16 +300,18 @@ void TurboHttpExecutor::Shutdown() {
     ctx->Cancel();
   }
 
-  // Reentrant Shutdown() from a threadpool worker (completion callback or
-  // Session/Request configurator) cannot wait for itself without deadlocking.
-  if (on_worker_thread) {
+  // Reentrant Shutdown() from a dispatch worker, configurator hook, or WinHTTP
+  // status callback thread cannot wait for itself without deadlocking.
+  if (on_callback_thread) {
     return;
   }
 
   bool perform_teardown = false;
   {
     std::unique_lock<std::mutex> lock(mutex_);
-    shutdown_cv_.wait(lock, [&] { return in_flight_tasks_ == 0; });
+    shutdown_cv_.wait(lock, [&] {
+      return in_flight_workers_ == 0 && in_flight_async_ops_ == 0;
+    });
     if (!teardown_started_) {
       teardown_started_ = true;
       perform_teardown = true;
@@ -263,8 +327,8 @@ void TurboHttpExecutor::Shutdown() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       teardown_done_ = true;
+      shutdown_cv_.notify_all();
     }
-    shutdown_cv_.notify_all();
   }
 }
 
