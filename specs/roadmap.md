@@ -57,7 +57,7 @@
 ### 残課題の優先順位と次マイルストーン
 
 1. **優先 1 — `6-6` 完了（Darwin `URLSession` 共通契約適用 ＆ 公開 `docs/` 横断確認）**
-   - Darwin（`URLSession`）へ [`native-layer.md`](architectures/native-layer.md) の共通契約（不可逆シャットダウン・重複 `requestId`・厳密事前検証・`maxResponseBytes` 除外・NUL サニタイズ・ロック外構成フック／single-flight・フェーズタイマー修正）を適用し、Darwin CI（iOS / macOS XCTest）全通過および公開 `docs/` の横断確認を完了する。
+   - Darwin（`URLSession`）へ [`darwin-native-layer.md`](architectures/darwin-native-layer.md) 冒頭注記の未適用項目（[`native-layer.md`](architectures/native-layer.md) §1〜§5 共通契約硬化分）を適用し、Darwin CI（iOS / macOS XCTest）全通過および公開 `docs/` の横断確認（一時移行注記の解消含む）を完了する。
 2. **優先 2 — `6-5` 完了（次マイナーリリース `0.3.0` 破壊的変更: `allowBadCertificates` 完全削除）**
    - ※ `0.2.0` は `ResponseType.json` の `Content-Type` 判定整合・カスタム `responseDecoder` 対応等で公開済み。
    - **実施範囲**: Dart / Pigeon / 全ネイティブ実装から `allowBadCertificates` を削除し、`example/` をネイティブ設定へ移行する（Pigeon スキーマ変更に伴い、Dart・Android `OkHttp3`/`Cronet`・Darwin CI・Windows・Linux 全 OS の単体テスト修正・再通過を必須とする）。
