@@ -57,6 +57,7 @@ class MyApplication : Application() {
 
 - **Java callers**: `FlutterTurboFetchOkHttp.setClientFactory` is `@JvmStatic` and accepts the SAM interface `OkHttpClientFactory` (e.g., `FlutterTurboFetchOkHttp.setClientFactory(builder -> builder.certificatePinner(pinner).build())`).
 - **Shared client responsibility**: When returning an existing app-shared `OkHttpClient`, its own HTTP/2 and connection-pool settings apply instead of the plugin's default builder.
+- **Caller-thread initialization**: On `OkHttp3`, the factory runs synchronously on the calling thread during the first HTTP request (typically the Android main/UI thread when invoked via the Flutter plugin channel). Keep factory creation lightweight and avoid blocking disk or network I/O inside it.
 - **No synchronous detach/shutdown from OkHttp callbacks**: Do not synchronously detach the Flutter engine or shut down the plugin from inside custom OkHttp `Interceptor` or `EventListener` callbacks running on OkHttp worker threads, as teardown waits for in-flight requests to complete.
 
 ---

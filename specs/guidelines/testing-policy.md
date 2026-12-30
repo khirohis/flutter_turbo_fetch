@@ -19,6 +19,8 @@
 | **統合 (E2E)** | `example/integration_test/` | 実通信環境でのプラットフォームチャネル結合動作・ベンチマーク基盤確認 |
 | **監査ツール** | `tool/benchmark/test_export_benchmark.py` | 合成 JSONL によるログ整合性・プレフィックス互換・CSV 集計検証 |
 
+- **実行主体**: Darwin は GitHub Actions（[`.github/workflows/verify-darwin.yml`](../../.github/workflows/verify-darwin.yml)）で CI 自動検証し、Dart・Android・Windows・Linux・統合テスト・監査ツールはローカル環境での実行を前提とする。
+
 ### Darwin Xcode 構成の不変条件（Why）
 
 - Debug 構成のデッドコード削除を無効に維持する（テストからの内部シンボル参照欠落防止）。

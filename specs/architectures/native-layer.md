@@ -8,7 +8,7 @@
 ## 1. 通信ブリッジ契約（Pigeon）
 
 - スキーマ定義・生成設定の正本は [`pigeons/messages.dart`](../../pigeons/messages.dart)。非同期 Host API により、結合済み生バイト配列（`Uint8List`）を 1 リクエスト 1 往復で返却する。
-- レスポンスヘッダは小文字キーの複数値リストで返却し（単一文字列も許容）、トレーラは通常ヘッダへ混入させない。チャネル返却前にキー・値および `statusMessage` が有効な UTF-8 かつ埋め込み NUL を含まないことを保証する。`statusMessage` は HTTP 応答の reason phrase、英語固定テキスト、または空文字 `""` とし、OS ロケール依存の翻訳フォールバックを用いない。
+- レスポンスヘッダは小文字キーの複数値リストで返却し（単一文字列も許容）、トレーラは通常ヘッダへ混入させない。チャネル返却前にキー・値および `statusMessage` が有効な UTF-8 かつ埋め込み NUL を含まないことを保証する（不正バイト／孤立サロゲート・埋め込み NUL は除去または `U+FFFD` へ置換）。`statusMessage` は HTTP 応答の reason phrase、英語固定テキスト、または空文字 `""` とし、OS ロケール依存の翻訳フォールバックを用いない。
 - `allowBadCertificates` はローカル検証用（既定 `false`、Android Cronet 非サポート）。ネイティブ側クライアント設定への移行に伴い非推奨（`@Deprecated`・廃止予定）。
 - `cancelRequest(requestId)` は指定 `requestId` に一致する実行中リクエストを即座に中断する（未知・完了済み・空文字の `requestId` は no-op。全リクエスト一括破棄は Engine デタッチ時のシャットダウン、または Dart 側 `close(force: true)` による個別キャンセルで実行）。
 
@@ -45,7 +45,7 @@
 - **リクエストヘッダ**:
   - `null` キーまたは `null` 値のエントリはスキップ。
   - ヘッダ名: 非空、RFC 9110 `tchar` のみ許容（`:` や区切り文字禁止）。
-  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否）。
+  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否；RFC 9110 `obs-text` より厳格なため Darwin 適用時の公開 `docs/` 横断反映で明記する）。
   - 大小違い重複キーは統合せず各エントリを OS へ渡す。空値ヘッダ（`""`）は削除扱いせず空値として送信する。特殊ヘッダ（`Host` / `Content-Length` / `Transfer-Encoding` / `Connection` 等）の独自禁止リストは持たず OS 標準クライアントへ委譲する。
 - **`GET` / `HEAD` ボディ**: 空ボディ（`null` または 0 バイト）は許容し、**1 バイト以上の非空ボディは全 OS で事前検証により `connectionError` 拒否**する（Dart `IOHttpClientAdapter` との差分は公開 `docs/` へ明記）。
 
@@ -161,7 +161,7 @@ OS 固有の制約・既定挙動の差分一覧（全 OS 共通のステート�
 | プラットフォーム | リダイレクト差分（最大回数 / HTTPS→HTTP / `Authorization` / 非 HTTP/S 追従停止時 / 非追従・メソッド） | タイムアウト既定・構造制約 | 公開 API・再強制境界 | プロキシ既定 | クライアント寿命 / 上限検証 / ヘッダ制約 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Android (OkHttp3)** | 20 回 / 許可 / クロスオリジン除去 / 元 3xx 返却 / 非追従は 3xx 本文あり | `null` はベース既定（10s）継承。ソケット I/O アイドル（`<=0` は `0`=無制限） | `FlutterTurboFetchOkHttp.setClientFactory`。派生でリダイレクト・明示タイムアウト・`EventListener.Factory` 透過ラップ・非推奨 TLS を再上書き | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時 `content-encoding` 除去 |
-| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / `connectionError`（リダイレクト先 `userinfo` も `connectionError` 遮断） / **非追従は 3xx 空ボディ（第 1 段非評価）** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効）。ボディなし `connect` 未指定時は `receive` 事前武装、ボディあり `connect` 未指定時は `send`（未指定なら `receive`）事前武装、小ボディ供給完了後は `receive` 優先（`receive` 未指定時のみ `send` 維持） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 透過展開時元ヘッダ残存あり |
+| **Android (Cronet)** | 20 回 / 許可 / Chromium 既定 / `connectionError`（リダイレクト先 `userinfo` も `connectionError` 遮断） / **非追従は 3xx 空ボディ（第 1 段非評価）** | 独自タイマー（接続/送信＝経過、受信＝無通信アイドル、`null`/`<=0` 無効）。ボディなし `connect` 未指定時は `receive` 事前武装、ボディあり `connect` 未指定時は `send`（未指定なら `receive`）事前武装、小ボディ供給完了後は `receive` 優先（`receive` 未指定時のみ `send` 維持） | `FlutterTurboFetchCronet.setEngineFactory`。生成後エンジンへの後付け上書きなし（ホスト責務） | OS プロキシ | プロセス寿命 / ストリーム即時中断 / 非空ボディ時 `Content-Type` 必須・透過展開時元ヘッダ残存あり |
 | **iOS / macOS (`URLSession`)** | 20 回 / 許可 / CFNetwork 既定 / 元 3xx 返却 / 非追従は 3xx 本文あり | 独自経過タイマー（正値のみ有効）＋ **OS 既定 60s（無制限化不可、>60s 時延長）**。ボディなし TTFB は `countOfBytesSent == 0` 制約あり | `FlutterTurboFetchPlugin.setSessionFactory`。`ephemeral` インプレース構成＋認証委譲（Session/デリゲート/スキーム制限を保護） | OS プロキシ | プロセス寿命 / 完了後に事後 2 段階検証 / **複数 `Set-Cookie` カンマ結合（CFNetwork 制約）** |
 | **Windows (`WinHTTP`)** | 10 回 / **ダウングレード禁止** / クロスオリジン未除去 / `connectionError` / 非追従は 3xx 本文あり | WinHTTP 標準（`null` は 60s/30s 継承、`<=0` は `0`=無制限）。`connect` は Resolve+Connect 双方、`receive` はソケット受信アイドルである `WINHTTP_OPTION_RECEIVE_TIMEOUT` のみ適用（ヘッダ総期限 `RECEIVE_RESPONSE_TIMEOUT` 既定 90s はフック設定温存のため意図的に上書きせず OS 既定／フック委譲とするため、`receiveTimeoutMs <= 0` または `> 90s` でもヘッダ総期限 90s は残る）。自動リダイレクト次ホップは `receiveTimeout` 合流（`307`/`308` 再送ループ内の再接続・送信は各フェーズ分類） | `FlutterTurboFetchWinHttpSetSessionConfigurator` / `SetRequestConfigurator`。非同期セッション（`WINHTTP_FLAG_ASYNC`）。フック前に既定で `WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH` を適用し、フック後に `WINHTTP_OPTION_DISABLE_FEATURE`（`WINHTTP_DISABLE_COOKIES`＋非追従時 `WINHTTP_DISABLE_REDIRECTS` を占有上書き）・明示タイムアウト・非推奨 TLS・内部ステータスコールバック／コンテキストを上書き | OS 自動プロキシ（`WinHttpOpen` 失敗時のみ既定フォールバック） | Plugin 破棄時解放 / ストリーム即時中断 / 接続キャッシュ有界管理 |
 | **Linux (`libcurl`)** | 20 回 / 許可 / libcurl 既定（7.58+ 除去） / `connectionError` / 非追従は 3xx 本文あり（`PUT`/`PATCH`/`DELETE` の 303 は `CUSTOMREQUEST` 維持） | 接続＝経過（`null` は 300s 既定／フック継承、`<=0` は独自タイマー無効＋`CURLOPT_CONNECTTIMEOUT_MS=0L` でフック値リセット；libcurl 仕様上 300s 既定制約は残る）、送受信＝独自無通信アイドル（正値のみ有効） | `flutter_turbo_fetch_curl_set_request_configurator`。フック後にスキーム制限・`FOLLOWLOCATION`・`NOSIGNAL`・接続タイムアウト・内部コールバックを上書き（`CURLM*` 非露出） | 環境変数プロキシ | Plugin 破棄時解放（接続キャッシュ有界管理） / ストリーム即時中断 / `HEADERFUNCTION` ステートでトレーラ分離・透過展開時元ヘッダ残存あり |

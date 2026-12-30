@@ -20,7 +20,7 @@
 ```text
 [ネイティブ層: FlutterTurboFetchPlugin / TurboHttpExecutor / TurboClientManager or TurboSessionManager]
   ├─ OS バックグラウンドで HTTP/2 多重化（交渉時・HTTP/1.1 自動フォールバック）・TLS 復号・チャンク結合を完結
-  ├─ maxResponseBytes 超過時は切り詰めずエラー返却（ストリーム読み出し時は即時中断）
+  ├─ maxResponseBytes 超過時は切り詰めずエラー返却（ストリーム読み出し時は即時中断；Darwin は一括受領後に事後検証）
   └─ 完成した単一の生バイト配列 (Uint8List) を 1 リクエスト 1 往復で Dart へ返却
         │ (Pigeon: 1 リクエスト 1 回の単一コピー)
         ▼
@@ -28,7 +28,7 @@
         │
         ▼
 [Dart Transform 層: TurboTransformer + TurboOptions]
-  ├─ stream / mapper なし bytes: Main Isolate で O(1) 解決（空ボディは常に Main で解決）
+  ├─ stream（mapper 併用時は ResponseBody を Main で同期適用） / mapper なし bytes: Main Isolate で O(1) 解決（空ボディは常に Main で解決）
   ├─ 閾値未満（plain / json / mapper あり bytes）、および plain / json で responseDecoder 指定時: Main Isolate で一次デコード＋mapper 実行
   └─ 閾値以上: セマフォ制御下の単発 Worker Isolate へゼロコピー転送
        → 一次デコード（plain / 中間文字列なし JSON）+ mapper 後処理 → ゼロコピー返却
