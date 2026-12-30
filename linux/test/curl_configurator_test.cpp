@@ -2,7 +2,11 @@
 // time that it does not depend on or pull in libcurl headers.
 #include "include/flutter_turbo_fetch/flutter_turbo_fetch_plugin.h"
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -1008,7 +1012,79 @@ TURBO_TEST(
     CurlConfigurator_ConnectTimeoutZeroOrNegative_OverridesHookConnectTimeout) {
   ScopedCurlConfiguratorReset guard;
 
-  LoopbackHttpServer server([](const RecordedHttpRequest& /*req*/) {
+  // Raw TCP listener that accepts an HTTPS connection and stalls the TLS
+  // handshake (stays inside libcurl's CONNECTTIMEOUT_MS phase) for 150ms
+  // before closing the socket:
+  // 1) connectTimeoutMs == null inherits the hook's CURLOPT_CONNECTTIMEOUT_MS
+  //    = 30L and deterministically fails with connectionTimeout;
+  // 2) connectTimeoutMs <= 0 explicitly resets CURLOPT_CONNECTTIMEOUT_MS to 0L
+  //    and disables the plugin connect timer, so the transfer does NOT time out
+  //    at 30ms and instead waits until the server closes at ~150ms.
+  int tls_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(tls_listen_fd >= 0);
+  int opt = 1;
+  ::setsockopt(tls_listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  timeval accept_tv{};
+  accept_tv.tv_sec = 5;
+  accept_tv.tv_usec = 0;
+  ::setsockopt(tls_listen_fd, SOL_SOCKET, SO_RCVTIMEO, &accept_tv,
+               sizeof(accept_tv));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(0, ::bind(tls_listen_fd, reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)));
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_EQ(0, ::getsockname(tls_listen_fd,
+                             reinterpret_cast<sockaddr*>(&addr), &addr_len));
+  const uint16_t tls_port = ntohs(addr.sin_port);
+  ASSERT_EQ(0, ::listen(tls_listen_fd, 8));
+
+  std::atomic<bool> stop_tls_server{false};
+  std::thread tls_stall_thread([&]() {
+    while (!stop_tls_server.load(std::memory_order_acquire)) {
+      int client_fd = ::accept(tls_listen_fd, nullptr, nullptr);
+      if (client_fd < 0) {
+        break;
+      }
+      if (stop_tls_server.load(std::memory_order_acquire)) {
+        ::close(client_fd);
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      ::shutdown(client_fd, SHUT_RDWR);
+      ::close(client_fd);
+    }
+    ::close(tls_listen_fd);
+  });
+
+  // RAII guard ensures tls_stall_thread is always woken and joined even if an
+  // assertion throws early, avoiding std::terminate().
+  struct TlsServerJoinGuard {
+    std::atomic<bool>& stop_flag;
+    uint16_t port;
+    std::thread& thread;
+    ~TlsServerJoinGuard() {
+      stop_flag.store(true, std::memory_order_release);
+      int wake_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (wake_fd >= 0) {
+        sockaddr_in wake_addr{};
+        wake_addr.sin_family = AF_INET;
+        wake_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        wake_addr.sin_port = htons(port);
+        (void)::connect(wake_fd,
+                        reinterpret_cast<const sockaddr*>(&wake_addr),
+                        sizeof(wake_addr));
+        ::close(wake_fd);
+      }
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } tls_guard{stop_tls_server, tls_port, tls_stall_thread};
+
+  LoopbackHttpServer http_server([](const RecordedHttpRequest& /*req*/) {
     return std::string(
         "HTTP/1.1 200 OK\r\n"
         "Content-Length: 2\r\n"
@@ -1017,14 +1093,10 @@ TURBO_TEST(
         "ok");
   });
 
-  // Hook sets an explicit CURLOPT_CONNECTTIMEOUT_MS = 1L. Passing
-  // connectTimeoutMs <= 0 on the Dio request must explicitly reset
-  // CURLOPT_CONNECTTIMEOUT_MS to 0L (libcurl's built-in 300s default) and
-  // disable the plugin's connect phase timer.
   auto hook = [](TurboCurlHandle easy_handle,
                  const TurboCurlRequestInfo* /*info*/,
                  void* /*user_data*/) -> bool {
-    return curl_easy_setopt(easy_handle, CURLOPT_CONNECTTIMEOUT_MS, 1L) ==
+    return curl_easy_setopt(easy_handle, CURLOPT_CONNECTTIMEOUT_MS, 30L) ==
            CURLE_OK;
   };
 
@@ -1034,20 +1106,57 @@ TURBO_TEST(
   TurboSessionManager manager;
   TurboHttpExecutor executor(manager);
 
-  for (int64_t ct : {int64_t{0}, int64_t{-5}}) {
+  const std::string tls_url =
+      "https://127.0.0.1:" + std::to_string(tls_port) + "/tls-stall";
+
+  // Proof step 1: without explicit connectTimeoutMs, hook's 30ms fires during
+  // the stalled TLS handshake.
+  {
     auto res = ExecuteSyncForConfiguratorTest(
         executor, MakeConfiguratorRequest(
-                      "ct-reset-" + std::to_string(ct), server.Url("/ok"),
-                      "GET", /*follow_redirects=*/true,
+                      "ct-hook-fires", tls_url, "GET",
+                      /*follow_redirects=*/true,
+                      /*allow_bad_certificates=*/false,
+                      /*connect_timeout_ms=*/std::nullopt));
+    ASSERT_NE(nullptr, res.error_code());
+    ASSERT_EQ(std::string(TurboErrorCodes::kConnectionTimeout),
+              *res.error_code());
+  }
+
+  // Proof step 2: explicit 0 or negative resets CURLOPT_CONNECTTIMEOUT_MS=0L,
+  // so the 30ms hook timeout no longer fires (waits until server close at ~150ms),
+  // and normal HTTP requests still succeed with 200 OK.
+  for (int64_t ct : {int64_t{0}, int64_t{-5}}) {
+    const auto start = std::chrono::steady_clock::now();
+    auto tls_res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest(
+                      "ct-reset-tls-" + std::to_string(ct), tls_url, "GET",
+                      /*follow_redirects=*/true,
                       /*allow_bad_certificates=*/false,
                       /*connect_timeout_ms=*/ct));
-    ASSERT_EQ(nullptr, res.error_code());
-    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count();
+    ASSERT_NE(nullptr, tls_res.error_code());
+    ASSERT_NE(std::string(TurboErrorCodes::kConnectionTimeout),
+              *tls_res.error_code());
+    ASSERT_TRUE(elapsed_ms >= 100);
+
+    auto http_res = ExecuteSyncForConfiguratorTest(
+        executor, MakeConfiguratorRequest(
+                      "ct-reset-http-" + std::to_string(ct),
+                      http_server.Url("/ok"), "GET",
+                      /*follow_redirects=*/true,
+                      /*allow_bad_certificates=*/false,
+                      /*connect_timeout_ms=*/ct));
+    ASSERT_EQ(nullptr, http_res.error_code());
+    ASSERT_EQ(static_cast<int64_t>(200), *http_res.status_code());
   }
 
   executor.Shutdown();
   manager.Shutdown();
-  server.Stop();
+  http_server.Stop();
 }
 
 TURBO_TEST(

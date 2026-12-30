@@ -112,4 +112,5 @@ if(BUILD_TESTING)
   )
 
   add_test(NAME ${TEST_BINARY_NAME} COMMAND ${TEST_BINARY_NAME})
+  set_tests_properties(${TEST_BINARY_NAME} PROPERTIES TIMEOUT 60)
 endif()

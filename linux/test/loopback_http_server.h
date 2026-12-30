@@ -41,18 +41,21 @@ class LoopbackHttpServer {
   using StreamingHandler =
       std::function<void(int client_fd, const RecordedHttpRequest&)>;
 
-  explicit LoopbackHttpServer(ResponseHandler handler)
-      : LoopbackHttpServer([h = std::move(handler)](
-                               int client_fd,
-                               const RecordedHttpRequest& req) {
-          const std::string response = h(req);
-          if (!response.empty()) {
-            SendAll(client_fd, response);
-          }
-        }) {}
+  explicit LoopbackHttpServer(ResponseHandler handler,
+                              bool keep_alive = false)
+      : LoopbackHttpServer(
+            [h = std::move(handler)](int client_fd,
+                                     const RecordedHttpRequest& req) {
+              const std::string response = h(req);
+              if (!response.empty()) {
+                SendAll(client_fd, response);
+              }
+            },
+            keep_alive) {}
 
-  explicit LoopbackHttpServer(StreamingHandler handler)
-      : streaming_handler_(std::move(handler)) {
+  explicit LoopbackHttpServer(StreamingHandler handler,
+                              bool keep_alive = false)
+      : streaming_handler_(std::move(handler)), keep_alive_(keep_alive) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
       throw std::runtime_error("socket() failed.");
@@ -97,6 +100,10 @@ class LoopbackHttpServer {
   LoopbackHttpServer& operator=(const LoopbackHttpServer&) = delete;
 
   uint16_t port() const { return port_; }
+
+  int accepted_connection_count() const {
+    return accepted_connections_.load(std::memory_order_acquire);
+  }
 
   std::string Url(const std::string& path = "/") const {
     return "http://127.0.0.1:" + std::to_string(port_) + path;
@@ -288,15 +295,19 @@ class LoopbackHttpServer {
         }
         active_client_fd_ = client_fd;
       }
+      accepted_connections_.fetch_add(1, std::memory_order_release);
 
-      RecordedHttpRequest req;
-      if (RecvRequest(client_fd, &req)) {
+      do {
+        RecordedHttpRequest req;
+        if (!RecvRequest(client_fd, &req)) {
+          break;
+        }
         {
           std::lock_guard<std::mutex> lock(records_mutex_);
           recorded_requests_.push_back(req);
         }
         streaming_handler_(client_fd, req);
-      }
+      } while (keep_alive_ && !stopped_.load());
 
       {
         std::lock_guard<std::mutex> lock(socket_mutex_);
@@ -313,10 +324,12 @@ class LoopbackHttpServer {
   }
 
   StreamingHandler streaming_handler_;
+  bool keep_alive_ = false;
   mutable std::mutex socket_mutex_;
   int listen_fd_ = -1;
   int active_client_fd_ = -1;
   uint16_t port_ = 0;
+  std::atomic<int> accepted_connections_{0};
   std::atomic<bool> stopped_{false};
   std::thread server_thread_;
   mutable std::mutex records_mutex_;

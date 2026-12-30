@@ -148,11 +148,15 @@ TURBO_TEST(CurlHelpers_ClassifyCurlError_ClassifiesCertificateAndConnectionError
 #if LIBCURL_VERSION_NUM >= 0x074900
       CURLE_PROXY,
 #endif
+#if LIBCURL_VERSION_NUM >= 0x074500
+      CURLE_QUIC_CONNECT_ERROR,
+#endif
       CURLE_GOT_NOTHING,
       CURLE_RECV_ERROR,
       CURLE_SEND_ERROR,
       CURLE_PARTIAL_FILE,
       CURLE_WEIRD_SERVER_REPLY,
+      CURLE_BAD_CONTENT_ENCODING,
       CURLE_SEND_FAIL_REWIND,
       CURLE_INTERFACE_FAILED,
       CURLE_HTTP2,
@@ -501,12 +505,29 @@ TURBO_TEST(CurlHelpers_ParseStatusLine_ExtractsCodeAndMessage) {
   ASSERT_EQ(404, status.status_code);
   ASSERT_EQ(std::string("Not Found"), status.status_message);
 
+  ASSERT_TRUE(ParseStatusLine("HTTP/1.0 200 OK\r\n", &status));
+  ASSERT_EQ(200, status.status_code);
+  ASSERT_EQ(std::string("OK"), status.status_message);
+
   ASSERT_TRUE(ParseStatusLine("HTTP/2 204\r\n", &status));
   ASSERT_EQ(204, status.status_code);
   ASSERT_EQ(std::string(""), status.status_message);
 
+  ASSERT_TRUE(ParseStatusLine("HTTP/3 200\r\n", &status));
+  ASSERT_EQ(200, status.status_code);
+
   ASSERT_FALSE(ParseStatusLine("Content-Type: text/plain\r\n", &status));
   ASSERT_FALSE(ParseStatusLine("HTTP/1.1 not-a-code\r\n", &status));
+  // Strict HTTP/<major>[.<minor>] version and single SP before 3-digit 100..599.
+  ASSERT_FALSE(ParseStatusLine("HTTP/foo: 200\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/ 200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1.1.1 200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1.a 200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1. 200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/.1 200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1.1  200 OK\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1.1 99 Low\r\n", &status));
+  ASSERT_FALSE(ParseStatusLine("HTTP/1.1 600 High\r\n", &status));
 }
 
 TURBO_TEST(CurlHelpers_ParseContentLength_EnforcesStrictNonNegativeInteger) {
@@ -788,8 +809,10 @@ TURBO_TEST(
     CurlRequestContext_MaxResponseBytes_ExclusionsDuplicatesTrailersAndBoundedReserve) {
   const auto t0 = std::chrono::steady_clock::now();
 
-  // 1. Excluded status codes (204, 304, 401, 407) skip Stage 1 pre-check.
+  // 1. Excluded status codes (1xx, 204, 304, 401, 407) skip Stage 1 pre-check.
   const std::vector<std::string> excluded_status_lines = {
+      "HTTP/1.1 100 Continue\r\n",
+      "HTTP/1.1 103 Early Hints\r\n",
       "HTTP/1.1 204 No Content\r\n",
       "HTTP/1.1 304 Not Modified\r\n",
       "HTTP/1.1 401 Unauthorized\r\n",
@@ -807,6 +830,69 @@ TURBO_TEST(
     ASSERT_TRUE(ctx.OnHeaderLine("Content-Length: 99999\r\n", t0));
     ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t0));
     ASSERT_FALSE(ctx.is_exceeded_limit.load());
+  }
+
+  // 1b. Intermediate 1xx / 401 / 407 with oversized Content-Length followed by
+  //     a within-limit final 200 succeeds cleanly (native-layer.md §3.2).
+  for (const std::string& interim_status :
+       {std::string("HTTP/1.1 103 Early Hints\r\n"),
+        std::string("HTTP/1.1 401 Unauthorized\r\n"),
+        std::string("HTTP/1.1 407 Proxy Authentication Required\r\n")}) {
+    ValidatedCurlRequest validated;
+    std::string err;
+    ASSERT_TRUE(ValidateCurlRequest(
+        CreateRequest("interim-ok", "https://example.com/", "GET", {}, nullptr,
+                      16),
+        &validated, &err));
+    CurlRequestContext ctx;
+    ctx.InitializeFromRequest(validated, t0);
+    ASSERT_TRUE(ctx.OnHeaderLine(interim_status, t0));
+    ASSERT_TRUE(ctx.OnHeaderLine("Content-Length: 99999\r\n", t0));
+    ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t0));
+    ASSERT_FALSE(ctx.is_exceeded_limit.load());
+
+    ASSERT_TRUE(ctx.OnHeaderLine("HTTP/1.1 200 OK\r\n", t0));
+    ASSERT_TRUE(ctx.OnHeaderLine("Content-Length: 2\r\n", t0));
+    ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t0));
+    const std::vector<uint8_t> ok_body = {'o', 'k'};
+    ASSERT_TRUE(ctx.OnBodyChunk(ok_body.data(), ok_body.size(), t0));
+    TurboHttpResponse res =
+        CurlMultiTransport::BuildFinalResponse(200, CURLE_OK, ctx);
+    ASSERT_TRUE(res.error_code() == nullptr);
+    ASSERT_EQ(ok_body, *res.body());
+  }
+
+  // 1c. Negative maxResponseBytes (-1) end-to-end boundary: empty body passes,
+  //     1-byte body fails with maxResponseBytesExceeded (native-layer.md §3.2).
+  {
+    ValidatedCurlRequest validated;
+    std::string err;
+    ASSERT_TRUE(ValidateCurlRequest(
+        CreateRequest("neg-max-e2e", "https://example.com/", "GET", {}, nullptr,
+                      -1),
+        &validated, &err));
+
+    CurlRequestContext ctx_empty;
+    ctx_empty.InitializeFromRequest(validated, t0);
+    ASSERT_TRUE(ctx_empty.OnHeaderLine("HTTP/1.1 200 OK\r\n", t0));
+    ASSERT_TRUE(ctx_empty.OnHeaderLine("Content-Length: 0\r\n", t0));
+    ASSERT_TRUE(ctx_empty.OnHeaderLine("\r\n", t0));
+    TurboHttpResponse res_empty =
+        CurlMultiTransport::BuildFinalResponse(200, CURLE_OK, ctx_empty);
+    ASSERT_TRUE(res_empty.error_code() == nullptr);
+    ASSERT_TRUE(res_empty.body()->empty());
+
+    CurlRequestContext ctx_one;
+    ctx_one.InitializeFromRequest(validated, t0);
+    ASSERT_TRUE(ctx_one.OnHeaderLine("HTTP/1.1 200 OK\r\n", t0));
+    ASSERT_TRUE(ctx_one.OnHeaderLine("\r\n", t0));
+    const uint8_t b = 0x42;
+    ASSERT_FALSE(ctx_one.OnBodyChunk(&b, 1, t0));
+    ASSERT_TRUE(ctx_one.is_exceeded_limit.load());
+    TurboHttpResponse res_one = CurlMultiTransport::BuildFinalResponse(
+        200, CURLE_WRITE_ERROR, ctx_one);
+    ASSERT_EQ(std::string(TurboErrorCodes::kMaxResponseBytesExceeded),
+              *res_one.error_code());
   }
 
   // 2. Final 401 with actual body > maxResponseBytes is still blocked in Stage 2.
@@ -960,12 +1046,15 @@ TURBO_TEST(
   ASSERT_TRUE(ctx.OnHeaderLine(bad_key_hdr, t0));
   ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t0));
 
-  // Body chunk followed by HTTP/1.1 or HTTP/2 trailers (must be ignored).
+  // Body chunk followed by HTTP/1.1 or HTTP/2 trailers (must be ignored),
+  // including malformed trailer lines that resemble "HTTP/... 200".
   const std::vector<uint8_t> body = {'d', 'a', 't', 'a'};
   ASSERT_TRUE(ctx.OnBodyChunk(body.data(), body.size(), t0));
   ASSERT_TRUE(ctx.OnHeaderLine("X-Trailer: should-not-appear\r\n", t0));
   ASSERT_TRUE(ctx.OnHeaderLine("Content-Length: 999999\r\n", t0));
+  ASSERT_TRUE(ctx.OnHeaderLine("HTTP/foo: 200\r\n", t0));
   ASSERT_FALSE(ctx.is_exceeded_limit.load());
+  ASSERT_EQ(body, ctx.response_body);
 
   ASSERT_TRUE(ctx.response_headers.find("x-trailer") ==
               ctx.response_headers.end());
@@ -1085,6 +1174,53 @@ TURBO_TEST(CurlRequestContext_PhaseTransitionsAndIdleTimeoutWatchdog) {
     ctx.InitializeFromRequest(validated, t0);
     ASSERT_FALSE(ctx.RemainingTimeoutMs(t0).has_value());
   }
+
+  // 4. ResetForRedirectHop resets phase, timers, progress counters, and
+  //    records both pretransfer and request-size baselines for hop 2+.
+  {
+    const int64_t conn_ms = 200;
+    const int64_t recv_ms = 150;
+    TurboHttpRequest req("t-redir-reset", "https://example.com/start", "GET",
+                         {}, nullptr, &conn_ms, &recv_ms, nullptr, true, false,
+                         nullptr);
+    ValidatedCurlRequest validated;
+    std::string err;
+    ASSERT_TRUE(ValidateCurlRequest(req, &validated, &err));
+
+    CurlRequestContext ctx;
+    ctx.InitializeFromRequest(validated, t0);
+    ctx.phase = ExecutionPhase::kReceiving;
+    ctx.last_ulnow = 128;
+    ctx.last_dlnow = 64;
+    ctx.last_request_size = 96;
+
+    const auto t_hop2 = t0 + std::chrono::milliseconds(120);
+    ctx.ResetForRedirectHop(/*redirect_count=*/1, /*pretransfer_time_us=*/500,
+                            /*baseline_request_size=*/96, t_hop2);
+
+    ASSERT_EQ(ExecutionPhase::kConnecting, ctx.phase);
+    ASSERT_EQ(1L, ctx.last_redirect_count);
+    ASSERT_EQ(static_cast<curl_off_t>(500),
+              ctx.redirect_baseline_pretransfer_us);
+    ASSERT_EQ(96L, ctx.redirect_baseline_request_size);
+    ASSERT_EQ(static_cast<curl_off_t>(0), ctx.last_ulnow);
+    ASSERT_EQ(static_cast<curl_off_t>(0), ctx.last_dlnow);
+    // Hop 2 connect timer is measured from t_hop2, not t0.
+    ASSERT_FALSE(ctx.CheckPhaseTimeout(t_hop2 + std::chrono::milliseconds(150)));
+    // Once hop 2 connect completes (e.g. via request_size > baseline on a
+    // reused Keep-Alive / HTTP/2 connection), phase transitions to kReceiving
+    // and arms receiveTimeout from that instant.
+    const auto t_connected = t_hop2 + std::chrono::milliseconds(10);
+    ASSERT_TRUE(ctx.OnProgress(/*dlnow=*/0, /*ulnow=*/0, /*ultotal=*/0,
+                               /*connect_completed=*/true, t_connected));
+    ASSERT_EQ(ExecutionPhase::kReceiving, ctx.phase);
+    ASSERT_FALSE(
+        ctx.CheckPhaseTimeout(t_connected + std::chrono::milliseconds(100)));
+    ASSERT_TRUE(
+        ctx.CheckPhaseTimeout(t_connected + std::chrono::milliseconds(150)));
+    ASSERT_EQ(std::string(TurboErrorCodes::kReceiveTimeout),
+              std::string(ctx.timed_out_error_code));
+  }
 }
 
 TURBO_TEST(CurlMultiTransport_BuildCurlHeaderList_HandlesExpectAndUserHeaders) {
@@ -1138,31 +1274,43 @@ TURBO_TEST(CurlMultiTransport_BuildCurlHeaderList_HandlesExpectAndUserHeaders) {
     ASSERT_FALSE(found_empty_expect);
   }
 
-  // Empty header value uses "Name;" syntax so libcurl sends an empty header
-  // rather than deleting/suppressing it.
+  // Empty and whitespace-only (SP/HTAB) header values use "Name;" syntax so
+  // libcurl sends an empty header rather than deleting/suppressing it.
   {
     ValidatedCurlRequest validated;
     std::string err;
     ASSERT_TRUE(ValidateCurlRequest(
         CreateRequest("hdr3", "https://example.com/", "GET",
-                      {{"X-Empty", ""}, {"X-Present", "ok"}}),
+                      {{"X-Empty", ""},
+                       {"X-Spaces", "   "},
+                       {"X-Tabs", "\t "},
+                       {"X-Present", "ok"}}),
         &validated, &err));
 
     struct curl_slist* list = CurlMultiTransport::BuildCurlHeaderList(validated);
     ASSERT_NE(nullptr, list);
 
     bool found_empty_semicolon = false;
+    bool found_spaces_semicolon = false;
+    bool found_tabs_semicolon = false;
     bool found_empty_colon = false;
     bool found_present = false;
     for (struct curl_slist* node = list; node != nullptr; node = node->next) {
       std::string_view item(node->data);
       if (item == "X-Empty;") found_empty_semicolon = true;
-      if (item == "X-Empty: " || item == "X-Empty:") found_empty_colon = true;
+      if (item == "X-Spaces;") found_spaces_semicolon = true;
+      if (item == "X-Tabs;") found_tabs_semicolon = true;
+      if (item == "X-Empty: " || item == "X-Empty:" ||
+          item == "X-Spaces:    " || item == "X-Tabs: \t ") {
+        found_empty_colon = true;
+      }
       if (item == "X-Present: ok") found_present = true;
     }
     curl_slist_free_all(list);
 
     ASSERT_TRUE(found_empty_semicolon);
+    ASSERT_TRUE(found_spaces_semicolon);
+    ASSERT_TRUE(found_tabs_semicolon);
     ASSERT_FALSE(found_empty_colon);
     ASSERT_TRUE(found_present);
   }
@@ -1412,8 +1560,9 @@ TURBO_TEST(TurboHttpExecutor_DuplicateRequestId_CancelCancelsAllMatchingEntries)
   ASSERT_EQ(static_cast<size_t>(4), captured_ctxs.size());
   ASSERT_EQ(static_cast<size_t>(4), executor.active_request_count());
 
-  // Empty requestId cancel is a no-op.
+  // Empty, unknown, and already-completed requestId cancels are safe no-ops.
   executor.CancelRequest("");
+  executor.CancelRequest("unknown-nonexistent-id");
   for (const auto& ctx : captured_ctxs) {
     ASSERT_FALSE(ctx->is_canceled.load());
   }
@@ -1432,6 +1581,11 @@ TURBO_TEST(TurboHttpExecutor_DuplicateRequestId_CancelCancelsAllMatchingEntries)
   ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
   ASSERT_FALSE(executor.has_active_request("dup-cancel"));
   ASSERT_FALSE(executor.has_active_request("other-id"));
+
+  // Canceling already-completed IDs must also be a safe no-op.
+  executor.CancelRequest("dup-cancel");
+  executor.CancelRequest("other-id");
+  ASSERT_EQ(static_cast<size_t>(0), executor.active_request_count());
 }
 
 TURBO_TEST(TurboHttpExecutor_Execute_AfterShutdown_ReturnsCancelImmediately) {
@@ -1885,26 +2039,35 @@ TURBO_TEST(CurlHelpers_ValidateCurlRequest_ValidatesPortsAndIpv6Authorities) {
 TURBO_TEST(CurlRequestContext_RedirectWithBodyAndInformational1xx_HandledSafely) {
   const auto t0 = std::chrono::steady_clock::now();
 
-  // 1. 100 Continue must not overwrite kSendingBody phase.
+  // 1. 100 Continue must preserve kSendingBody phase and refresh send activity.
   {
     const std::vector<uint8_t> req_body(128, 0x33);
+    const int64_t send_ms = 150;
+    TurboHttpRequest req("r-100", "https://example.com/upload", "POST", {},
+                         &req_body, nullptr, nullptr, &send_ms, true, false,
+                         nullptr);
     ValidatedCurlRequest validated;
     std::string err;
-    ASSERT_TRUE(ValidateCurlRequest(
-        CreateRequest("r-100", "https://example.com/upload", "POST", {},
-                      &req_body, /*max_response_bytes=*/64),
-        &validated, &err));
+    ASSERT_TRUE(ValidateCurlRequest(req, &validated, &err));
 
     CurlRequestContext ctx;
     ctx.InitializeFromRequest(validated, t0);
     ctx.phase = ExecutionPhase::kSendingBody;
 
-    ASSERT_TRUE(ctx.OnHeaderLine("HTTP/1.1 100 Continue\r\n", t0));
-    ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t0));
+    const auto t1 = t0 + std::chrono::milliseconds(100);
+    ASSERT_TRUE(ctx.OnHeaderLine("HTTP/1.1 100 Continue\r\n", t1));
+    ASSERT_TRUE(ctx.OnHeaderLine("\r\n", t1));
     ASSERT_EQ(ExecutionPhase::kSendingBody, ctx.phase);
+    // Because 100 Continue refreshed last_send_activity at t0+100ms, t0+200ms
+    // (100ms elapsed < 150ms) must NOT time out, whereas t0+250ms MUST.
+    ASSERT_FALSE(ctx.CheckPhaseTimeout(t0 + std::chrono::milliseconds(200)));
+    ASSERT_TRUE(ctx.CheckPhaseTimeout(t0 + std::chrono::milliseconds(250)));
+    ASSERT_EQ(std::string(TurboErrorCodes::kSendTimeout),
+              std::string(ctx.timed_out_error_code));
 
     // Subsequent 200 OK transitions to kReceiving cleanly.
-    ASSERT_TRUE(ctx.OnHeaderLine("HTTP/1.1 200 OK\r\n", t0));
+    ctx.timed_out_error_code = nullptr;
+    ASSERT_TRUE(ctx.OnHeaderLine("HTTP/1.1 200 OK\r\n", t1));
     ASSERT_EQ(ExecutionPhase::kReceiving, ctx.phase);
   }
 
@@ -2253,13 +2416,16 @@ TURBO_TEST(
   TurboSessionManager session_manager;
   TurboHttpExecutor executor(session_manager);
 
-  // 1. Empty header value transmitted on wire, case-distinct headers preserved,
-  //    #fragment stripped, and lowercase method uppercased.
+  // 1. Empty & whitespace-only header values transmitted on wire, case-distinct
+  //    headers preserved, #fragment stripped, and lowercase method uppercased.
   {
     auto res = ExecuteSync(
         executor,
         CreateRequest("wire-1", server.Url("/wire?k=1#ignored-frag"), "get",
-                      {{"X-Empty", ""}, {"X-Dup", "one"}, {"x-dup", "two"}}));
+                      {{"X-Empty", ""},
+                       {"X-Spaces", "   "},
+                       {"X-Dup", "one"},
+                       {"x-dup", "two"}}));
     ASSERT_TRUE(res.error_code() == nullptr);
     ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
 
@@ -2270,6 +2436,8 @@ TURBO_TEST(
     ASSERT_EQ(std::string("/wire?k=1"), last.target);
     ASSERT_TRUE(last.headers.find("x-empty") != last.headers.end());
     ASSERT_EQ(std::string(""), last.headers.at("x-empty"));
+    ASSERT_TRUE(last.headers.find("x-spaces") != last.headers.end());
+    ASSERT_EQ(std::string(""), last.headers.at("x-spaces"));
     ASSERT_TRUE(last.multi_headers.find("x-dup") != last.multi_headers.end());
     ASSERT_EQ(static_cast<size_t>(2), last.multi_headers.at("x-dup").size());
   }
@@ -2420,8 +2588,13 @@ TURBO_TEST(
                                     [&] { return shutdown_threads_started == 2; }));
     }
 
-    // Release callback after both Shutdown() threads have started; both callers
-    // must observe callback_finished == true upon returning from Shutdown().
+    // Confirm both concurrent Shutdown() threads remain blocked while the
+    // in-flight callback is still running before releasing the callback.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_EQ(0, shutdown_finished.load());
+
+    // Release callback after verifying both Shutdown() callers are waiting;
+    // both must observe callback_finished == true upon returning from Shutdown().
     {
       std::lock_guard<std::mutex> lock(gate_mtx);
       release_callback = true;
@@ -2532,6 +2705,287 @@ TURBO_TEST(CurlMultiTransport_Loopback_RedirectNextHopResetsPhaseTimer) {
   executor.Shutdown();
   session_manager.Shutdown();
   server.Stop();
+}
+
+TURBO_TEST(
+    CurlMultiTransport_Loopback_KeepAliveRedirectReuseHopArmsReceiveTimeout) {
+  std::mutex stall_mtx;
+  std::condition_variable stall_cv;
+  bool release_stall = false;
+
+  // Enable HTTP/1.1 Keep-Alive so libcurl reuses the exact same TCP connection
+  // for hop 2 without performing a fresh connect/TLS handshake.
+  LoopbackHttpServer server(
+      [&](int client_fd, const RecordedHttpRequest& req) {
+        if (req.target == "/hop1-ka") {
+          LoopbackHttpServer::SendAll(
+              client_fd,
+              "HTTP/1.1 302 Found\r\n"
+              "Location: /hop2-ka-slow\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: keep-alive\r\n"
+              "\r\n");
+        } else if (req.target == "/hop2-ka-slow") {
+          std::unique_lock<std::mutex> lock(stall_mtx);
+          stall_cv.wait_for(lock, std::chrono::seconds(5),
+                            [&] { return release_stall; });
+        }
+      },
+      /*keep_alive=*/true);
+
+  TurboSessionManager session_manager;
+  TurboHttpExecutor executor(session_manager);
+
+  // connectTimeoutMs == null, receiveTimeoutMs == 150ms: if hop 2 gets stuck in
+  // kConnecting on a reused connection, receiveTimeout would never fire.
+  const int64_t receive_ms = 150;
+  TurboHttpRequest req("redir-ka-reuse", server.Url("/hop1-ka"), "GET", {},
+                       nullptr, nullptr, &receive_ms, nullptr, true, false,
+                       nullptr);
+  auto res = ExecuteSync(executor, req);
+  ASSERT_NE(nullptr, res.error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kReceiveTimeout), *res.error_code());
+
+  // Verify both hops traveled over a single reused TCP connection.
+  ASSERT_EQ(1, server.accepted_connection_count());
+  ASSERT_EQ(static_cast<size_t>(2), server.recorded_requests().size());
+
+  {
+    std::lock_guard<std::mutex> lock(stall_mtx);
+    release_stall = true;
+    stall_cv.notify_all();
+  }
+  executor.Shutdown();
+  session_manager.Shutdown();
+  server.Stop();
+}
+
+TURBO_TEST(
+    CurlMultiTransport_Loopback_301303MethodsCrossHostAuthAndZeroNegativeTimeouts) {
+  LoopbackHttpServer target_server([](int client_fd,
+                                      const RecordedHttpRequest& req) {
+    const std::string auth_state =
+        (req.headers.find("authorization") != req.headers.end()) ? "present"
+                                                                 : "stripped";
+    const std::string payload = req.method + "|" + req.body + "|" + auth_state;
+    LoopbackHttpServer::SendAll(
+        client_fd,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: " +
+            std::to_string(payload.size()) +
+            "\r\n"
+            "Connection: close\r\n"
+            "\r\n" +
+            payload);
+  });
+
+  LoopbackHttpServer server([&](int client_fd, const RecordedHttpRequest& req) {
+    if (req.target == "/redir-301") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 301 Moved Permanently\r\n"
+          "Location: /inspect\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.target == "/redir-303") {
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 303 See Other\r\n"
+          "Location: /inspect\r\n"
+          "Content-Length: 0\r\n"
+          "Connection: close\r\n"
+          "\r\n");
+    } else if (req.target == "/redir-cross-host") {
+      // Redirect from 127.0.0.1:<port> to localhost:<target_port> (different host).
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 302 Found\r\n"
+          "Location: http://localhost:" +
+              std::to_string(target_server.port()) +
+              "/cross\r\n"
+              "Content-Length: 0\r\n"
+              "Connection: close\r\n"
+              "\r\n");
+    } else if (req.target == "/inspect") {
+      const std::string payload = req.method + "|" + req.body;
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: " +
+              std::to_string(payload.size()) +
+              "\r\n"
+              "Connection: close\r\n"
+              "\r\n" +
+              payload);
+    } else if (req.target == "/delayed-ok") {
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      LoopbackHttpServer::SendAll(
+          client_fd,
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: 2\r\n"
+          "Connection: close\r\n"
+          "\r\n"
+          "ok");
+    }
+  });
+
+  TurboSessionManager session_manager;
+  TurboHttpExecutor executor(session_manager);
+
+  const std::vector<uint8_t> body = {'a', 'b', 'c'};
+
+  // 1. 301 & 303 for POST rewrite method to GET with empty body.
+  {
+    auto res301 = ExecuteSync(
+        executor, CreateRequest("m-301-post", server.Url("/redir-301"), "POST",
+                                {}, &body));
+    ASSERT_TRUE(res301.error_code() == nullptr);
+    ASSERT_EQ(std::vector<uint8_t>({'G', 'E', 'T', '|'}), *res301.body());
+
+    auto res303 = ExecuteSync(
+        executor, CreateRequest("m-303-post", server.Url("/redir-303"), "POST",
+                                {}, &body));
+    ASSERT_TRUE(res303.error_code() == nullptr);
+    ASSERT_EQ(std::vector<uint8_t>({'G', 'E', 'T', '|'}), *res303.body());
+  }
+
+  // 2. 303 for PUT/PATCH/DELETE preserves original method via CURLOPT_CUSTOMREQUEST
+  //    (documented libcurl behavior in linux-native-layer.md §2).
+  for (const std::string& method :
+       {std::string("PUT"), std::string("PATCH"), std::string("DELETE")}) {
+    auto res = ExecuteSync(
+        executor, CreateRequest("m-303-" + method, server.Url("/redir-303"),
+                                method, {}, &body));
+    ASSERT_TRUE(res.error_code() == nullptr);
+    const std::string actual(res.body()->begin(), res.body()->end());
+    ASSERT_TRUE(actual.rfind(method + "|", 0) == 0);
+  }
+
+  // 3. Cross-host redirect strips Authorization header by default (libcurl 7.58+).
+  {
+    auto res = ExecuteSync(
+        executor, CreateRequest("cross-auth", server.Url("/redir-cross-host"),
+                                "GET", {{"Authorization", "Bearer secret"}}));
+    ASSERT_TRUE(res.error_code() == nullptr);
+    const std::string actual(res.body()->begin(), res.body()->end());
+    ASSERT_EQ(std::string("GET||stripped"), actual);
+  }
+
+  // 4. Zero / negative sendTimeoutMs and receiveTimeoutMs disable phase timers.
+  for (int64_t zero_or_neg : {int64_t{0}, int64_t{-10}}) {
+    TurboHttpRequest req("zero-neg-" + std::to_string(zero_or_neg),
+                         server.Url("/delayed-ok"), "POST", {}, &body, nullptr,
+                         &zero_or_neg, &zero_or_neg, true, false, nullptr);
+    auto res = ExecuteSync(executor, req);
+    ASSERT_TRUE(res.error_code() == nullptr);
+    ASSERT_EQ(static_cast<int64_t>(200), *res.status_code());
+  }
+
+  executor.Shutdown();
+  session_manager.Shutdown();
+  server.Stop();
+  target_server.Stop();
+}
+
+TURBO_TEST(
+    CurlMultiTransport_Loopback_RealSendTimeoutTriggersOnStalledUpload) {
+  // Minimal raw TCP listener that shrinks SO_RCVBUF and intentionally does NOT
+  // drain incoming upload bytes so the client's TCP send buffer fills and
+  // stalls during request body upload, triggering sendTimeout deterministically.
+  int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_TRUE(listen_fd >= 0);
+
+  int opt = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  int small_rcvbuf = 4096;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVBUF, &small_rcvbuf,
+               sizeof(small_rcvbuf));
+  timeval accept_tv{};
+  accept_tv.tv_sec = 5;
+  accept_tv.tv_usec = 0;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &accept_tv,
+               sizeof(accept_tv));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  ASSERT_EQ(0, ::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr),
+                      sizeof(addr)));
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_EQ(0, ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr),
+                             &addr_len));
+  const uint16_t port = ntohs(addr.sin_port);
+  ASSERT_EQ(0, ::listen(listen_fd, 4));
+
+  std::mutex stop_mtx;
+  std::condition_variable stop_cv;
+  bool stop_server = false;
+
+  std::thread accept_thread([&]() {
+    int client_fd = ::accept(listen_fd, nullptr, nullptr);
+    if (client_fd >= 0) {
+      int rcv = 4096;
+      ::setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));
+      std::unique_lock<std::mutex> lock(stop_mtx);
+      stop_cv.wait_for(lock, std::chrono::seconds(5),
+                       [&] { return stop_server; });
+      ::shutdown(client_fd, SHUT_RDWR);
+      ::close(client_fd);
+    }
+    ::close(listen_fd);
+  });
+
+  // RAII guard ensures accept_thread is always woken and joined even if an
+  // assertion throws early, avoiding std::terminate().
+  struct AcceptThreadGuard {
+    std::mutex& mtx;
+    std::condition_variable& cv;
+    bool& stop_flag;
+    uint16_t port;
+    std::thread& thread;
+    ~AcceptThreadGuard() {
+      {
+        std::lock_guard<std::mutex> lock(mtx);
+        stop_flag = true;
+        cv.notify_all();
+      }
+      int wake_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+      if (wake_fd >= 0) {
+        sockaddr_in wake_addr{};
+        wake_addr.sin_family = AF_INET;
+        wake_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        wake_addr.sin_port = htons(port);
+        (void)::connect(wake_fd,
+                        reinterpret_cast<const sockaddr*>(&wake_addr),
+                        sizeof(wake_addr));
+        ::close(wake_fd);
+      }
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  } accept_guard{stop_mtx, stop_cv, stop_server, port, accept_thread};
+
+  TurboSessionManager session_manager;
+  TurboHttpExecutor executor(session_manager);
+
+  const std::vector<uint8_t> large_payload(8 * 1024 * 1024, 0x5A);
+  const int64_t connect_ms = 5000;
+  const int64_t send_ms = 150;
+  const int64_t receive_ms = 5000;
+  TurboHttpRequest req("real-send-timeout",
+                       "http://127.0.0.1:" + std::to_string(port) + "/upload",
+                       "POST", {}, &large_payload, &connect_ms, &receive_ms,
+                       &send_ms, true, false, nullptr);
+
+  auto res = ExecuteSync(executor, req);
+  ASSERT_NE(nullptr, res.error_code());
+  ASSERT_EQ(std::string(TurboErrorCodes::kSendTimeout), *res.error_code());
+
+  executor.Shutdown();
+  session_manager.Shutdown();
 }
 
 }  // namespace test
