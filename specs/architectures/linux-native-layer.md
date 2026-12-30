@@ -13,7 +13,7 @@
     - easy handle はプールで `curl_easy_reset` のうえ再利用されるため、リクエストごとに必要な設定を行うこと（per-request teardown フック非提供；`curl_easy_reset` は接続キャッシュや Cookie エンジン等のライブ状態を保持するため、ステートレス既定を変更する設定はホスト責務）。プラグインがフック後に再強制するオプション境界（§2）を公開ヘッダに明記する。
   - **固有ステータス契約（`TurboCurlStatus`）**: `configurator == NULL && user_data != NULL` は常に `kTurboCurlInvalidArgument`。未生成時は `kTurboCurlOk`、初回マルチハンドル生成中および生成成功後は `kTurboCurlAlreadyInitialized` を返す（初回生成が失敗した場合は未ロック状態へ戻り再登録可能）。登録設定自体はプロセス寿命で維持する。
 - **共有接続・セッション管理（`TurboSessionManager`）**:
-  - `curl_global_init(CURL_GLOBAL_ALL)` は初回マルチハンドル生成時（`AcquireMultiHandle`）にプロセス寿命で最大 1 回のみスレッドセーフに遅延実行する（`AcquireMultiHandle` はイベントループ上で開始前キャンセル・シャットダウン未到達を確認した初回リクエスト時にのみ呼び出し、生成失敗時は未ロックのまま後続リクエストから再試行可能とする）。マルチスレッド未定義動作およびホスト競合防止のため、破棄時に `curl_global_cleanup()` は呼び出さない。
+  - `curl_global_init(CURL_GLOBAL_ALL)` は初回マルチハンドル生成時（`AcquireMultiHandle`）にプロセス寿命で最大 1 回のみスレッドセーフに遅延実行する（`AcquireMultiHandle` は単一イベントループスレッド上で開始前キャンセル・シャットダウン未到達を確認した初回リクエストから逐次呼び出されるため、同一インスタンス内で複数スレッドの同時初期化競合や失敗共有は発生しない。生成失敗時は未ロックのまま後続リクエストから再試行可能とする）。マルチスレッド未定義動作およびホスト競合防止のため、破棄時に `curl_global_cleanup()` は呼び出さない。
   - 単一イベントループ専有の `CURLM*` で HTTP/2 多重化（`CURLPIPE_MULTIPLEX`）を有効化し、`CURLMOPT_MAXCONNECTS` により接続キャッシュを有界管理する（マルチスレッド非安全な共有ハンドル方式は禁止）。`CURLM*` は実行層シャットダウン完了後に `curl_multi_cleanup()` で解放し、再要求時に自動再生成する。
 
 ## 2. ライフサイクルと実行層固有仕様（`FlutterTurboFetchPlugin` / `TurboHttpExecutor` / `CurlMultiTransport`）

@@ -1,6 +1,6 @@
 # ベンチマーク・性能検証仕様（`benchmark.md`）
 
-> 実測結果および各 OS の再現手順は [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/)（Android ランブックは `.agents/skills/android-benchmark/SKILL.md`）を参照。
+> 実測結果および各 OS の再現手順は [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/) を参照。
 
 ## 1. 比較プリセットとシナリオ（10 周スイープ）
 

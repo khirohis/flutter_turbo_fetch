@@ -30,6 +30,6 @@
 行カバレッジの数値目標は設けず、以下の重要パス網羅を基準とする（精査時は [`specs/architectures/*.md`](../architectures/) の定義表と突合すること）：
 
 1. **共通エラーコード（8 種）**: [`native-layer.md`](../architectures/native-layer.md) 全 8 種のネイティブ分類および Dart 側 `DioExceptionType` 変換。
-2. **ネイティブ層共通不変条件**: [`native-layer.md`](../architectures/native-layer.md) §2 の全項目。
+2. **ネイティブ層共通不変条件および共通テストケース表**: [`native-layer.md`](../architectures/native-layer.md) §2 の全項目および §3（§3.1 事前検証ベクタ・§3.2 `maxResponseBytes` 境界ケース・§3.3 ライフサイクル／優先順位確認項目）。
 3. **Dart 層境界値**: 4 種 `ResponseType`、`Content-Type` 判定（JSON / 非 JSON MIME）、カスタム `responseDecoder`、空ボディ（0 byte）、`isolateThresholdBytes` 境界（負値拒否 / `0` / 24KiB 閾値）、レスポンスヘッダ衝突マージ。
 4. **キャンセルとライフサイクル**: `cancelFuture` 伝播、`close(force: false / true)` 後の状態遷移。

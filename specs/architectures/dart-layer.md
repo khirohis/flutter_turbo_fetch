@@ -15,7 +15,7 @@
 
 ## 2. `TurboOptions<T>`
 
-- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリ `.json` / `.bytes` / `.plain` を提供する。
+- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリは `.json` / `.bytes` / `.plain` の 3 種のみを提供する（`ResponseType.stream` で `mapper` を併用する場合は汎用 `TurboOptions<T>(responseType: ResponseType.stream, mapper: ...)` を使用し、引数には `ResponseBody` が渡される）。
 - `maxResponseBytes`（未指定時は無制限）を含む設定はリクエスト単位で独立伝達し、並列リクエスト間で干渉させない。
 - 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある（`plain` / `json` で `options.responseDecoder` を指定した場合は常に Main Isolate 実行）。
 
@@ -25,7 +25,7 @@
 
 | `ResponseType` | 一次デコード仕様（既定: `responseDecoder == null`） | 空ボディ（0 byte・既定） | 閾値未満（Main Isolate） | 閾値以上（Worker Isolate） |
 | :--- | :--- | :--- | :--- | :--- |
-| **`stream`** | 消費なし（`ResponseBody` 維持） | そのまま（or `mapper`） | Main で `O(1)`（＋`mapper`） | オフロードしない（常に Main で `O(1)`） |
+| **`stream`** | 消費なし（`ResponseBody` 維持；`mapper` 指定時は `ResponseBody` を直接渡す） | そのまま（or `mapper(ResponseBody)`） | Main で `O(1)`（or `mapper(ResponseBody)`） | オフロードしない（常に Main で `O(1)`、or `mapper(ResponseBody)`） |
 | **`bytes`** | 生バイト配列のゼロコピー取得 | `Uint8List(0)`（or `mapper`） | Main で `O(1)`（＋`mapper`） | `mapper` 未指定時は Main で `O(1)`。指定時のみ Worker で `mapper` 実行 |
 | **`plain`** | UTF-8 固定デコード（`charset` 無視・不正バイト列許容） | `''`（or `mapper('')`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |
 | **`json`**（JSON 系 MIME） | 中間 `String` なしの厳格 UTF-8 固定 → JSON（`charset` 無視） | `null`（or `mapper(null)`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |
