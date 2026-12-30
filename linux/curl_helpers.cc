@@ -694,11 +694,15 @@ std::pair<std::string, std::string> ClassifyCurlError(
 #if LIBCURL_VERSION_NUM >= 0x074900
     case CURLE_PROXY:
 #endif
+#if LIBCURL_VERSION_NUM >= 0x074500
+    case CURLE_QUIC_CONNECT_ERROR:
+#endif
     case CURLE_GOT_NOTHING:
     case CURLE_RECV_ERROR:
     case CURLE_SEND_ERROR:
     case CURLE_PARTIAL_FILE:
     case CURLE_WEIRD_SERVER_REPLY:
+    case CURLE_BAD_CONTENT_ENCODING:
     case CURLE_SEND_FAIL_REWIND:
     case CURLE_INTERFACE_FAILED:
     case CURLE_HTTP2:
@@ -717,26 +721,49 @@ bool ParseStatusLine(std::string_view line, ParsedStatusLine* out_status) {
   while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
     line.remove_suffix(1);
   }
-  if (line.size() < 9 || line.substr(0, 5) != "HTTP/") {
+  // Shortest valid status line is "HTTP/2 200" (10 bytes).
+  if (line.size() < 10 || line.substr(0, 5) != "HTTP/") {
     return false;
   }
 
-  size_t space_pos = line.find(' ');
-  if (space_pos == std::string_view::npos) {
+  // Strictly validate HTTP version token: <digits>[.<digits>] followed by a
+  // single SP so malformed/trailer lines (e.g. "HTTP/foo: 200") never reset
+  // response state.
+  size_t pos = 5;
+  const size_t major_start = pos;
+  while (pos < line.size() && IsAsciiDigit(line[pos])) {
+    ++pos;
+  }
+  if (pos == major_start || pos >= line.size()) {
     return false;
   }
-  while (space_pos < line.size() && line[space_pos] == ' ') {
-    ++space_pos;
+  if (line[pos] == '.') {
+    ++pos;
+    const size_t minor_start = pos;
+    while (pos < line.size() && IsAsciiDigit(line[pos])) {
+      ++pos;
+    }
+    if (pos == minor_start || pos >= line.size()) {
+      return false;
+    }
   }
-  if (space_pos >= line.size()) {
+  if (line[pos] != ' ') {
+    return false;
+  }
+  ++pos;  // Require a single SP separating version and 3-digit status code.
+  if (pos + 3 > line.size()) {
     return false;
   }
 
-  const size_t code_end = line.find(' ', space_pos);
+  const size_t code_end = line.find(' ', pos);
   const std::string_view code_view =
       (code_end == std::string_view::npos)
-          ? line.substr(space_pos)
-          : line.substr(space_pos, code_end - space_pos);
+          ? line.substr(pos)
+          : line.substr(pos, code_end - pos);
+  if (code_view.size() != 3 || !IsAsciiDigit(code_view[0]) ||
+      !IsAsciiDigit(code_view[1]) || !IsAsciiDigit(code_view[2])) {
+    return false;
+  }
 
   int parsed_code = 0;
   const char* begin = code_view.data();

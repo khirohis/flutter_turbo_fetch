@@ -117,6 +117,9 @@ class CurlMultiTransport {
                                     CURL* easy,
                                     std::unique_ptr<InFlightRequest> entry,
                                     CURLcode res);
+  static void EnqueueOrInvokeDirect(EventLoopState& state,
+                                    std::function<void(TurboHttpResponse)> cb,
+                                    TurboHttpResponse response);
   static void FlushCallbacks(EventLoopState& state);
 
   static CURL* AcquireEasyHandle(std::vector<CURL*>& pool);
