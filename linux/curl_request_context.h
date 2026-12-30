@@ -54,6 +54,8 @@ struct CurlRequestContext {
   curl_off_t last_dlnow = 0;
   long last_redirect_count = 0;
   curl_off_t redirect_baseline_pretransfer_us = 0;
+  long last_request_size = 0;
+  long redirect_baseline_request_size = 0;
 
   std::optional<int64_t> connect_timeout_ms;
   std::optional<int64_t> send_timeout_ms;
@@ -71,6 +73,8 @@ struct CurlRequestContext {
     return connect_timeout_ms.has_value() || send_timeout_ms.has_value() ||
            receive_timeout_ms.has_value();
   }
+
+  bool has_send_timeout() const { return send_timeout_ms.has_value(); }
 
   bool has_receive_timeout() const { return receive_timeout_ms.has_value(); }
 
@@ -107,6 +111,7 @@ struct CurlRequestContext {
   // redirect hop (detected via CURLINFO_REDIRECT_COUNT increment).
   void ResetForRedirectHop(long redirect_count,
                            curl_off_t pretransfer_time_us,
+                           long baseline_request_size,
                            std::chrono::steady_clock::time_point now);
 
   // Finalizes the current response header block and evaluates Stage 1

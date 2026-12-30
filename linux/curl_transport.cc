@@ -81,8 +81,26 @@ bool CurlMultiTransport::Enqueue(
   }
 
   const bool was_empty = pending_requests_.empty();
-  pending_requests_.push_back(PendingRequest{
-      std::move(request), std::move(ctx), std::move(on_complete)});
+  try {
+    pending_requests_.push_back(PendingRequest{
+        std::move(request), std::move(ctx), std::move(on_complete)});
+  } catch (const std::exception& e) {
+    if (out_start_failed != nullptr) {
+      *out_start_failed = true;
+    }
+    if (out_error_message != nullptr) {
+      *out_error_message = e.what();
+    }
+    return false;
+  } catch (...) {
+    if (out_start_failed != nullptr) {
+      *out_start_failed = true;
+    }
+    if (out_error_message != nullptr) {
+      *out_error_message = "Failed to enqueue libcurl request.";
+    }
+    return false;
+  }
 
   if (!EnsureEventLoopStartedLocked(out_error_message)) {
     pending_requests_.pop_back();
@@ -115,7 +133,7 @@ void CurlMultiTransport::WakeupForCancel() {
 
 bool CurlMultiTransport::IsOnEventLoopThread() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return event_loop_started_ &&
+  return event_loop_started_ && !event_loop_exited_ &&
          event_loop_thread_id_ == std::this_thread::get_id();
 }
 
@@ -127,7 +145,7 @@ bool CurlMultiTransport::Shutdown() {
     stop_requested_ = true;
     has_pending_or_stop_.store(true, std::memory_order_release);
     is_event_loop_thread =
-        event_loop_started_ &&
+        event_loop_started_ && !event_loop_exited_ &&
         event_loop_thread_id_ == std::this_thread::get_id();
     if (!is_event_loop_thread && event_loop_thread_.joinable()) {
       thread_to_join = std::move(event_loop_thread_);
@@ -200,9 +218,9 @@ struct curl_slist* CurlMultiTransport::BuildCurlHeaderList(
   std::string line;
   for (const auto& [key, val] : request.headers) {
     line.clear();
-    if (val.empty()) {
-      // libcurl interprets "Name:" / "Name: " as header removal; "Name;"
-      // explicitly transmits an empty-value header.
+    if (val.empty() || TrimAsciiView(val).empty()) {
+      // libcurl interprets "Name:" / "Name: " / whitespace-only values as
+      // header removal; "Name;" explicitly transmits an empty-value header.
       line.reserve(key.size() + 1);
       line.append(key);
       line.push_back(';');
@@ -308,9 +326,18 @@ size_t CurlMultiTransport::HeaderCallback(char* buffer,
   }
   return RunGuardedCallback<size_t>(
       ctx, 0, "Unexpected exception in header callback.", [&]() -> size_t {
-        const auto now = ctx->has_receive_timeout()
-                             ? std::chrono::steady_clock::now()
-                             : std::chrono::steady_clock::time_point{};
+        if (ctx->easy_handle != nullptr) {
+          long req_size = 0;
+          if (curl_easy_getinfo(ctx->easy_handle, CURLINFO_REQUEST_SIZE,
+                                &req_size) == CURLE_OK &&
+              req_size > ctx->last_request_size) {
+            ctx->last_request_size = req_size;
+          }
+        }
+        const auto now =
+            (ctx->has_receive_timeout() || ctx->has_send_timeout())
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
         return ctx->OnHeaderLine(std::string_view(buffer, total_size), now)
                    ? total_size
                    : 0;
@@ -359,28 +386,47 @@ int CurlMultiTransport::XferInfoCallback(void* clientp,
         if (ctx->easy_handle != nullptr) {
           long redirect_count = 0;
           curl_off_t pretransfer_time_us = 0;
+          long request_size = 0;
           const bool got_redir =
               curl_easy_getinfo(ctx->easy_handle, CURLINFO_REDIRECT_COUNT,
                                 &redirect_count) == CURLE_OK;
           const bool got_pretransfer =
               curl_easy_getinfo(ctx->easy_handle, CURLINFO_PRETRANSFER_TIME_T,
                                 &pretransfer_time_us) == CURLE_OK;
+          const bool got_req_size =
+              curl_easy_getinfo(ctx->easy_handle, CURLINFO_REQUEST_SIZE,
+                                &request_size) == CURLE_OK;
 
           if (got_redir && redirect_count > ctx->last_redirect_count) {
+            // Capture the prior hop's request_size as baseline BEFORE updating
+            // last_request_size so that if libcurl already reused an existing
+            // Keep-Alive / HTTP/2 connection and sent the next hop's request
+            // headers before this callback fired, request_size > baseline
+            // immediately transitions out of kConnecting.
             ctx->ResetForRedirectHop(redirect_count,
                                      got_pretransfer ? pretransfer_time_us : 0,
-                                     now);
+                                     ctx->last_request_size, now);
           }
 
-          if (ctx->phase == ExecutionPhase::kConnecting && got_pretransfer) {
-            // Use PRETRANSFER_TIME_T delta against redirect baseline so TLS
-            // handshake stays within kConnecting (connectionTimeout) and
-            // accumulated values from prior hops do not falsely mark the new
-            // hop as connected.
-            if (pretransfer_time_us < ctx->redirect_baseline_pretransfer_us) {
-              ctx->redirect_baseline_pretransfer_us = pretransfer_time_us;
+          if (got_req_size && request_size > ctx->last_request_size) {
+            ctx->last_request_size = request_size;
+          }
+
+          if (ctx->phase == ExecutionPhase::kConnecting) {
+            if (got_pretransfer) {
+              // Use PRETRANSFER_TIME_T delta against redirect baseline so TLS
+              // handshake stays within kConnecting (connectionTimeout) and
+              // accumulated values from prior hops do not falsely mark the new
+              // hop as connected.
+              if (pretransfer_time_us < ctx->redirect_baseline_pretransfer_us) {
+                ctx->redirect_baseline_pretransfer_us = pretransfer_time_us;
+              }
+              if (pretransfer_time_us > ctx->redirect_baseline_pretransfer_us) {
+                connect_completed = true;
+              }
             }
-            if (pretransfer_time_us > ctx->redirect_baseline_pretransfer_us) {
+            if (got_req_size &&
+                request_size > ctx->redirect_baseline_request_size) {
               connect_completed = true;
             }
           }
@@ -638,6 +684,24 @@ int CurlMultiTransport::ComputePollTimeoutMs(
 }
 
 // static
+void CurlMultiTransport::EnqueueOrInvokeDirect(
+    EventLoopState& state,
+    std::function<void(TurboHttpResponse)> cb,
+    TurboHttpResponse response) {
+  if (!cb) {
+    return;
+  }
+  try {
+    state.completed_callbacks.emplace_back(std::move(cb), std::move(response));
+  } catch (...) {
+    try {
+      cb(std::move(response));
+    } catch (...) {
+    }
+  }
+}
+
+// static
 void CurlMultiTransport::FlushCallbacks(EventLoopState& state) {
   for (auto& [cb, response] : state.completed_callbacks) {
     try {
@@ -681,8 +745,8 @@ void CurlMultiTransport::CompleteInFlightEntry(
   if (entry->has_timeout && state.timed_in_flight_count > 0) {
     --state.timed_in_flight_count;
   }
-  state.completed_callbacks.emplace_back(std::move(entry->on_complete),
-                                         std::move(response));
+  EnqueueOrInvokeDirect(state, std::move(entry->on_complete),
+                        std::move(response));
 }
 
 void CurlMultiTransport::RegisterPendingBatch(
@@ -696,8 +760,8 @@ void CurlMultiTransport::RegisterPendingBatch(
   for (auto& pending : batch) {
     if (pending.ctx->is_canceled.load(std::memory_order_acquire) ||
         should_stop) {
-      state.completed_callbacks.emplace_back(std::move(pending.on_complete),
-                                             MakeCancelResponse());
+      EnqueueOrInvokeDirect(state, std::move(pending.on_complete),
+                            MakeCancelResponse());
       continue;
     }
 
@@ -707,70 +771,136 @@ void CurlMultiTransport::RegisterPendingBatch(
     if (state.multi_handle == nullptr) {
       state.multi_handle = session_manager_.AcquireMultiHandle();
       if (state.multi_handle == nullptr) {
-        state.completed_callbacks.emplace_back(
-            std::move(pending.on_complete),
+        EnqueueOrInvokeDirect(
+            state, std::move(pending.on_complete),
             MakeErrorResponse(TurboErrorCodes::kUnknown,
                               "Failed to initialize CURLM handle."));
         continue;
       }
     }
 
-    auto in_flight_req = std::make_unique<InFlightRequest>();
-    in_flight_req->ctx = std::move(pending.ctx);
-    in_flight_req->on_complete = std::move(pending.on_complete);
-
-    std::string config_error;
-    CURL* acquired_easy = AcquireEasyHandle(state.easy_pool);
-    const auto init_now = std::chrono::steady_clock::now();
-    CURL* easy = ConfigureEasyHandle(acquired_easy, pending.request,
-                                     *in_flight_req, init_now, &config_error);
-    if (easy == nullptr) {
-      ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
-      // Enforce cancel > unknown priority if concurrent CancelRequest() or
-      // reentrant Shutdown() arrived during configurator execution.
-      if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
-        state.completed_callbacks.emplace_back(
-            std::move(in_flight_req->on_complete), MakeCancelResponse());
-      } else {
-        state.completed_callbacks.emplace_back(
-            std::move(in_flight_req->on_complete),
-            MakeErrorResponse(
-                TurboErrorCodes::kUnknown,
-                config_error.empty() ? "Failed to initialize CURL handle."
-                                     : config_error));
+    CURL* acquired_easy = nullptr;
+    bool added_to_multi = false;
+    std::shared_ptr<CurlRequestContext> ctx_ref = pending.ctx;
+    std::unique_ptr<InFlightRequest> in_flight_req;
+    auto recover_callback = [&]() -> std::function<void(TurboHttpResponse)> {
+      if (in_flight_req != nullptr && in_flight_req->on_complete) {
+        return std::move(in_flight_req->on_complete);
       }
-      continue;
-    }
+      if (pending.on_complete) {
+        return std::move(pending.on_complete);
+      }
+      return nullptr;
+    };
+    try {
+      in_flight_req = std::make_unique<InFlightRequest>();
+      in_flight_req->ctx = std::move(pending.ctx);
+      in_flight_req->on_complete = std::move(pending.on_complete);
 
-    // Re-check cancellation in case the configurator hook invoked Shutdown()
-    // or CancelRequest() reentrantly.
-    if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
-      in_flight_req->ctx->easy_handle = nullptr;
-      ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
-      state.completed_callbacks.emplace_back(
-          std::move(in_flight_req->on_complete), MakeCancelResponse());
-      continue;
-    }
+      std::string config_error;
+      acquired_easy = AcquireEasyHandle(state.easy_pool);
+      const auto init_now = std::chrono::steady_clock::now();
+      CURL* easy = ConfigureEasyHandle(acquired_easy, pending.request,
+                                       *in_flight_req, init_now, &config_error);
+      if (easy == nullptr) {
+        ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
+        acquired_easy = nullptr;
+        // Enforce cancel > unknown priority if concurrent CancelRequest() or
+        // reentrant Shutdown() arrived during configurator execution.
+        if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
+          EnqueueOrInvokeDirect(state, std::move(in_flight_req->on_complete),
+                                MakeCancelResponse());
+        } else {
+          EnqueueOrInvokeDirect(
+              state, std::move(in_flight_req->on_complete),
+              MakeErrorResponse(
+                  TurboErrorCodes::kUnknown,
+                  config_error.empty() ? "Failed to initialize CURL handle."
+                                       : config_error));
+        }
+        continue;
+      }
 
-    // Measure start_time individually AFTER the configurator hook completes so
-    // slow hooks never consume connectTimeoutMs.
-    in_flight_req->ctx->ResetStartTime(std::chrono::steady_clock::now());
+      // Re-check cancellation in case the configurator hook invoked Shutdown()
+      // or CancelRequest() reentrantly.
+      if (in_flight_req->ctx->is_canceled.load(std::memory_order_acquire)) {
+        in_flight_req->ctx->easy_handle = nullptr;
+        ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
+        acquired_easy = nullptr;
+        EnqueueOrInvokeDirect(state, std::move(in_flight_req->on_complete),
+                              MakeCancelResponse());
+        continue;
+      }
 
-    CURLMcode add_res = curl_multi_add_handle(state.multi_handle, easy);
-    if (add_res != CURLM_OK) {
-      in_flight_req->ctx->easy_handle = nullptr;
-      ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
-      state.completed_callbacks.emplace_back(
-          std::move(in_flight_req->on_complete),
-          MakeErrorResponse(TurboErrorCodes::kUnknown,
-                            curl_multi_strerror(add_res)));
-      continue;
-    }
+      // Measure start_time individually AFTER the configurator hook completes so
+      // slow hooks never consume connectTimeoutMs.
+      in_flight_req->ctx->ResetStartTime(std::chrono::steady_clock::now());
 
-    if (in_flight_req->has_timeout) {
-      ++state.timed_in_flight_count;
+      CURLMcode add_res = curl_multi_add_handle(state.multi_handle, easy);
+      if (add_res != CURLM_OK) {
+        in_flight_req->ctx->easy_handle = nullptr;
+        ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
+        acquired_easy = nullptr;
+        EnqueueOrInvokeDirect(
+            state, std::move(in_flight_req->on_complete),
+            MakeErrorResponse(TurboErrorCodes::kUnknown,
+                              curl_multi_strerror(add_res)));
+        continue;
+      }
+      added_to_multi = true;
+
+      // Reserve the map slot before moving |in_flight_req| so an allocation
+      // failure in unordered_map::emplace() never drops |on_complete|.
+      const bool has_timeout = in_flight_req->has_timeout;
+      auto [it, inserted] =
+          state.in_flight.emplace(easy, std::unique_ptr<InFlightRequest>{});
+      (void)inserted;
+      it->second = std::move(in_flight_req);
+      if (has_timeout) {
+        ++state.timed_in_flight_count;
+      }
+    } catch (const std::exception& e) {
+      if (acquired_easy != nullptr) {
+        if (ctx_ref != nullptr) {
+          ctx_ref->easy_handle = nullptr;
+        }
+        if (added_to_multi && state.multi_handle != nullptr) {
+          curl_multi_remove_handle(state.multi_handle, acquired_easy);
+        }
+        ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
+      }
+      auto fallback_cb = recover_callback();
+      if (ctx_ref != nullptr &&
+          ctx_ref->is_canceled.load(std::memory_order_acquire)) {
+        EnqueueOrInvokeDirect(state, std::move(fallback_cb),
+                              MakeCancelResponse());
+      } else {
+        EnqueueOrInvokeDirect(
+            state, std::move(fallback_cb),
+            MakeErrorResponse(TurboErrorCodes::kUnknown, e.what()));
+      }
+    } catch (...) {
+      if (acquired_easy != nullptr) {
+        if (ctx_ref != nullptr) {
+          ctx_ref->easy_handle = nullptr;
+        }
+        if (added_to_multi && state.multi_handle != nullptr) {
+          curl_multi_remove_handle(state.multi_handle, acquired_easy);
+        }
+        ReleaseEasyHandle(state.easy_pool, acquired_easy, /*reusable=*/false);
+      }
+      auto fallback_cb = recover_callback();
+      if (ctx_ref != nullptr &&
+          ctx_ref->is_canceled.load(std::memory_order_acquire)) {
+        EnqueueOrInvokeDirect(state, std::move(fallback_cb),
+                              MakeCancelResponse());
+      } else {
+        EnqueueOrInvokeDirect(
+            state, std::move(fallback_cb),
+            MakeErrorResponse(TurboErrorCodes::kUnknown,
+                              "Unexpected native allocation failure."));
+      }
     }
-    state.in_flight.emplace(easy, std::move(in_flight_req));
   }
 }
 
@@ -877,88 +1007,140 @@ void CurlMultiTransport::RunEventLoop() {
   } exit_guard{this};
 
   EventLoopState state;
-  state.easy_pool.reserve(kMaxPooledEasyHandles);
   EasyPoolGuard easy_pool_guard{state.easy_pool};
+  try {
+    state.easy_pool.reserve(kMaxPooledEasyHandles);
 
-  bool should_stop = false;
+    bool should_stop = false;
 
-  while (true) {
-    std::deque<PendingRequest> batch;
-    if (has_pending_or_stop_.exchange(false, std::memory_order_acq_rel)) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      batch.swap(pending_requests_);
-      if (stop_requested_) {
-        should_stop = true;
+    while (true) {
+      std::deque<PendingRequest> batch;
+      if (has_pending_or_stop_.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        batch.swap(pending_requests_);
+        if (stop_requested_) {
+          should_stop = true;
+        }
+      }
+
+      // 1. Register newly queued requests onto the CURLM handle.
+      RegisterPendingBatch(state, batch, should_stop);
+
+      // Re-check stop_requested_ in case a configurator hook triggered reentrant
+      // Shutdown().
+      if (!should_stop &&
+          has_pending_or_stop_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_requested_) {
+          should_stop = true;
+        }
+      }
+
+      // 2. Abort canceled, timed-out, or shutting-down transfers.
+      const bool cancel_flag =
+          cancel_requested_.exchange(false, std::memory_order_acq_rel);
+      AbortInactiveOrTimedOut(state, should_stop, cancel_flag);
+      FlushCallbacks(state);
+
+      if (!should_stop &&
+          has_pending_or_stop_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_requested_) {
+          should_stop = true;
+        }
+      }
+
+      if (should_stop && state.in_flight.empty()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_requests_.empty()) {
+          break;
+        }
+        has_pending_or_stop_.store(true, std::memory_order_release);
+        continue;
+      }
+
+      // 3. Drive active transfers and harvest completed messages.
+      HarvestCompletedTransfers(state);
+      FlushCallbacks(state);
+
+      // 4. Wait for network I/O, nearest phase deadline, or wakeup.
+      if (has_pending_or_stop_.load(std::memory_order_acquire) ||
+          cancel_requested_.load(std::memory_order_acquire)) {
+        continue;
+      }
+
+      // When CURLM has not yet been acquired (e.g., only pre-canceled requests
+      // arrived or an earlier AcquireMultiHandle failed transiently), wait on
+      // idle_cv_ until new work or Shutdown() arrives so subsequent requests can
+      // retry cleanly.
+      if (state.multi_handle == nullptr) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        idle_cv_.wait(lock, [&] {
+          return stop_requested_ || !pending_requests_.empty();
+        });
+        has_pending_or_stop_.store(true, std::memory_order_release);
+        continue;
+      }
+
+      const auto poll_now = (state.timed_in_flight_count > 0)
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+      const int poll_timeout_ms = ComputePollTimeoutMs(state, poll_now);
+      if (poll_timeout_ms == 0) {
+        continue;
+      }
+      CURLMcode poll_res = curl_multi_poll(state.multi_handle, nullptr, 0,
+                                           poll_timeout_ms, nullptr);
+      if (poll_res != CURLM_OK) {
+        // Avoid busy-spinning if curl_multi_poll fails unexpectedly.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
       }
     }
-
-    // 1. Register newly queued requests onto the CURLM handle.
-    RegisterPendingBatch(state, batch, should_stop);
-
-    // Re-check stop_requested_ in case a configurator hook triggered reentrant
-    // Shutdown().
-    if (!should_stop &&
-        has_pending_or_stop_.load(std::memory_order_acquire)) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (stop_requested_) {
-        should_stop = true;
+  } catch (...) {
+    // Top-level exception guard: never let an allocation or runtime exception
+    // escape std::thread and trigger std::terminate(). Clean up all in-flight
+    // handles and deliver remaining callbacks once before exiting.
+    for (auto& [easy, entry] : state.in_flight) {
+      if (entry != nullptr && entry->ctx != nullptr) {
+        entry->ctx->easy_handle = nullptr;
+      }
+      if (state.multi_handle != nullptr) {
+        curl_multi_remove_handle(state.multi_handle, easy);
+      }
+      ReleaseEasyHandle(state.easy_pool, easy, /*reusable=*/false);
+      if (entry != nullptr && entry->on_complete) {
+        try {
+          const bool canceled =
+              entry->ctx != nullptr &&
+              entry->ctx->is_canceled.load(std::memory_order_acquire);
+          entry->on_complete(
+              canceled
+                  ? MakeCancelResponse()
+                  : MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                      "Event loop terminated unexpectedly."));
+        } catch (...) {
+        }
       }
     }
-
-    // 2. Abort canceled, timed-out, or shutting-down transfers.
-    const bool cancel_flag =
-        cancel_requested_.exchange(false, std::memory_order_acq_rel);
-    AbortInactiveOrTimedOut(state, should_stop, cancel_flag);
+    state.in_flight.clear();
     FlushCallbacks(state);
 
-    if (!should_stop &&
-        has_pending_or_stop_.load(std::memory_order_acquire)) {
+    std::deque<PendingRequest> remaining;
+    {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (stop_requested_) {
-        should_stop = true;
+      stop_requested_ = true;
+      remaining.swap(pending_requests_);
+    }
+    for (auto& pending : remaining) {
+      if (pending.on_complete) {
+        try {
+          pending.on_complete(MakeErrorResponse(
+              TurboErrorCodes::kUnknown,
+              "Event loop terminated unexpectedly."));
+        } catch (...) {
+        }
       }
     }
-
-    if (should_stop && state.in_flight.empty()) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (pending_requests_.empty()) {
-        break;
-      }
-      has_pending_or_stop_.store(true, std::memory_order_release);
-      continue;
-    }
-
-    // 3. Drive active transfers and harvest completed messages.
-    HarvestCompletedTransfers(state);
-    FlushCallbacks(state);
-
-    // 4. Wait for network I/O, nearest phase deadline, or wakeup.
-    if (has_pending_or_stop_.load(std::memory_order_acquire) ||
-        cancel_requested_.load(std::memory_order_acquire)) {
-      continue;
-    }
-
-    // When CURLM has not yet been acquired (e.g., only pre-canceled requests
-    // arrived or an earlier AcquireMultiHandle failed transiently), wait on
-    // idle_cv_ until new work or Shutdown() arrives so subsequent requests can
-    // retry cleanly.
-    if (state.multi_handle == nullptr) {
-      std::unique_lock<std::mutex> lock(mutex_);
-      idle_cv_.wait(lock, [&] {
-        return stop_requested_ || !pending_requests_.empty();
-      });
-      has_pending_or_stop_.store(true, std::memory_order_release);
-      continue;
-    }
-
-    const auto poll_now = (state.timed_in_flight_count > 0)
-                              ? std::chrono::steady_clock::now()
-                              : std::chrono::steady_clock::time_point{};
-    const int poll_timeout_ms = ComputePollTimeoutMs(state, poll_now);
-    if (poll_timeout_ms == 0) {
-      continue;
-    }
-    curl_multi_poll(state.multi_handle, nullptr, 0, poll_timeout_ms, nullptr);
   }
 }
 

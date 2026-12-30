@@ -57,6 +57,8 @@ void CurlRequestContext::InitializeFromRequest(
   last_dlnow = 0;
   last_redirect_count = 0;
   redirect_baseline_pretransfer_us = 0;
+  last_request_size = 0;
+  redirect_baseline_request_size = 0;
 }
 
 void CurlRequestContext::ResetStartTime(
@@ -69,9 +71,11 @@ void CurlRequestContext::ResetStartTime(
 void CurlRequestContext::ResetForRedirectHop(
     long redirect_count,
     curl_off_t pretransfer_time_us,
+    long baseline_request_size,
     std::chrono::steady_clock::time_point now) {
   last_redirect_count = redirect_count;
   redirect_baseline_pretransfer_us = pretransfer_time_us;
+  redirect_baseline_request_size = baseline_request_size;
   phase = ExecutionPhase::kConnecting;
   start_time = now;
   last_send_activity = now;
@@ -129,7 +133,11 @@ bool CurlRequestContext::OnHeaderLine(
     response_headers.clear();
     if (IsInformationalResponse()) {
       // Do not advance phase out of kConnecting/kSendingBody on 1xx responses
-      // (e.g. 100 Continue or 103 Early Hints).
+      // (e.g. 100 Continue or 103 Early Hints), but refresh send idle activity
+      // when awaiting server readiness during body upload.
+      if (phase == ExecutionPhase::kSendingBody && send_timeout_ms.has_value()) {
+        last_send_activity = now;
+      }
       return true;
     }
 

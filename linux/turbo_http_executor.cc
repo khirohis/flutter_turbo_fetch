@@ -88,24 +88,24 @@ void TurboHttpExecutor::CancelRequest(const std::string& request_id) {
 }
 
 void TurboHttpExecutor::Shutdown() {
-  std::vector<std::shared_ptr<CurlRequestContext>> to_cancel;
+  std::unordered_map<std::string,
+                     std::vector<std::shared_ptr<CurlRequestContext>>>
+      to_cancel;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     is_shutdown_ = true;
-    to_cancel.reserve(active_request_count_);
-    for (auto& [id, entries] : active_requests_) {
-      (void)id;
-      for (auto& ctx : entries) {
-        to_cancel.push_back(std::move(ctx));
-      }
-    }
-    active_requests_.clear();
+    // O(1) allocation-free swap so Shutdown() / ~TurboHttpExecutor() cannot
+    // fail with std::bad_alloc while draining active contexts.
+    to_cancel.swap(active_requests_);
     active_request_count_ = 0;
   }
 
-  for (auto& ctx : to_cancel) {
-    if (ctx != nullptr) {
-      ctx->is_canceled.store(true, std::memory_order_release);
+  for (auto& [id, entries] : to_cancel) {
+    (void)id;
+    for (auto& ctx : entries) {
+      if (ctx != nullptr) {
+        ctx->is_canceled.store(true, std::memory_order_release);
+      }
     }
   }
 
@@ -132,7 +132,22 @@ void TurboHttpExecutor::Execute(
   // 2. Synchronous pre-dispatch validation & normalization.
   ValidatedCurlRequest validated;
   std::string validation_error;
-  if (!ValidateCurlRequest(request, &validated, &validation_error)) {
+  bool valid = false;
+  try {
+    valid = ValidateCurlRequest(request, &validated, &validation_error);
+  } catch (const std::exception& e) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown, e.what()));
+    }
+    return;
+  } catch (...) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                  "Unexpected validation exception."));
+    }
+    return;
+  }
+  if (!valid) {
     if (on_result) {
       on_result(
           MakeErrorResponse(TurboErrorCodes::kConnectionError, validation_error));
@@ -157,7 +172,23 @@ void TurboHttpExecutor::Execute(
   // 2. Synchronous pre-dispatch validation & normalization.
   ValidatedCurlRequest validated;
   std::string validation_error;
-  if (!ValidateCurlRequest(std::move(request), &validated, &validation_error)) {
+  bool valid = false;
+  try {
+    valid =
+        ValidateCurlRequest(std::move(request), &validated, &validation_error);
+  } catch (const std::exception& e) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown, e.what()));
+    }
+    return;
+  } catch (...) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                  "Unexpected validation exception."));
+    }
+    return;
+  }
+  if (!valid) {
     if (on_result) {
       on_result(
           MakeErrorResponse(TurboErrorCodes::kConnectionError, validation_error));
@@ -170,9 +201,24 @@ void TurboHttpExecutor::Execute(
 void TurboHttpExecutor::ExecuteValidated(
     ValidatedCurlRequest&& validated,
     std::function<void(TurboHttpResponse)> on_result) {
-  auto ctx = std::make_shared<CurlRequestContext>();
+  std::shared_ptr<CurlRequestContext> ctx;
+  std::string request_id;
+  try {
+    ctx = std::make_shared<CurlRequestContext>();
+    request_id = validated.request_id;
+  } catch (const std::exception& e) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown, e.what()));
+    }
+    return;
+  } catch (...) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                  "Failed to allocate request context."));
+    }
+    return;
+  }
   ctx->on_result = std::move(on_result);
-  const std::string request_id = validated.request_id;
 
   auto complete_once = [this, request_id, ctx](TurboHttpResponse response) {
     if (!ctx->TryMarkCompleted()) {
@@ -200,17 +246,33 @@ void TurboHttpExecutor::ExecuteValidated(
     if (is_shutdown_) {
       shut_down = true;
     } else {
-      active_requests_[request_id].push_back(ctx);
-      ++active_request_count_;
-      if (!transport_override_) {
-        if (!transport_.Enqueue(std::move(validated), ctx,
-                                std::move(complete_once), &should_wakeup,
-                                &start_failed, &start_error)) {
-          UnregisterRequestLocked(request_id, ctx);
-          if (!start_failed) {
-            shut_down = true;
+      bool registered = false;
+      try {
+        active_requests_[request_id].push_back(ctx);
+        ++active_request_count_;
+        registered = true;
+        if (!transport_override_) {
+          if (!transport_.Enqueue(std::move(validated), ctx,
+                                  std::move(complete_once), &should_wakeup,
+                                  &start_failed, &start_error)) {
+            UnregisterRequestLocked(request_id, ctx);
+            if (!start_failed) {
+              shut_down = true;
+            }
           }
         }
+      } catch (const std::exception& e) {
+        if (registered) {
+          UnregisterRequestLocked(request_id, ctx);
+        }
+        start_failed = true;
+        start_error = e.what();
+      } catch (...) {
+        if (registered) {
+          UnregisterRequestLocked(request_id, ctx);
+        }
+        start_failed = true;
+        start_error = "Failed to register request.";
       }
     }
   }

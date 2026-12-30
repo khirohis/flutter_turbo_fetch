@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -137,9 +138,43 @@ TURBO_TEST(
   server.Stop();
 }
 
+TURBO_TEST(FlutterTurboFetchPlugin_NullExecutor_FailsClosedSafely) {
+  FlutterTurboFetchPlugin plugin(std::unique_ptr<TurboHttpExecutor>(nullptr));
+
+  std::atomic<int> callback_count{0};
+  std::string observed_error;
+  TurboHttpRequest req("null-exec-1", "https://example.com/api", "GET");
+  plugin.Execute(req, [&](const TurboHttpResponse& res) {
+    callback_count.fetch_add(1);
+    if (res.error_code() != nullptr) {
+      observed_error = *res.error_code();
+    }
+  });
+  ASSERT_EQ(1, callback_count.load());
+  ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), observed_error);
+
+  observed_error.clear();
+  plugin.Execute(TurboHttpRequest("null-exec-2", "https://example.com/api", "GET"),
+                 [&](const TurboHttpResponse& res) {
+                   callback_count.fetch_add(1);
+                   if (res.error_code() != nullptr) {
+                     observed_error = *res.error_code();
+                   }
+                 });
+  ASSERT_EQ(2, callback_count.load());
+  ASSERT_EQ(std::string(TurboErrorCodes::kUnknown), observed_error);
+
+  // CancelRequest and Shutdown must be safe no-ops without dereferencing nullptr.
+  plugin.CancelRequest("null-exec-1");
+  plugin.Shutdown();
+}
+
 }  // namespace test
 }  // namespace flutter_turbo_fetch
 
 int main() {
+  // Prevent ambient proxy environment variables from hijacking loopback tests.
+  ::setenv("NO_PROXY", "127.0.0.1,localhost,::1", 1);
+  ::setenv("no_proxy", "127.0.0.1,localhost,::1", 1);
   return flutter_turbo_fetch::test::RunAllTests();
 }

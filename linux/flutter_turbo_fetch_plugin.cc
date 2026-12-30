@@ -226,10 +226,17 @@ static void on_execute_request(
                           destroy_async_response_data);
         });
   } catch (const std::exception& e) {
-    const std::string safe_msg = flutter_turbo_fetch::SanitizeUtf8Text(e.what());
-    respond_immediate_error(response_handle,
-                            flutter_turbo_fetch::TurboErrorCodes::kUnknown,
-                            safe_msg.c_str());
+    try {
+      const std::string safe_msg =
+          flutter_turbo_fetch::SanitizeUtf8Text(e.what());
+      respond_immediate_error(response_handle,
+                              flutter_turbo_fetch::TurboErrorCodes::kUnknown,
+                              safe_msg.c_str());
+    } catch (...) {
+      respond_immediate_error(response_handle,
+                              flutter_turbo_fetch::TurboErrorCodes::kUnknown,
+                              "Unexpected native exception.");
+    }
   } catch (...) {
     respond_immediate_error(response_handle,
                             flutter_turbo_fetch::TurboErrorCodes::kUnknown,
@@ -239,10 +246,13 @@ static void on_execute_request(
 
 static FlutterTurboFetchTurboFetchHostApiCancelRequestResponse*
 on_cancel_request(const gchar* request_id, gpointer user_data) {
-  auto* self = FLUTTER_TURBO_FETCH_PLUGIN(user_data);
-  if (self->cpp_plugin != nullptr && request_id != nullptr &&
-      request_id[0] != '\0') {
-    self->cpp_plugin->CancelRequest(request_id);
+  try {
+    auto* self = FLUTTER_TURBO_FETCH_PLUGIN(user_data);
+    if (self->cpp_plugin != nullptr && request_id != nullptr &&
+        request_id[0] != '\0') {
+      self->cpp_plugin->CancelRequest(request_id);
+    }
+  } catch (...) {
   }
   return flutter_turbo_fetch_turbo_fetch_host_api_cancel_request_response_new();
 }
@@ -255,7 +265,10 @@ static const FlutterTurboFetchTurboFetchHostApiVTable g_host_api_vtable = {
 static void flutter_turbo_fetch_plugin_dispose(GObject* object) {
   FlutterTurboFetchPlugin* self = FLUTTER_TURBO_FETCH_PLUGIN(object);
   if (self->cpp_plugin != nullptr) {
-    self->cpp_plugin->Shutdown();
+    try {
+      self->cpp_plugin->Shutdown();
+    } catch (...) {
+    }
     delete self->cpp_plugin;
     self->cpp_plugin = nullptr;
   }
@@ -276,7 +289,11 @@ void flutter_turbo_fetch_plugin_register_with_registrar(
   FlutterTurboFetchPlugin* plugin = FLUTTER_TURBO_FETCH_PLUGIN(
       g_object_new(flutter_turbo_fetch_plugin_get_type(), nullptr));
 
-  plugin->cpp_plugin = new flutter_turbo_fetch::FlutterTurboFetchPlugin();
+  try {
+    plugin->cpp_plugin = new flutter_turbo_fetch::FlutterTurboFetchPlugin();
+  } catch (...) {
+    plugin->cpp_plugin = nullptr;
+  }
 
   FlBinaryMessenger* messenger = fl_plugin_registrar_get_messenger(registrar);
   flutter_turbo_fetch_turbo_fetch_host_api_set_method_handlers(
@@ -290,8 +307,12 @@ void flutter_turbo_fetch_plugin_register_with_registrar(
 extern "C" TurboCurlStatus flutter_turbo_fetch_curl_set_request_configurator(
     TurboCurlRequestConfigurator configurator,
     void* user_data) {
-  return flutter_turbo_fetch::CurlConfiguratorRegistry::SetRequestConfigurator(
-      configurator, user_data);
+  try {
+    return flutter_turbo_fetch::CurlConfiguratorRegistry::
+        SetRequestConfigurator(configurator, user_data);
+  } catch (...) {
+    return kTurboCurlAlreadyInitialized;
+  }
 }
 
 namespace flutter_turbo_fetch {
@@ -323,16 +344,33 @@ void FlutterTurboFetchPlugin::Shutdown() {
 void FlutterTurboFetchPlugin::Execute(
     const TurboHttpRequest& request,
     std::function<void(TurboHttpResponse)> on_result) {
+  if (!executor_) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                  "Executor is not initialized."));
+    }
+    return;
+  }
   executor_->Execute(request, std::move(on_result));
 }
 
 void FlutterTurboFetchPlugin::Execute(
     TurboHttpRequest&& request,
     std::function<void(TurboHttpResponse)> on_result) {
+  if (!executor_) {
+    if (on_result) {
+      on_result(MakeErrorResponse(TurboErrorCodes::kUnknown,
+                                  "Executor is not initialized."));
+    }
+    return;
+  }
   executor_->Execute(std::move(request), std::move(on_result));
 }
 
 void FlutterTurboFetchPlugin::CancelRequest(const std::string& request_id) {
+  if (!executor_) {
+    return;
+  }
   executor_->CancelRequest(request_id);
 }
 
