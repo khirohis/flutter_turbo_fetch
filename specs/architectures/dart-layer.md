@@ -5,17 +5,17 @@
 ## 1. `TurboHttpAdapter`（Dio `HttpClientAdapter`）
 
 - **対応プラットフォーム**: Android / iOS / macOS / Windows / Linux。非対応環境では `fetch()` 時に `UnsupportedError` をスローする（テスト用 `hostApi` 注入時を除く）。
-- **リクエスト変換**: 複数値ヘッダ（`Iterable`）は `', '` 結合、リクエストボディストリームは単一 `Uint8List` へ集約。リダイレクトは `followRedirects` のみ反映（`maxRedirects` 制限は行わない）。
+- **リクエスト変換**: 複数値ヘッダ（`Iterable`）は `', '` 結合、リクエストボディストリームは単一 `Uint8List` へ集約（呼び出し側生成データ前提のため意図的にサイズ上限を設けず、大容量アップロードは `IOHttpClientAdapter` との使い分けを前提とする）。リダイレクトは `followRedirects` のみ反映（`maxRedirects` 制限は行わない）。
 - **レスポンス変換**: `stream` を含む全 `ResponseType` をネイティブ一括受信で処理し（フォールバックなし）、単一チャンクの `ResponseBody` として返却。レスポンスヘッダキーは小文字へ正規化する（ネイティブ層で小文字集約済みのため通常衝突しないが、大文字小文字違いの複数エントリが混在した場合はリスト結合する）。
 - **設定・キャンセル・ライフサイクル**:
-  - `allowBadCertificates`（`@Deprecated`）: ローカル検証用（デフォルト `false`、Android Cronet 非サポート）。全プラットフォームのネイティブクライアントファクトリ整備後に削除予定のため、ネイティブ側のファクトリまたは OS 標準設定（Android Network Security Config 等）への移行を案内する。
+  - `allowBadCertificates`（`@Deprecated`）: ローカル検証用（デフォルト `false`、Android Cronet 非サポート）。全プラットフォームのネイティブクライアントファクトリ／構成フック整備済みにつき削除予定（[`roadmap.md`](../roadmap.md) 6-5）のため、ネイティブ側のファクトリまたは OS 標準設定（Android Network Security Config 等）への移行を案内する。
   - リクエストごとに Isolate 内一意な `requestId`（Isolate プレフィックス＋単調増加カウンタ）を採番し、`cancelFuture` 発火時（送信前・ボディ集約中の既完了含む）に `cancelRequest(requestId)` を呼び出して `DioExceptionType.cancel` を返す。未知・完了済み `requestId` へのキャンセルは no-op。
   - `close({bool force = false})`: 冪等。クローズ後の新規 `fetch()` は `StateError`。`force: false` は実行中リクエストを継続させ、`force: true` で実行中リクエストを即時キャンセルする。
 - **エラーマッピング**: ネイティブ共通 `errorCode`（[`native-layer.md`](native-layer.md)）を `DioExceptionType` へ変換。HTTP 4xx / 5xx は例外とせず Dio の `validateStatus` に委ねる。Pigeon 自体の例外は `unknown`（キャンセル済みなら `cancel`）。`TurboTransformer` 内で発生した例外（JSON デコード失敗・`responseDecoder` 例外・`mapper` 例外・戻り値 `T` の Isolate 転送不可エラー等）はそのまま送出し、Dio 本体の標準処理（`DioExceptionType.unknown` ラップ）に委ねる。
 
 ## 2. `TurboOptions<T>`
 
-- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリ `.json` / `.bytes` / `.plain` を提供する。
+- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリは `.json` / `.bytes` / `.plain` の 3 種のみを提供する（`ResponseType.stream` で `mapper` を併用する場合は汎用 `TurboOptions<T>(responseType: ResponseType.stream, mapper: ...)` を使用し、引数には `ResponseBody` が渡される）。
 - `maxResponseBytes`（未指定時は無制限）を含む設定はリクエスト単位で独立伝達し、並列リクエスト間で干渉させない。
 - 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある（`plain` / `json` で `options.responseDecoder` を指定した場合は常に Main Isolate 実行）。
 
@@ -25,7 +25,7 @@
 
 | `ResponseType` | 一次デコード仕様（既定: `responseDecoder == null`） | 空ボディ（0 byte・既定） | 閾値未満（Main Isolate） | 閾値以上（Worker Isolate） |
 | :--- | :--- | :--- | :--- | :--- |
-| **`stream`** | 消費なし（`ResponseBody` 維持） | そのまま（or `mapper`） | Main で `O(1)`（＋`mapper`） | オフロードしない（常に Main で `O(1)`） |
+| **`stream`** | 消費なし（`ResponseBody` 維持；`mapper` 指定時は `ResponseBody` を直接渡す） | そのまま（or `mapper(ResponseBody)`） | Main で `O(1)`（or `mapper(ResponseBody)`） | オフロードしない（常に Main で `O(1)`、or `mapper(ResponseBody)`） |
 | **`bytes`** | 生バイト配列のゼロコピー取得 | `Uint8List(0)`（or `mapper`） | Main で `O(1)`（＋`mapper`） | `mapper` 未指定時は Main で `O(1)`。指定時のみ Worker で `mapper` 実行 |
 | **`plain`** | UTF-8 固定デコード（`charset` 無視・不正バイト列許容） | `''`（or `mapper('')`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |
 | **`json`**（JSON 系 MIME） | 中間 `String` なしの厳格 UTF-8 固定 → JSON（`charset` 無視） | `null`（or `mapper(null)`） | Main でデコード＋`mapper` | Worker でデコード＋`mapper` を一貫実行 |

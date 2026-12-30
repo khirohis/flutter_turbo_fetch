@@ -1,6 +1,6 @@
 # ベンチマーク・性能検証仕様（`benchmark.md`）
 
-> 実測結果および各 OS の再現手順は [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/)（Android ランブックは `.agents/skills/android-benchmark/SKILL.md`）を参照。
+> 実測結果および各 OS の再現手順は [`docs/benchmark-results.md`](../../docs/benchmark-results.md) および [`docs/benchmarks/`](../../docs/benchmarks/) を参照。
 
 ## 1. 比較プリセットとシナリオ（10 周スイープ）
 
@@ -23,7 +23,7 @@
 - **分割パイプライン厳密プロトコル（公式標準）**: 全方式で `ResponseType.bytes` により **Net Time**（`fetch()` 開始〜全本文バイト受領）と **Parse Time**（`transformResponse` 開始〜デコード・マッピング完了、セマフォ待ち含む）を厳密分離する。**ウォームアップ 1 試行 ＋ 本測定 10 試行（N=10）** をラウンドロビン順で実行し、モックサーバー（`example/server/`）の独立イベントログと 1 リクエスト単位で監査する（Android `OkHttp3`/`Cronet`・iOS・Windows・Linux 採用済み、macOS 未実施）。
 - **通常パイプライン（補助）**: `example/` GUI 通常スイート・`integration_test` による `ResponseType.json` 補助計測（ストリーミング型では Parse Time に通信時間が混入する）。
 - **Profile フレーム実測モード（補助）**: Profile ビルド＋`BENCHMARK_FRAME_METRICS=true` 指定時のみ、アニメーション稼働下で `FrameTiming`（16.67ms 超の `jank_frames` と `max_frame_ms`、0 フレーム時は `N/A`）および `Timeline` を採取する。Release / Debug での誤指定は起動時に拒否し、`export_benchmark.py` も `--allow-profile` 明示時のみ `mode == "profile"` を受理する（公式 Release 計測への混入防止）。
-- **収集メトリクス**: Total Wall Time (ms)、Net Time / Parse Time (Avg / P50 / P95, ms)、Jank Frames（16.67ms 超、Release では N/A・Profile フレーム実測モードで採取）、Max Frame Duration (ms)、Peak RSS / Delta (MiB)。
+- **収集メトリクス・集計粒度と位置づけ**: Total Wall Time (ms)、Net Time / Parse Time（1 試行内の全リクエスト［90〜100 req］に対する Avg / P50 / P95, ms を算出し、N=10 試行間は中央値・平均・標本標準偏差等で要約）、Jank Frames（16.67ms 超、Release では N/A・Profile フレーム実測モードで採取）、Max Frame Duration (ms)、Peak RSS / Delta (MiB)。各計測値は同一セッション・同一環境内での相対比較（参考値）として位置づけ、異なる端末・ネットワーク条件間の絶対ランキングには用いない。
 - **証跡契約**: 構造化ログプレフィックスは `TURBO_BENCHMARK `（後方互換で `IOS_BENCHMARK ` も受理）、一時ファイルは `turbo-benchmark.jsonl` / `turbo-benchmark-diagnostic.txt`、`session_start` に `platform` / `engine` メタデータを含める。デスクトップ自動実行時は `session_complete` / `session_failed` 出力を検知して停止する。
 
 ## 3. 実行前提・安全性・プラットフォーム別構成

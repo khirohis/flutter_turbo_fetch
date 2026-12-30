@@ -11,7 +11,8 @@
 1. `fvm flutter test`: 全テスト合格
 2. `fvm dart analyze`: 警告・エラー 0 件
 3. ネイティブ層変更時: [`testing-policy.md`](testing-policy.md) に従い該当プラットフォームのネイティブ単体テスト全件合格
-4. 公開契約変更時（公開 API・既定値・エラー分類・制約・対応プラットフォーム）: 対応する `README.md` および `docs/` への反映漏れがないことを確認
+4. 仕様・契約変更時（[`AGENTS.md`](../../AGENTS.md) のドキュメント先行サイクル準拠）: 対応する `specs/architectures/*.md`（ネイティブ層変更時は [`native-layer.md`](../architectures/native-layer.md) §6 差分サマリー含む）への追随漏れがないことを確認
+5. 公開契約変更時（公開 API・既定値・エラー分類・制約・対応プラットフォーム）: 対応する `README.md` および `docs/` への反映漏れがないことを確認
 
 ## 3. リリース運用（`pub.dev` 公開）
 
