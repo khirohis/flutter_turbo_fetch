@@ -589,6 +589,40 @@ final class TurboSessionManagerTest: XCTestCase {
       delegate.taskTimerSnapshot(for: task)
     )
 
+    // Following a 308 redirect where CFNetwork omits httpBody on newRequest still preserves
+    // body-send timers based on 307/308 status code and prior hop's request body.
+    let status308Response = HTTPURLResponse(
+      url: redirectUrl,
+      statusCode: 308,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Location": "https://example.com/hop308"]
+    )!
+    let hop308Url = URL(string: "https://example.com/hop308")!
+    let exp308 = expectation(description: "308 redirect callback without explicit httpBody")
+    var hop308Req = URLRequest(url: hop308Url)
+    hop308Req.httpMethod = "POST"
+    // Intentionally leave hop308Req.httpBody == nil to verify status-based body preservation.
+    delegate.urlSession(
+      session,
+      task: task,
+      willPerformHTTPRedirection: status308Response,
+      newRequest: hop308Req
+    ) { nextRequest in
+      XCTAssertEqual(hop308Url, nextRequest?.url)
+      exp308.fulfill()
+    }
+    wait(for: [exp308], timeout: 1.0)
+
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: false,
+        hasConnectTimer: true,
+        hasSendTimer: true,
+        hasReceiveTimer: false
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+
     // Following a 302 redirect without a request body re-arms connect and receive timers for the new hop.
     let getRedirectResponse = HTTPURLResponse(
       url: redirectUrl,
@@ -1483,13 +1517,14 @@ final class TurboSessionManagerTest: XCTestCase {
       XCTAssertEqual(.success, waitersReady.wait(timeout: .now() + 5.0))
     }
 
-    // Wait briefly via queue barrier so waiters enter acquireSession before releasing the single-flight attempt.
-    let barrierExp = expectation(description: "Release single-flight failure")
+    // All waiter workers have signaled readiness; yield briefly so they enter acquireSession before
+    // releasing the single-flight owner.
+    let releaseExp = expectation(description: "Unblock single-flight owner")
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
       releaseConfigure.signal()
-      barrierExp.fulfill()
+      releaseExp.fulfill()
     }
-    wait(for: [barrierExp], timeout: 5.0)
+    wait(for: [releaseExp], timeout: 5.0)
     XCTAssertEqual(.success, group.wait(timeout: .now() + 5.0))
 
     XCTAssertEqual(

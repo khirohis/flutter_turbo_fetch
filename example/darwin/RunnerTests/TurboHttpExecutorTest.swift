@@ -191,6 +191,45 @@ final class TurboHttpExecutorTest: XCTestCase {
         request: createRequest(connectTimeoutMs: nil, sendTimeoutMs: 3000)
       ).code
     )
+
+    // 5. OS NSURLErrorTimedOut after connection established must NOT misclassify as connectionTimeout
+    let establishedGetSnapshot = TurboTaskContextSnapshot(
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false,
+      isBodySendCompleted: true,
+      timedOutErrorCode: nil,
+      timedOutTimeoutMs: nil,
+      didEstablishConnection: true
+    )
+    XCTAssertEqual(
+      "receiveTimeout",
+      TurboUrlSessionHelpers.classifyError(
+        nsTimedOut,
+        task: nil,
+        context: establishedGetSnapshot,
+        request: createRequest(connectTimeoutMs: 3000, receiveTimeoutMs: 5000, sendTimeoutMs: nil)
+      ).code
+    )
+
+    let establishedSendingSnapshot = TurboTaskContextSnapshot(
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: true,
+      isBodySendCompleted: false,
+      timedOutErrorCode: nil,
+      timedOutTimeoutMs: nil,
+      didEstablishConnection: true
+    )
+    XCTAssertEqual(
+      "sendTimeout",
+      TurboUrlSessionHelpers.classifyError(
+        nsTimedOut,
+        task: nil,
+        context: establishedSendingSnapshot,
+        request: createRequest(connectTimeoutMs: 3000, receiveTimeoutMs: 5000, sendTimeoutMs: 2000)
+      ).code
+    )
   }
 
   func testClassifyError_classifiesCertificateAndConnectionErrors() {
@@ -722,6 +761,22 @@ final class TurboHttpExecutorTest: XCTestCase {
     XCTAssertEqual("maxResponseBytesExceeded", oneByteAtZero.errorCode)
     XCTAssertTrue(oneByteAtZero.errorMessage?.contains("0") ?? false)
     XCTAssertTrue(oneByteAtZero.errorMessage?.contains("1") ?? false)
+
+    // 7. Unbounded (maxResponseBytes == nil) with huge declared Content-Length (64MiB) and small body succeeds
+    let hugeDeclaredRes = HTTPURLResponse(
+      url: url,
+      statusCode: 200,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Content-Length": "67108864"]
+    )!
+    let unboundedBuilt = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: hugeDeclaredRes,
+      data: Data("small".utf8),
+      requestMethod: "GET",
+      maxResponseBytes: nil
+    )
+    XCTAssertNil(unboundedBuilt.errorCode)
+    XCTAssertEqual(Data("small".utf8), unboundedBuilt.body?.data)
   }
 
   func testExecute_invalidUrl_returnsConnectionError() {
@@ -1640,6 +1695,7 @@ final class TurboHttpExecutorTest: XCTestCase {
 
     wait(for: [callbackEntered], timeout: 5.0)
 
+    let shutdownThreadsReady = DispatchSemaphore(value: 0)
     let shutdown1Returned = expectation(description: "External shutdown 1 returned")
     let shutdown2Returned = expectation(description: "External shutdown 2 returned")
     let lock = NSLock()
@@ -1648,6 +1704,7 @@ final class TurboHttpExecutorTest: XCTestCase {
     var shutdown2ObservedExit = false
 
     DispatchQueue.global().async {
+      shutdownThreadsReady.signal()
       executor.shutdown()
       lock.lock()
       shutdown1ObservedExit = callbackHasExited
@@ -1655,6 +1712,7 @@ final class TurboHttpExecutorTest: XCTestCase {
       shutdown1Returned.fulfill()
     }
     DispatchQueue.global().async {
+      shutdownThreadsReady.signal()
       executor.shutdown()
       lock.lock()
       shutdown2ObservedExit = callbackHasExited
@@ -1662,7 +1720,10 @@ final class TurboHttpExecutorTest: XCTestCase {
       shutdown2Returned.fulfill()
     }
 
-    // Release callback after both external shutdown calls have had a chance to enter wait.
+    // Confirm both external threads have started before releasing the in-flight callback.
+    XCTAssertEqual(.success, shutdownThreadsReady.wait(timeout: .now() + 5.0))
+    XCTAssertEqual(.success, shutdownThreadsReady.wait(timeout: .now() + 5.0))
+
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
       lock.lock()
       callbackHasExited = true
@@ -2255,6 +2316,126 @@ final class TurboHttpExecutorTest: XCTestCase {
     allowDeliver2.signal()
     wait(for: [completed2], timeout: 5.0)
     XCTAssertEqual("connectionTimeout", response2?.errorCode)
+
+    // 3. After cancelRequest, even if protocol delivers a late 200 OK normal response, result must be cancel.
+    let started3 = expectation(description: "Late 200 after cancel started")
+    let allowDeliver3 = DispatchSemaphore(value: 0)
+    let completed3 = expectation(description: "Late 200 after cancel completed")
+    ScriptedURLProtocol.setScript { proto, request in
+      started3.fulfill()
+      _ = allowDeliver3.wait(timeout: .now() + 5.0)
+      let ok = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      proto.client?.urlProtocol(proto, didReceive: ok, cacheStoragePolicy: .notAllowed)
+      proto.client?.urlProtocol(proto, didLoad: Data("late-ok".utf8))
+      proto.client?.urlProtocolDidFinishLoading(proto)
+    }
+    defer { allowDeliver3.signal() }
+
+    var response3: TurboHttpResponse?
+    executor.execute(request: createRequest(requestId: "cancel-beats-late-200")) { res in
+      response3 = res
+      completed3.fulfill()
+    }
+    wait(for: [started3], timeout: 5.0)
+    executor.cancel(requestId: "cancel-beats-late-200")
+    allowDeliver3.signal()
+    wait(for: [completed3], timeout: 5.0)
+    XCTAssertEqual("cancel", response3?.errorCode)
+
+    // 4. After phase timer fires, even if protocol delivers a late 200 OK normal response, timeout must win.
+    let started4 = expectation(description: "Late 200 after timeout started")
+    let allowDeliver4 = DispatchSemaphore(value: 0)
+    let completed4 = expectation(description: "Late 200 after timeout completed")
+    ScriptedURLProtocol.setScript { proto, request in
+      started4.fulfill()
+      _ = allowDeliver4.wait(timeout: .now() + 5.0)
+      let ok = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      proto.client?.urlProtocol(proto, didReceive: ok, cacheStoragePolicy: .notAllowed)
+      proto.client?.urlProtocol(proto, didLoad: Data("late-ok".utf8))
+      proto.client?.urlProtocolDidFinishLoading(proto)
+    }
+    defer { allowDeliver4.signal() }
+
+    var response4: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "timer-beats-late-200",
+        connectTimeoutMs: 1_300,
+        receiveTimeoutMs: 5_000,
+        sendTimeoutMs: nil
+      )
+    ) { res in
+      response4 = res
+      completed4.fulfill()
+    }
+    wait(for: [started4], timeout: 5.0)
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_300))
+    allowDeliver4.signal()
+    wait(for: [completed4], timeout: 5.0)
+    XCTAssertEqual("connectionTimeout", response4?.errorCode)
+  }
+
+  func testExecute_cancelWhileInFailingSessionFactoryConfigure_prioritizesCancelOverUnknown() throws {
+    enum ConfigureBoom: Error {
+      case boom
+    }
+
+    let enteredConfigure = expectation(description: "Entered failing configure(_:)")
+    let releaseConfigure = DispatchSemaphore(value: 0)
+    let resultReceived = expectation(description: "Cancelled failing configure completed")
+
+    final class GatedFailingFactory: TurboURLSessionFactory {
+      let entered: XCTestExpectation
+      let release: DispatchSemaphore
+
+      init(entered: XCTestExpectation, release: DispatchSemaphore) {
+        self.entered = entered
+        self.release = release
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) throws {
+        entered.fulfill()
+        _ = release.wait(timeout: .now() + 5.0)
+        throw ConfigureBoom.boom
+      }
+    }
+
+    let manager = TurboSessionManager()
+    try manager.setSessionFactory(GatedFailingFactory(entered: enteredConfigure, release: releaseConfigure))
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer {
+      releaseConfigure.signal()
+      executor.shutdown()
+    }
+
+    var capturedResponse: TurboHttpResponse?
+    let req = createRequest(requestId: "cancel-vs-configure-throw")
+    DispatchQueue.global().async {
+      executor.execute(request: req) { response in
+        capturedResponse = response
+        resultReceived.fulfill()
+      }
+    }
+
+    wait(for: [enteredConfigure], timeout: 5.0)
+    executor.cancel(requestId: "cancel-vs-configure-throw")
+    releaseConfigure.signal()
+
+    wait(for: [resultReceived], timeout: 5.0)
+    XCTAssertEqual("cancel", capturedResponse?.errorCode)
+    XCTAssertFalse(manager.isInitialized)
+    XCTAssertEqual(0, executor.activeTaskCount)
   }
 
   func testExecute_cancelWhileInSessionFactoryConfigure_doesNotStartTaskAndReturnsCancel() throws {

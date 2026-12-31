@@ -170,8 +170,7 @@ internal struct TurboTaskTimerSnapshot: Equatable {
 }
 
 /// Thread-safe per-task execution context tracking redirect policy, certificate trust,
-/// body send progress, per-hop baseline & phase-specific timeout timers, cancellation state,
-/// and guaranteed one-shot completion.
+/// body send progress, per-hop baseline & phase-specific timeout timers, and cancellation state.
 ///
 /// Lock discipline: `lock` protects only in-memory fields and is NEVER held across
 /// `timerScheduler.schedule`, `TurboTimerHandle.cancel`, `URLSessionTask` property reads, or `task.cancel`.
@@ -204,8 +203,6 @@ internal final class TurboTaskContext {
   private let lock = TurboUnfairLock()
 
   private weak var attachedTask: URLSessionDataTask?
-  private var onResult: ((TurboHttpResponse) -> Void)?
-  private var hasCompletedCallback = false
 
   private var currentHopHasRequestBody: Bool
   private var isBodySendCompleted: Bool
@@ -233,8 +230,7 @@ internal final class TurboTaskContext {
     sendTimeoutMs: Int64? = nil,
     receiveTimeoutMs: Int64? = nil,
     timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared,
-    taskProgressProvider: @escaping (URLSessionTask) -> TurboTaskProgress = TurboTaskProgress.read(from:),
-    onResult: ((TurboHttpResponse) -> Void)? = nil
+    taskProgressProvider: @escaping (URLSessionTask) -> TurboTaskProgress = TurboTaskProgress.read(from:)
   ) {
     self.followRedirects = followRedirects
     self.allowBadCertificates = allowBadCertificates
@@ -245,7 +241,6 @@ internal final class TurboTaskContext {
     self.receiveTimeoutMs = receiveTimeoutMs
     self.timerScheduler = timerScheduler
     self.taskProgressProvider = taskProgressProvider
-    self.onResult = onResult
     self.isBodySendCompleted = !hasRequestBody
   }
 
@@ -270,18 +265,6 @@ internal final class TurboTaskContext {
       return detachAllTimersLocked()
     }
     cancelTimers(detached)
-  }
-
-  /// Invokes the registered `onResult` callback at most once and immediately releases its reference.
-  func finishOnce(_ response: TurboHttpResponse) {
-    let callback: ((TurboHttpResponse) -> Void)? = lock.withLock {
-      if hasCompletedCallback { return nil }
-      hasCompletedCallback = true
-      let pending = onResult
-      onResult = nil
-      return pending
-    }
-    callback?(response)
   }
 
   /// Arms phase timers for the current hop outside `lock`. Safe to call after registering the context;
@@ -351,23 +334,26 @@ internal final class TurboTaskContext {
   func handleRedirectReceived(
     for task: URLSessionTask,
     following: Bool = false,
-    newRequest: URLRequest? = nil
+    newRequest: URLRequest? = nil,
+    redirectStatusCode: Int? = nil
   ) {
     let progress = taskProgressProvider(task)
 
     if following {
-      let nextHasBody: Bool
+      let requestCarriesBody: Bool
       if let req = newRequest {
-        nextHasBody = !(req.httpBody?.isEmpty ?? true) || (req.httpBodyStream != nil)
+        requestCarriesBody = !(req.httpBody?.isEmpty ?? true) || (req.httpBodyStream != nil)
       } else {
-        nextHasBody = false
+        requestCarriesBody = false
       }
+      let preservesBodyByStatus = (redirectStatusCode == 307 || redirectStatusCode == 308)
 
       var detached: DetachedTimers = (nil, nil, nil)
       var shouldRearm = false
 
       lock.withLock {
         guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return }
+        let nextHasBody = requestCarriesBody || (preservesBodyByStatus && currentHopHasRequestBody)
         detached = detachAllTimersLocked()
         hopBaselineBytesSent = progress.bytesSent
         hopBaselineBytesReceived = progress.bytesReceived

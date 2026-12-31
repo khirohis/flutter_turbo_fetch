@@ -602,8 +602,8 @@ internal enum TurboUrlSessionHelpers {
   }
 
   private static func isHttpOrHttpsScheme(_ scheme: String) -> Bool {
-    return scheme.caseInsensitiveCompare("http") == .orderedSame
-      || scheme.caseInsensitiveCompare("https") == .orderedSame
+    let lower = asciiLowercased(scheme)
+    return lower == "http" || lower == "https"
   }
 
   @inline(__always)

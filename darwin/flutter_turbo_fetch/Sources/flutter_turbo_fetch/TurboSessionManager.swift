@@ -249,8 +249,10 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
     task: URLSessionTask,
     context: TurboTaskContext
   ) {
+    guard !context.isCancelledOrFinished else { return }
     let taskKey = ObjectIdentifier(task)
     lock.withLock {
+      guard !context.isCancelledOrFinished else { return }
       contextsByTaskKey[taskKey] = context
     }
   }
@@ -324,7 +326,12 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
 
     let shouldFollow =
       taskContext.followRedirects && TurboUrlSessionHelpers.isAllowedRedirectScheme(request.url)
-    taskContext.handleRedirectReceived(for: task, following: shouldFollow, newRequest: request)
+    taskContext.handleRedirectReceived(
+      for: task,
+      following: shouldFollow,
+      newRequest: request,
+      redirectStatusCode: response.statusCode
+    )
     completionHandler(shouldFollow ? request : nil)
   }
 

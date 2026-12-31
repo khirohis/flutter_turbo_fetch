@@ -381,14 +381,15 @@ internal class TurboHttpExecutor {
     }
 
     taskContext.attachTask(task)
+    sessionManager.registerTask(task: task, context: taskContext)
     guard tracked.attach(task: task, context: taskContext) else {
+      sessionManager.removeTask(for: task)
       taskContext.markCancelled()
       task.cancel()
       finishOnce(TurboHttpResponse(errorCode: "cancel", errorMessage: "Request was cancelled."))
       return
     }
 
-    sessionManager.registerTask(task: task, context: taskContext)
     taskContext.startTimers(for: task)
     task.resume()
   }
