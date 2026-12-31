@@ -15,9 +15,9 @@
 
 ## 2. `TurboOptions<T>`
 
-- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全ファクトリは `.json` / `.bytes` / `.plain` の 3 種のみを提供する（`ResponseType.stream` で `mapper` を併用する場合は汎用 `TurboOptions<T>(responseType: ResponseType.stream, mapper: ...)` を使用し、引数には `ResponseBody` が渡される）。
+- `responseType`（既定 `ResponseType.json`）で一次デコード形式を決め、`mapper`（`T Function(dynamic)`）で任意型 `T` へ後処理変換する。型安全コンストラクタは `.json` / `.bytes` / `.plain` の 3 種のみを提供する（`ResponseType.stream` で `mapper` を併用する場合は汎用 `TurboOptions<T>(responseType: ResponseType.stream, mapper: ...)` を使用し、引数には `ResponseBody` が渡される）。
 - `maxResponseBytes`（未指定時は無制限）を含む設定はリクエスト単位で独立伝達し、並列リクエスト間で干渉させない。
-- 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある（`plain` / `json` で `options.responseDecoder` を指定した場合は常に Main Isolate 実行）。
+- 閾値以上のレスポンスでは `mapper` が Worker Isolate で実行されるため、`mapper` 関数・クロージャおよび戻り値 `T` ともに Isolate 転送可能である必要がある（`ResponseType.stream`・空ボディ、および `plain` / `json` で `options.responseDecoder` を指定した場合は常に Main Isolate 実行）。
 
 ## 3. `TurboTransformer`（Dio `BackgroundTransformer` 拡張）
 

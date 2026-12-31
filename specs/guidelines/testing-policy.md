@@ -19,8 +19,8 @@
 | **統合 (E2E)** | `example/integration_test/` | 実通信環境でのプラットフォームチャネル結合動作・ベンチマーク基盤確認 |
 | **監査ツール** | `tool/benchmark/test_export_benchmark.py` | 合成 JSONL によるログ整合性・プレフィックス互換・CSV 集計検証 |
 
-- **実行主体**: Darwin は GitHub Actions（[`.github/workflows/verify-darwin.yml`](../../.github/workflows/verify-darwin.yml)）で CI 自動検証し、Dart・Android・Windows・Linux・統合テスト・監査ツールはローカル環境での実行を前提とする。
-- **補助スイートの実行タイミング**: 統合テスト（E2E）はプラグイン通信経路・ネイティブ層変更時やリリース前の実機／ローカル結合確認で実行し、監査ツールテスト（`tool/benchmark/test_export_benchmark.py`）は `tool/benchmark/` 変更時に実行する。
+- **実行主体**: Darwin は GitHub Actions（[`.github/workflows/verify-darwin.yml`](../../.github/workflows/verify-darwin.yml)、`workflow_dispatch` 手動実行）の CI で検証し、Dart・Android・Windows・Linux・統合テスト・監査ツールはローカル環境での実行を前提とする。
+- **補助スイートの実行タイミング**: 統合テスト（E2E）はプラグイン通信経路・ネイティブ層変更時やリリース前の実機／ローカル結合確認で実行し、監査ツールテスト（`tool/benchmark/test_export_benchmark.py`）および `example/test/` は `tool/benchmark/` や `example/` ベンチマーク基盤変更時に実行する。
 
 ### Darwin Xcode 構成の不変条件（Why）
 

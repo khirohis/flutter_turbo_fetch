@@ -42,7 +42,7 @@
 - **リクエストヘッダ**:
   - `null` キーまたは `null` 値のエントリはスキップ。
   - ヘッダ名: 非空、RFC 9110 `tchar` のみ許容（`:` や区切り文字禁止）。
-  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否；RFC 9110 `obs-text` より厳格であり、公開 `docs/` へ明記済み）。
+  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否；RFC 9110 `obs-text` より厳格であり、公開 `docs/` へ明記）。
   - 大小違い重複キーは統合せず各エントリを OS へ渡す。空値ヘッダ（`""`）は削除扱いせず空値として送信する。特殊ヘッダ（`Host` / `Content-Length` / `Transfer-Encoding` / `Connection` 等）の独自禁止リストは持たず OS 標準クライアントへ委譲する。
 - **`GET` / `HEAD` ボディ**: 空ボディ（`null` または 0 バイト）は許容し、**1 バイト以上の非空ボディは全 OS で事前検証により `connectionError` 拒否**する（Dart `IOHttpClientAdapter` との差分は公開 `docs/` へ明記）。
 

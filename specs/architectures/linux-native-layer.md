@@ -7,10 +7,10 @@
 - **公開 C API（`include/flutter_turbo_fetch/flutter_turbo_fetch_plugin.h`）**:
   - 既存の `flutter_turbo_fetch_plugin_register_with_registrar` に加え、`<curl/curl.h>` ヘッダ非露出の単一 C API を提供する（libcurl は CMake `PUBLIC` 公開、`TurboCurlHandle` は `CURL*` と同一型の `void*` エイリアス、`CURLM*` は単一イベントループ専有不変条件保護のため非露出）。
   - `flutter_turbo_fetch_curl_set_request_configurator(TurboCurlRequestConfigurator, void*)`: 送信前 easy handle（`TurboCurlHandle`）と読み取り専用 `TurboCurlRequestInfo`（`struct_size`［将来の構造体拡張に対する互換性確認用］, `url`, `host`, `port`［既定ポート `80`/`443` 補完済みの実効ポート］, `is_https`, `method`, `path_and_query`；コールバック呼び出し中のみ有効な null 終端 UTF-8 ビュー、`host` は IPv6 リテラル時ブラケット付き、`url` は `#fragment` 除去済み、`path_and_query` は `#fragment` 除去済みかつパス空時は先頭 `"/"` 補完、`method` は大文字正規化済み）をインプレース構成する。
-  - **公開ヘッダへ明記すべきホスト契約**:
+  - **ホスト契約（公開ヘッダ明記）**:
     - `void* user_data` はプロセス寿命で有効に保持すること（初回マルチハンドル初期化の開始前であれば、別値への上書きまたは `(NULL, NULL)` リセット後に旧 `user_data` を解放可能；初回初期化成功後は解除不可）。
     - 単一イベントループスレッド上で同期実行されるため、ブロッキング I/O や長時間待機を行わないこと（全並行リクエスト停止の原因）。複数インスタンス並行実行を想定しスレッドセーフ実装とし、`easy_handle` のコールバック外保持・破棄・リセットおよび C++ 例外送出を禁止する。
-    - easy handle はプールで `curl_easy_reset` のうえ再利用されるため、リクエストごとに必要な設定を行うこと（per-request teardown フック非提供；`curl_easy_reset` は接続キャッシュや Cookie エンジン等のライブ状態を保持するため、ステートレス既定を変更する設定はホスト責務）。プラグインがフック後に再強制するオプション境界（§2）を公開ヘッダに明記する。
+    - easy handle はプールで `curl_easy_reset` のうえ再利用されるため、リクエストごとに必要な設定を行うこと（per-request teardown フック非提供；`curl_easy_reset` は接続キャッシュや Cookie エンジン等のライブ状態を保持するため、ステートレス既定を変更する設定はホスト責務）。プラグインがフック後に再強制するオプション境界（§2）も公開ヘッダへ明記している。
   - **固有ステータス契約（`TurboCurlStatus`）**: `configurator == NULL && user_data != NULL` は常に `kTurboCurlInvalidArgument`。未生成時は `kTurboCurlOk`、初回マルチハンドル生成中および生成成功後は `kTurboCurlAlreadyInitialized` を返す（初回生成が失敗した場合は未ロック状態へ戻り再登録可能）。登録設定自体はプロセス寿命で維持する。
 - **共有接続・セッション管理（`TurboSessionManager`）**:
   - `curl_global_init(CURL_GLOBAL_ALL)` は初回マルチハンドル生成時（`AcquireMultiHandle`）にプロセス寿命で最大 1 回のみスレッドセーフに遅延実行する（`AcquireMultiHandle` は単一イベントループスレッド上で開始前キャンセル・シャットダウン未到達を確認した初回リクエストから逐次呼び出されるため、同一インスタンス内で複数スレッドの同時初期化競合や失敗共有は発生しない。生成失敗時は未ロックのまま後続リクエストから再試行可能とする）。マルチスレッド未定義動作およびホスト競合防止のため、破棄時に `curl_global_cleanup()` は呼び出さない。
