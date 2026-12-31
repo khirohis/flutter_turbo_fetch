@@ -30,8 +30,9 @@ This document provides architectural highlights, JSON usage examples, configurat
 - **Charset handling (default)**: When `responseDecoder` is `null`, `plain` and `json` always decode as UTF-8 and ignore any `charset` parameter in `Content-Type`. Provide a custom `responseDecoder` (or `TurboOptions.bytes(mapper: ...)`) for non-UTF-8 encodings.
 - **Empty string from custom `responseDecoder` on JSON**: When `ResponseType.json` has a JSON MIME `Content-Type` and a custom `responseDecoder` returns `''`, `TurboTransformer` normalizes the result to `null` (consistent with 0-byte JSON responses), whereas standard Dio returns `''`.
 - **Redirects**: `TurboHttpAdapter` forwards `followRedirects` (`true`/`false`), while `maxRedirects` and cross-origin `Authorization` header forwarding remain governed by each platform's native HTTP client defaults. Note that Windows `WinHTTP` does not automatically strip `Authorization` headers across cross-origin redirects; disable `followRedirects` and handle redirects explicitly when sending credentials to endpoints that may redirect cross-origin.
-- **`GET` / `HEAD` request bodies**: Empty bodies (`null` or 0 bytes) are allowed, while non-empty bodies (`>= 1` byte) on `GET` / `HEAD` are rejected pre-flight with `DioExceptionType.connectionError` (unlike `IOHttpClientAdapter`, native mobile clients cannot transmit `GET`/`HEAD` bodies and payloads are never silently dropped; currently enforced on Android, Windows, and Linux, with iOS/macOS alignment in progress).
-- **URL `userinfo` credentials**: Initial request URLs containing `userinfo` (`user:pass@host`) are rejected pre-flight with `DioExceptionType.connectionError` (currently enforced on Android, Windows, and Linux, with iOS/macOS alignment in progress); send credentials via the `Authorization` header instead. `userinfo` in redirect `Location` targets is delegated to each platform's native client defaults (except Android `Cronet`, which rejects it with `DioExceptionType.connectionError`).
+- **`GET` / `HEAD` request bodies**: Empty bodies (`null` or 0 bytes) are allowed, while non-empty bodies (`>= 1` byte) on `GET` / `HEAD` are rejected pre-flight with `DioExceptionType.connectionError` (unlike `IOHttpClientAdapter`, native mobile clients cannot transmit `GET`/`HEAD` bodies and payloads are never silently dropped).
+- **URL `userinfo` credentials**: Initial request URLs containing `userinfo` (`user:pass@host`) are rejected pre-flight with `DioExceptionType.connectionError`; send credentials via the `Authorization` header instead. `userinfo` in redirect `Location` targets is delegated to each platform's native client defaults (except Android `Cronet`, which rejects it with `DioExceptionType.connectionError`).
+- **Request header validation**: Request header names must contain only RFC 9110 `tchar` characters, and header values must contain only printable ASCII (`0x20..0x7E`) and HTAB (`0x09`). Unlike RFC 9110 `obs-text` or lenient `IOHttpClientAdapter` handling, non-ASCII header values (`>= 0x80`) and control characters are rejected pre-flight across all platforms with `DioExceptionType.connectionError`.
 - **Streaming**: `ResponseType.stream` buffers the full response natively before returning a single-chunk `ResponseBody`.
 
 ### 1.2 Threshold-Based Offloading (Default 24KiB)
@@ -112,7 +113,7 @@ final UserModel user = response.data!;
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `mapper` | `T Function(dynamic)?` | `null` | Optional post-processing callback applied after primary decoding (runs inside the Worker Isolate when offloaded, or synchronously on the Main Isolate for smaller/empty bodies). Use typed factories `TurboOptions.json`, `TurboOptions.bytes`, or `TurboOptions.plain` to bind `responseType` and statically type the callback input (`dynamic`, `Uint8List`, `String`). |
-| `maxResponseBytes` | `int?` | `null` (unlimited) | Defensive upper bound on buffered response bytes enforced in the native layer. Exceeding this limit aborts the request early and throws `DioException` with `DioExceptionType.unknown`. |
+| `maxResponseBytes` | `int?` | `null` (unlimited) | Defensive upper bound on buffered response bytes enforced in two stages in the native layer (aborting mid-stream on Android, Windows, and Linux; validating post-completion on iOS/macOS; negative values clamp to `0`). Exceeding this limit throws `DioException` with `DioExceptionType.unknown`. |
 
 ### 3.3 Tuning for High-End Devices (Apple Silicon / Flagship Android)
 
@@ -152,8 +153,10 @@ class TurboOptions<T> extends Options {
     };
   }
 
-  factory TurboOptions.json({required T Function(dynamic json) mapper, /* ... */}) =>
-      TurboOptions<T>(mapper: mapper, responseType: ResponseType.json, /* ... */);
+  TurboOptions.json({required T Function(dynamic json) mapper, /* ... */})
+      : super(responseType: ResponseType.json) {
+    /* attaches mapper & maxResponseBytes to extra */
+  }
 
   // Similarly: TurboOptions.bytes (Uint8List -> T) and TurboOptions.plain (String -> T)
 }
