@@ -23,15 +23,15 @@
 - **ライフサイクル・シャットダウン完了待機・重複 `requestId`**:
   - `sharedDarwinSource: true` 単一ソースで iOS / macOS 差分を吸収する。完了コールバックのメインスレッドディスパッチはプラグイン生存に依存させない（デタッチ直前の脱落防止）。
   - `TurboHttpExecutor` は不可逆ステートマシン（`Active → ShuttingDown → Shutdown`）とし、外部スレッドからの並行 `shutdown()` は進行中リクエストの完了（完了コールバック実行終了含む）を待機してから復帰する。完了コールバック（`onResult`）または `configure(_:)` からの直接再入 `shutdown()` 時に限り、スレッド識別により自スレッド待機をスキップし停止要求・全キャンセルのみ行って復帰する（デッドロック回避）。
-  - 開始前評価順（シャットダウン判定 → 事前検証 → アクティブ登録 → 開始前キャンセル確認 → セッション生成／フック）および重複 `requestId` の全件追跡・全件キャンセル・参照一致除去は [`native-layer.md`](native-layer.md) §2.2・§2.3 に従う。
+  - 開始前評価順および重複 `requestId` 管理は [`native-layer.md`](native-layer.md) §2.2・§2.3 に従う。
 - **事前検証・事後 2 段階検証・サニタイズ・`statusMessage`**:
-  - `URLComponents` 依存の抜け穴（前後空白メソッド、非 ASCII ホスト、不正／代替 IPv4、不正 IPv6、`userinfo`、非 ASCII ヘッダ値、`GET`/`HEAD` 非空ボディ黙殺等）を排し、[`native-layer.md`](native-layer.md) §2.3 準拠の厳密事前検証を行う（`#fragment` 除去、`userinfo` 含む生 URL のエラー文非出力）。
-  - 一括完了型タスク（`URLSessionDataDelegate` 非採用）により CFNetwork 層でチャンク結合を完結させた後、完了時に 2 段階で `maxResponseBytes` を検証する（受信途中のメモリ上限防御が必要な場合はサーバー側制限または標準ストリーミングアダプタを併用）。第 1 段は `HTTPURLResponse.allHeaderFields` から大小無視で取得した `Content-Length` を厳密 ASCII 十進数パースし（重複・カンマ区切り・負値・非数値・オーバーフローは第 1 段スキップ→第 2 段実データ量強制）、除外対象は `HEAD` / `1xx` / `204` / `304` / `401` / `407` とする（最終応答の `401`/`407` 実ボディは第 2 段で上限防御；透過展開後も元ヘッダが残存する場合は宣言値で第 1 段判定）。
+  - `URLComponents` 依存の抜け穴（前後空白メソッド・非 ASCII ホスト・代替 IPv4・`userinfo`・非 ASCII ヘッダ値・`GET`/`HEAD` 非空ボディ黙殺等）を排し、[`native-layer.md`](native-layer.md) §2.3 準拠の厳密事前検証を行う。
+  - 一括完了型タスク（`URLSessionDataDelegate` 非採用）により CFNetwork 層でチャンク結合を完結させた後、完了時に 2 段階で `maxResponseBytes` を検証する（受信途中のメモリ上限防御が必要な場合はサーバー側制限または標準ストリーミングアダプタを併用）。第 1 段は `HTTPURLResponse.allHeaderFields` から大小無視で取得した `Content-Length` を厳密 ASCII 十進数パースし（重複不一致・カンマ区切り［CFNetwork 結合値 `"10, 10"` 含む］・負値・非数値・オーバーフローは第 1 段スキップ→第 2 段実データ量強制）、除外対象は `HEAD` / `1xx` / `204` / `304` / `401` / `407` とする（最終応答の `401`/`407` 実ボディは第 2 段で上限防御；透過展開後も元ヘッダが残存する場合は宣言値で第 1 段判定）。
   - チャネル返却前にレスポンスヘッダキー・値および `statusMessage` の埋め込み NUL・孤立 UTF-16 サロゲートを `U+FFFD` へサニタイズする。`statusMessage` は英語固定テーブル（未知コードは `""`）を用い、ロケール依存の `HTTPURLResponse.localizedString` は使用しない。
   - `HTTPURLResponse.allHeaderFields` は同名複数ヘッダ（複数 `Set-Cookie` 等）を単一カンマ結合文字列へ畳み込んで返すため、OS 制約としてそのまま扱う。
 - **フェーズタイマー・リダイレクト再武装・CFNetwork 固有制約**:
-  - 独自フェーズタイマー（正値のみ有効、完了・キャンセル時即時解放）と OS 標準タイムアウト（60 秒、無制限化不可・指定最大値が 60 秒超の場合のみ延長）を併用する。
-  - `URLSessionTask.countOfBytesSent` はリクエストボディのみを数える Apple 仕様上、ボディなしリクエストでは接続確立と TTFB 待ちをリアルタイム分離できない。`connectTimeoutMs > 0` 指定時は接続未確立（`taskIdle`）中の `receive` 誤発火を抑止（defer）して接続保護を優先し（`taskIdle` のまま `connectTimeoutMs` 超過時は `connectionTimeout`）、`connectTimeoutMs` 発火時に既に受信開始済み（`!taskIdle`）かつ `receive` が defer 済みであった場合は追加待機せず即座に `receiveTimeout` を確定する（`receiveTimeoutMs < connectTimeoutMs` 時の回収遅延防止）。`connectTimeoutMs` 未指定（`null` / `<= 0`）時は `receiveTimeoutMs > 0` がそのまま TTFB 待ち・受信中を `receiveTimeout` で中断する。
+  - 独自フェーズタイマー（正値のみ有効、完了・キャンセル時即時解放）とセッション既定タイムアウト（`URLSessionConfiguration.timeoutIntervalForRequest`［既定 60 秒、フック設定継承］；無制限化不可、指定正値最大がセッション既定超の場合のみ `URLRequest.timeoutInterval` を延長）を併用する。
+  - `URLSessionTask.countOfBytesSent` はリクエストボディのみを数える Apple 仕様上、ボディなしリクエストでは接続確立と TTFB 待ちをリアルタイム分離できない。`connectTimeoutMs > 0` 指定時は接続未確立（`taskIdle`）中の `receive` 誤発火を抑止（defer）して接続保護を優先し（`taskIdle` のまま `connectTimeoutMs` 超過時は `connectionTimeout`）、`connectTimeoutMs` 発火時に既に通信開始済み（`!taskIdle`）かつ後段タイマー（`receive`／ボディ未送信完了時の `send`）が defer 済みであった場合は追加待機せず即座に該当フェーズのタイムアウトを確定する（defer 回収遅延防止）。`connectTimeoutMs` 未指定（`null` / `<= 0`）時は `receiveTimeoutMs > 0` がそのまま TTFB 待ち・受信中を `receiveTimeout` で中断する。
   - `willPerformHTTPRedirection` では、キャンセル／終了済みタスクには追従せず `completionHandler(nil)` で即終了する。追従時（`followRedirects == true` かつ `http`/`https`）は次ホップ開始時点の送受信バイト数・`response` をベースライン記録し、次ホップのボディ有無（`307`/`308` ボディ再送含む）に応じてフェーズタイマーを再武装する。非追従時（`followRedirects == false` または非 `http`/`https`）のみ接続・送信タイマーを解除し `receive` フェーズへ遷移する。
 
 ## 3. エラーマッピング（NSURLError / フェーズタイムアウト → 共通エラーコード）
@@ -43,7 +43,7 @@
 | フェーズ別タイマー発火済み | `connectionTimeout` / `sendTimeout` / `receiveTimeout` | **最優先**: 独自フェーズタイマーによる中断（発火フェーズ別；遅延到達した正常応答・他エラーより優先） |
 | キャンセル要求済み（`isCancelled`） / `NSURLErrorCancelled` / シャットダウン済み要求 | `cancel` | キャンセル / デタッチ一括キャンセル / シャットダウン済み要求（キャンセル後に遅延到達した正常応答・非キャンセルエラー含む） |
 | 未タイムアウト・未キャンセルの正常応答受領後の `maxResponseBytes` 超過 | `maxResponseBytesExceeded` | 完了時の 2 段階検証で上限超過（上限値と観測値を明記） |
-| `NSURLErrorTimedOut` | `connectionTimeout` | `didEstablishConnection == false` かつ送受信 0 バイト・応答未受信かつ接続タイムアウト有効 |
+| `NSURLErrorTimedOut` | `connectionTimeout` | `didEstablishConnection == false` かつ現在ホップで未通信（送受信バイト数・`response` がベースラインから未変化）かつ接続タイムアウト有効 |
 | `NSURLErrorTimedOut` | `sendTimeout` | ボディ未送信完了かつ送信タイムアウト有効 |
 | `NSURLErrorTimedOut` | `receiveTimeout` | 上記以外の OS タイマーによるタイムアウト |
 | `NSURLErrorServerCertificate*` / `ClientCertificate*` / `SecureConnectionFailed` | `badCertificate` | 証明書検証・TLS 接続エラー |
