@@ -466,7 +466,16 @@ final class FlutterTurboFetchPluginTest: XCTestCase {
     func evaluateBasicChallenge(on session: URLSession) throws -> URLSession.AuthChallengeDisposition {
       let delegate = try XCTUnwrap(session.delegate as? URLSessionTaskDelegate)
       let task = session.dataTask(with: URL(string: "https://example.com/partial")!)
-      defer { task.cancel() }
+      let context = TurboTaskContext(
+        followRedirects: true,
+        allowBadCertificates: false,
+        hasRequestBody: false
+      )
+      TurboSessionManager.shared.registerTask(task: task, context: context)
+      defer {
+        TurboSessionManager.shared.removeTask(for: task)
+        task.cancel()
+      }
       let protectionSpace = StubURLProtectionSpace(
         host: "example.com",
         port: 443,
@@ -508,6 +517,49 @@ final class FlutterTurboFetchPluginTest: XCTestCase {
     XCTAssertNil(challengeOnlySession.configuration.urlCache)
     XCTAssertFalse(challengeOnlySession.configuration.httpShouldSetCookies)
     XCTAssertEqual(.cancelAuthenticationChallenge, try evaluateBasicChallenge(on: challengeOnlySession))
+  }
+
+  func testDetach_rejectsSubsequentRequestsWithCancelOnMainThreadWithoutInitializingSession() {
+    let fakeMessenger = FakeFlutterBinaryMessenger()
+    let plugin = FlutterTurboFetchPlugin()
+
+    TurboFetchHostApiSetup.setUp(binaryMessenger: fakeMessenger, api: plugin)
+    plugin.detach(binaryMessenger: fakeMessenger)
+
+    let exp = expectation(description: "Post-detach executeRequest returns cancel")
+    var capturedResponse: TurboHttpResponse?
+    var completedOnMainThread = false
+    var callCount = 0
+
+    // Even invalid parameters must return cancel after detach without running validation or session init.
+    let invalidAfterDetach = TurboHttpRequest(
+      requestId: "",
+      url: "ftp://invalid.example.com",
+      method: " GET ",
+      headers: [:],
+      body: nil,
+      connectTimeoutMs: nil,
+      receiveTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      followRedirects: true,
+      allowBadCertificates: false,
+      maxResponseBytes: nil
+    )
+
+    plugin.executeRequest(request: invalidAfterDetach) { result in
+      callCount += 1
+      completedOnMainThread = Thread.isMainThread
+      if case .success(let response) = result {
+        capturedResponse = response
+      }
+      exp.fulfill()
+    }
+
+    wait(for: [exp], timeout: 5.0)
+    XCTAssertEqual(1, callCount)
+    XCTAssertTrue(completedOnMainThread)
+    XCTAssertEqual("cancel", capturedResponse?.errorCode)
+    XCTAssertFalse(TurboSessionManager.shared.isInitialized)
   }
 }
 
