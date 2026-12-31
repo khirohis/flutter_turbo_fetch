@@ -95,6 +95,23 @@ internal final class DispatchTurboTimerScheduler: TurboTimerScheduler {
   }
 }
 
+/// Snapshot of observable `URLSessionTask` progress read outside internal locks.
+internal struct TurboTaskProgress: Equatable {
+  let bytesSent: Int64
+  let bytesReceived: Int64
+  let responseId: ObjectIdentifier?
+
+  /// Reads live progress from a `URLSessionTask` outside internal locks to prevent AB-BA deadlocks.
+  @inline(__always)
+  static func read(from task: URLSessionTask) -> TurboTaskProgress {
+    return TurboTaskProgress(
+      bytesSent: task.countOfBytesSent,
+      bytesReceived: task.countOfBytesReceived,
+      responseId: task.response.map { ObjectIdentifier($0) }
+    )
+  }
+}
+
 /// Immutable snapshot of a task context's execution state, safe to inspect without locks.
 internal struct TurboTaskContextSnapshot: Equatable {
   let followRedirects: Bool
@@ -103,6 +120,45 @@ internal struct TurboTaskContextSnapshot: Equatable {
   let isBodySendCompleted: Bool
   let timedOutErrorCode: String?
   let timedOutTimeoutMs: Int64?
+  let didEstablishConnection: Bool
+  let isCancelled: Bool
+  let hopBaselineBytesSent: Int64
+  let hopBaselineBytesReceived: Int64
+  let hopBaselineResponseId: ObjectIdentifier?
+
+  init(
+    followRedirects: Bool,
+    allowBadCertificates: Bool,
+    hasRequestBody: Bool,
+    isBodySendCompleted: Bool,
+    timedOutErrorCode: String?,
+    timedOutTimeoutMs: Int64?,
+    didEstablishConnection: Bool = false,
+    isCancelled: Bool = false,
+    hopBaselineBytesSent: Int64 = 0,
+    hopBaselineBytesReceived: Int64 = 0,
+    hopBaselineResponseId: ObjectIdentifier? = nil
+  ) {
+    self.followRedirects = followRedirects
+    self.allowBadCertificates = allowBadCertificates
+    self.hasRequestBody = hasRequestBody
+    self.isBodySendCompleted = isBodySendCompleted
+    self.timedOutErrorCode = timedOutErrorCode
+    self.timedOutTimeoutMs = timedOutTimeoutMs
+    self.didEstablishConnection = didEstablishConnection
+    self.isCancelled = isCancelled
+    self.hopBaselineBytesSent = hopBaselineBytesSent
+    self.hopBaselineBytesReceived = hopBaselineBytesReceived
+    self.hopBaselineResponseId = hopBaselineResponseId
+  }
+
+  /// Checks whether `task` has made no observable network progress relative to the current hop baseline.
+  func isTaskIdleForCurrentHop(_ task: URLSessionTask) -> Bool {
+    let responseId = task.response.map { ObjectIdentifier($0) }
+    return task.countOfBytesSent <= hopBaselineBytesSent
+      && task.countOfBytesReceived <= hopBaselineBytesReceived
+      && responseId == hopBaselineResponseId
+  }
 }
 
 /// Immutable snapshot of currently armed phase timers for deterministic testing.
@@ -114,7 +170,8 @@ internal struct TurboTaskTimerSnapshot: Equatable {
 }
 
 /// Thread-safe per-task execution context tracking redirect policy, certificate trust,
-/// body send progress, phase-specific timeout timers, and guaranteed one-shot completion.
+/// body send progress, per-hop baseline & phase-specific timeout timers, cancellation state,
+/// and guaranteed one-shot completion.
 ///
 /// Lock discipline: `lock` protects only in-memory fields and is NEVER held across
 /// `timerScheduler.schedule`, `TurboTimerHandle.cancel`, `URLSessionTask` property reads, or `task.cancel`.
@@ -143,19 +200,26 @@ internal final class TurboTaskContext {
   let receiveTimeoutMs: Int64?
 
   private let timerScheduler: TurboTimerScheduler
+  private let taskProgressProvider: (URLSessionTask) -> TurboTaskProgress
   private let lock = TurboUnfairLock()
 
   private weak var attachedTask: URLSessionDataTask?
   private var onResult: ((TurboHttpResponse) -> Void)?
   private var hasCompletedCallback = false
 
+  private var currentHopHasRequestBody: Bool
   private var isBodySendCompleted: Bool
   private var didEstablishConnection = false
   private var isFinished = false
+  private var isCancelled = false
   private var isSendTimerDeferred = false
   private var isReceiveTimerDeferred = false
   private var timedOutErrorCode: String?
   private var timedOutTimeoutMs: Int64?
+
+  private var hopBaselineBytesSent: Int64 = 0
+  private var hopBaselineBytesReceived: Int64 = 0
+  private var hopBaselineResponseId: ObjectIdentifier?
 
   private var connectTimer: TurboTimerHandle?
   private var sendTimer: TurboTimerHandle?
@@ -169,15 +233,18 @@ internal final class TurboTaskContext {
     sendTimeoutMs: Int64? = nil,
     receiveTimeoutMs: Int64? = nil,
     timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared,
+    taskProgressProvider: @escaping (URLSessionTask) -> TurboTaskProgress = TurboTaskProgress.read(from:),
     onResult: ((TurboHttpResponse) -> Void)? = nil
   ) {
     self.followRedirects = followRedirects
     self.allowBadCertificates = allowBadCertificates
     self.hasRequestBody = hasRequestBody
+    self.currentHopHasRequestBody = hasRequestBody
     self.connectTimeoutMs = connectTimeoutMs
     self.sendTimeoutMs = sendTimeoutMs
     self.receiveTimeoutMs = receiveTimeoutMs
     self.timerScheduler = timerScheduler
+    self.taskProgressProvider = taskProgressProvider
     self.onResult = onResult
     self.isBodySendCompleted = !hasRequestBody
   }
@@ -186,8 +253,23 @@ internal final class TurboTaskContext {
     return lock.withLock { attachedTask }
   }
 
+  var isCancelledOrFinished: Bool {
+    return lock.withLock { isCancelled || isFinished }
+  }
+
   func attachTask(_ task: URLSessionDataTask) {
     lock.withLock { attachedTask = task }
+  }
+
+  /// Marks this context as explicitly cancelled, prevents any new timers from firing, and
+  /// immediately cancels all currently armed timers (preserving any already-fired timeout).
+  func markCancelled() {
+    let detached: DetachedTimers = lock.withLock {
+      isCancelled = true
+      isFinished = true
+      return detachAllTimersLocked()
+    }
+    cancelTimers(detached)
   }
 
   /// Invokes the registered `onResult` callback at most once and immediately releases its reference.
@@ -202,13 +284,14 @@ internal final class TurboTaskContext {
     callback?(response)
   }
 
-  /// Arms initial phase timers outside `lock`. Safe to call after registering the context;
-  /// becomes a no-op if the task was already finished or cancelled.
+  /// Arms phase timers for the current hop outside `lock`. Safe to call after registering the context;
+  /// becomes a no-op if the task was already finished, cancelled, or timed out.
   func startTimers(for task: URLSessionTask) {
+    let hopHasBody = lock.withLock { currentHopHasRequestBody }
     if let connectMs = positiveTimeout(connectTimeoutMs) {
       armTimer(.connect, delayMs: connectMs, for: task)
     }
-    if hasRequestBody {
+    if hopHasBody {
       if let sendMs = positiveTimeout(sendTimeoutMs) {
         armTimer(.send, delayMs: sendMs, for: task)
       }
@@ -229,7 +312,7 @@ internal final class TurboTaskContext {
     var phaseToArm: (TimerPhase, Int64)?
 
     lock.withLock {
-      guard !isFinished && timedOutErrorCode == nil else { return }
+      guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return }
       didEstablishConnection = true
       connectToCancel = takeTimerLocked(.connect)
 
@@ -259,14 +342,57 @@ internal final class TurboTaskContext {
     }
   }
 
-  /// Marks connection/upload complete on redirect response arrival and ensures the receive timer is armed.
-  func handleRedirectReceived(for task: URLSessionTask) {
+  /// Handles an HTTP redirect response:
+  /// - When `following == true`, records the current task progress as the next-hop baseline, resets
+  ///   hop state according to whether `newRequest` carries a body (e.g. 307/308), cancels previous
+  ///   hop timers, and re-arms timers for the next hop.
+  /// - When `following == false`, marks connection/upload complete for the terminal 3xx response
+  ///   and ensures only the receive timer is armed.
+  func handleRedirectReceived(
+    for task: URLSessionTask,
+    following: Bool = false,
+    newRequest: URLRequest? = nil
+  ) {
+    let progress = taskProgressProvider(task)
+
+    if following {
+      let nextHasBody: Bool
+      if let req = newRequest {
+        nextHasBody = !(req.httpBody?.isEmpty ?? true) || (req.httpBodyStream != nil)
+      } else {
+        nextHasBody = false
+      }
+
+      var detached: DetachedTimers = (nil, nil, nil)
+      var shouldRearm = false
+
+      lock.withLock {
+        guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return }
+        detached = detachAllTimersLocked()
+        hopBaselineBytesSent = progress.bytesSent
+        hopBaselineBytesReceived = progress.bytesReceived
+        hopBaselineResponseId = progress.responseId
+        didEstablishConnection = false
+        currentHopHasRequestBody = nextHasBody
+        isBodySendCompleted = !nextHasBody
+        isSendTimerDeferred = false
+        isReceiveTimerDeferred = false
+        shouldRearm = true
+      }
+
+      cancelTimers(detached)
+      if shouldRearm {
+        startTimers(for: task)
+      }
+      return
+    }
+
     var connectToCancel: TurboTimerHandle?
     var sendToCancel: TurboTimerHandle?
     var receiveMsToArm: Int64?
 
     lock.withLock {
-      guard !isFinished && timedOutErrorCode == nil else { return }
+      guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return }
       didEstablishConnection = true
       isBodySendCompleted = true
       isSendTimerDeferred = false
@@ -322,7 +448,7 @@ internal final class TurboTaskContext {
   }
 
   private func canArmLocked(_ phase: TimerPhase) -> Bool {
-    guard !isFinished && timedOutErrorCode == nil else { return false }
+    guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return false }
     switch phase {
     case .connect: return !didEstablishConnection && connectTimer == nil
     case .send: return !isBodySendCompleted && sendTimer == nil
@@ -372,23 +498,21 @@ internal final class TurboTaskContext {
     }
   }
 
-  /// Reads `URLSessionTask` progress outside `lock` to prevent AB-BA deadlocks with CFNetwork internals.
   @inline(__always)
-  private static func isTaskNetworkIdle(_ task: URLSessionTask) -> Bool {
-    return task.countOfBytesSent == 0
-      && task.countOfBytesReceived == 0
-      && task.response == nil
+  private func isTaskIdleLocked(_ progress: TurboTaskProgress) -> Bool {
+    return progress.bytesSent <= hopBaselineBytesSent
+      && progress.bytesReceived <= hopBaselineBytesReceived
+      && progress.responseId == hopBaselineResponseId
   }
 
   private func handleTimerFired(phase: TimerPhase, delayMs: Int64, for task: URLSessionTask) {
-    let taskIdle = Self.isTaskNetworkIdle(task)
+    let progress = taskProgressProvider(task)
     var detached: DetachedTimers = (nil, nil, nil)
     var shouldCancelTask = false
-    var deferredSendMs: Int64?
-    var deferredReceiveMs: Int64?
 
     lock.withLock {
-      guard !isFinished && timedOutErrorCode == nil else { return }
+      guard !isFinished && !isCancelled && timedOutErrorCode == nil else { return }
+      let taskIdle = isTaskIdleLocked(progress)
 
       switch phase {
       case .connect:
@@ -398,13 +522,25 @@ internal final class TurboTaskContext {
         } else {
           didEstablishConnection = true
           connectTimer = nil
-          if isSendTimerDeferred && !isBodySendCompleted {
+          if isSendTimerDeferred && !isBodySendCompleted,
+             let sendMs = positiveTimeout(sendTimeoutMs)
+          {
+            // Send timer was already deferred before connect expired; conclude immediately without
+            // adding another full sendTimeoutMs delay.
             isSendTimerDeferred = false
-            deferredSendMs = (sendTimer == nil) ? positiveTimeout(sendTimeoutMs) : nil
-          }
-          if isReceiveTimerDeferred && isBodySendCompleted {
+            detached = recordTimeoutLocked(errorCode: TimerPhase.send.errorCode, delayMs: sendMs)
+            shouldCancelTask = true
+          } else if isReceiveTimerDeferred && isBodySendCompleted,
+                    let receiveMs = positiveTimeout(receiveTimeoutMs)
+          {
+            // Receive timer was already deferred before connect expired; conclude immediately
+            // without adding another full receiveTimeoutMs delay.
             isReceiveTimerDeferred = false
-            deferredReceiveMs = (receiveTimer == nil) ? positiveTimeout(receiveTimeoutMs) : nil
+            detached = recordTimeoutLocked(
+              errorCode: TimerPhase.receive.errorCode,
+              delayMs: receiveMs
+            )
+            shouldCancelTask = true
           }
         }
 
@@ -433,12 +569,6 @@ internal final class TurboTaskContext {
     if shouldCancelTask {
       task.cancel()
     }
-    if let sendMs = deferredSendMs {
-      armTimer(.send, delayMs: sendMs, for: task)
-    }
-    if let receiveMs = deferredReceiveMs {
-      armTimer(.receive, delayMs: receiveMs, for: task)
-    }
   }
 
   private func recordTimeoutLocked(errorCode: String, delayMs: Int64) -> DetachedTimers {
@@ -465,10 +595,15 @@ internal final class TurboTaskContext {
     return TurboTaskContextSnapshot(
       followRedirects: followRedirects,
       allowBadCertificates: allowBadCertificates,
-      hasRequestBody: hasRequestBody,
+      hasRequestBody: currentHopHasRequestBody,
       isBodySendCompleted: isBodySendCompleted,
       timedOutErrorCode: timedOutErrorCode,
-      timedOutTimeoutMs: timedOutTimeoutMs
+      timedOutTimeoutMs: timedOutTimeoutMs,
+      didEstablishConnection: didEstablishConnection,
+      isCancelled: isCancelled,
+      hopBaselineBytesSent: hopBaselineBytesSent,
+      hopBaselineBytesReceived: hopBaselineBytesReceived,
+      hopBaselineResponseId: hopBaselineResponseId
     )
   }
 }

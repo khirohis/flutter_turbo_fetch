@@ -354,7 +354,16 @@ final class TurboSessionManagerTest: XCTestCase {
 
     let url = URL(string: "https://test.example.local/wired")!
     let task = session.dataTask(with: url)
-    defer { task.cancel() }
+    let context = TurboTaskContext(
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false
+    )
+    manager.registerTask(task: task, context: context)
+    defer {
+      manager.removeTask(for: task)
+      task.cancel()
+    }
 
     let serverTrust = try createTestServerTrust(host: "test.example.local")
     let protectionSpace = StubURLProtectionSpace(
@@ -555,16 +564,73 @@ final class TurboSessionManagerTest: XCTestCase {
     )
 
     let exp = expectation(description: "Redirect callback")
+    var redirectReq = URLRequest(url: redirectUrl)
+    redirectReq.httpMethod = "POST"
+    redirectReq.httpBody = Data("re-sent-body".utf8)
     delegate.urlSession(
       session,
       task: task,
       willPerformHTTPRedirection: httpResponse,
-      newRequest: URLRequest(url: redirectUrl)
+      newRequest: redirectReq
     ) { nextRequest in
       XCTAssertEqual(redirectUrl, nextRequest?.url)
       exp.fulfill()
     }
     wait(for: [exp], timeout: 1.0)
+
+    // Following a 307 redirect with a request body re-arms connect and send timers for the new hop.
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: false,
+        hasConnectTimer: true,
+        hasSendTimer: true,
+        hasReceiveTimer: false
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+
+    // Following a 302 redirect without a request body re-arms connect and receive timers for the new hop.
+    let getRedirectResponse = HTTPURLResponse(
+      url: redirectUrl,
+      statusCode: 302,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Location": "https://example.com/final"]
+    )!
+    let getRedirectUrl = URL(string: "https://example.com/final")!
+    let getExp = expectation(description: "GET redirect callback")
+    delegate.urlSession(
+      session,
+      task: task,
+      willPerformHTTPRedirection: getRedirectResponse,
+      newRequest: URLRequest(url: getRedirectUrl)
+    ) { nextRequest in
+      XCTAssertEqual(getRedirectUrl, nextRequest?.url)
+      getExp.fulfill()
+    }
+    wait(for: [getExp], timeout: 1.0)
+
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: true,
+        hasConnectTimer: true,
+        hasSendTimer: false,
+        hasReceiveTimer: true
+      ),
+      delegate.taskTimerSnapshot(for: task)
+    )
+
+    // Stopping redirect (non-http/https scheme) disarms connect/send and keeps only receive timer.
+    let blockedExp = expectation(description: "Blocked redirect callback")
+    delegate.urlSession(
+      session,
+      task: task,
+      willPerformHTTPRedirection: getRedirectResponse,
+      newRequest: URLRequest(url: URL(string: "ftp://example.com/blocked")!)
+    ) { nextRequest in
+      XCTAssertNil(nextRequest)
+      blockedExp.fulfill()
+    }
+    wait(for: [blockedExp], timeout: 1.0)
 
     XCTAssertEqual(
       TurboTaskTimerSnapshot(
@@ -577,6 +643,79 @@ final class TurboSessionManagerTest: XCTestCase {
     )
 
     task.cancel()
+  }
+
+  func testDelegate_willPerformHTTPRedirection_nonFollowAndFinishedTasksDoNotRearmConnect() {
+    let scheduler = FakeTurboTimerScheduler()
+    let delegate = TurboSessionTaskDelegate(timerScheduler: scheduler)
+    let session = URLSession(configuration: .ephemeral)
+    defer {
+      delegate.removeAll()
+      session.invalidateAndCancel()
+    }
+
+    let originalUrl = URL(string: "https://example.com/start")!
+    let redirectUrl = URL(string: "https://example.com/next")!
+    let httpResponse = HTTPURLResponse(
+      url: originalUrl,
+      statusCode: 302,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Location": redirectUrl.absoluteString]
+    )!
+
+    // 1. followRedirects == false: disarms connect/send and arms receive for the 3xx response body.
+    let noFollowTask = session.dataTask(with: originalUrl)
+    let noFollowCtx = delegate.registerTask(
+      task: noFollowTask,
+      followRedirects: false,
+      allowBadCertificates: false,
+      hasRequestBody: true,
+      connectTimeoutMs: 5_000,
+      sendTimeoutMs: 5_000,
+      receiveTimeoutMs: 5_000
+    )
+    noFollowCtx.startTimers(for: noFollowTask)
+
+    let noFollowExp = expectation(description: "Non-follow redirect callback")
+    delegate.urlSession(
+      session,
+      task: noFollowTask,
+      willPerformHTTPRedirection: httpResponse,
+      newRequest: URLRequest(url: redirectUrl)
+    ) { nextRequest in
+      XCTAssertNil(nextRequest)
+      noFollowExp.fulfill()
+    }
+    wait(for: [noFollowExp], timeout: 1.0)
+
+    XCTAssertEqual(
+      TurboTaskTimerSnapshot(
+        isBodySendCompleted: true,
+        hasConnectTimer: false,
+        hasSendTimer: false,
+        hasReceiveTimer: true
+      ),
+      delegate.taskTimerSnapshot(for: noFollowTask)
+    )
+
+    // 2. Removed/finished task must fail closed and must not re-arm any timers.
+    delegate.removeTask(for: noFollowTask)
+    XCTAssertEqual(0, scheduler.activeCount)
+
+    let finishedExp = expectation(description: "Finished task redirect callback")
+    delegate.urlSession(
+      session,
+      task: noFollowTask,
+      willPerformHTTPRedirection: httpResponse,
+      newRequest: URLRequest(url: redirectUrl)
+    ) { nextRequest in
+      XCTAssertNil(nextRequest)
+      finishedExp.fulfill()
+    }
+    wait(for: [finishedExp], timeout: 1.0)
+    XCTAssertEqual(0, scheduler.activeCount)
+
+    noFollowTask.cancel()
   }
 
   func testDelegate_didReceiveChallenge_respectsAllowBadCertificatesPolicy() throws {
@@ -683,14 +822,14 @@ final class TurboSessionManagerTest: XCTestCase {
     XCTAssertEqual(.performDefaultHandling, strictResult.0)
     XCTAssertNil(strictResult.1)
 
-    // 5. Unregistered task defaults to strict validation -> .performDefaultHandling
+    // 5. Unregistered task fails closed with .cancelAuthenticationChallenge
     let unregisteredTask = session.dataTask(with: url)
     let unregisteredResult = evaluateChallenge(
       task: unregisteredTask,
       authenticationMethod: NSURLAuthenticationMethodServerTrust,
       trust: serverTrust
     )
-    XCTAssertEqual(.performDefaultHandling, unregisteredResult.0)
+    XCTAssertEqual(.cancelAuthenticationChallenge, unregisteredResult.0)
     XCTAssertNil(unregisteredResult.1)
 
     allowTask.cancel()
@@ -838,8 +977,8 @@ final class TurboSessionManagerTest: XCTestCase {
     XCTAssertEqual(.rejectProtectionSpace, nilTrustResult.0)
     XCTAssertEqual(3, factory.callCount)
 
-    // 5. Unregistered task -> delegates to factory
-    factory.dispositionToReturn = .cancelAuthenticationChallenge
+    // 5. Unregistered or removed (cancelled) task must NOT invoke factory and must cancel challenge
+    factory.dispositionToReturn = .performDefaultHandling
     let unregisteredTask = session.dataTask(with: url)
     let unregisteredResult = evaluateChallenge(
       on: delegate,
@@ -848,11 +987,43 @@ final class TurboSessionManagerTest: XCTestCase {
       trust: serverTrust
     )
     XCTAssertEqual(.cancelAuthenticationChallenge, unregisteredResult.0)
-    XCTAssertEqual(4, factory.callCount)
+    XCTAssertNil(unregisteredResult.1)
+    XCTAssertEqual(3, factory.callCount, "Factory must not be invoked for unregistered tasks")
+
+    let removedTask = session.dataTask(with: url)
+    delegate.registerTask(
+      task: removedTask,
+      followRedirects: true,
+      allowBadCertificates: true,
+      hasRequestBody: false,
+      connectTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: nil
+    )
+    delegate.removeTask(for: removedTask)
+    let removedResult = evaluateChallenge(
+      on: delegate,
+      task: removedTask,
+      authenticationMethod: NSURLAuthenticationMethodServerTrust,
+      trust: serverTrust
+    )
+    XCTAssertEqual(.cancelAuthenticationChallenge, removedResult.0)
+    XCTAssertNil(removedResult.1)
+    XCTAssertEqual(3, factory.callCount, "Factory and allowBadCertificates must not run for removed tasks")
+    removedTask.cancel()
 
     // 6. Factory relying on default protocol extension -> .performDefaultHandling
     struct DefaultChallengeFactory: TurboURLSessionFactory {}
     let defaultFactoryDelegate = TurboSessionTaskDelegate(sessionFactory: DefaultChallengeFactory())
+    defaultFactoryDelegate.registerTask(
+      task: strictTask,
+      followRedirects: true,
+      allowBadCertificates: false,
+      hasRequestBody: false,
+      connectTimeoutMs: nil,
+      sendTimeoutMs: nil,
+      receiveTimeoutMs: nil
+    )
     let defaultResult = evaluateChallenge(
       on: defaultFactoryDelegate,
       task: strictTask,
@@ -861,6 +1032,7 @@ final class TurboSessionManagerTest: XCTestCase {
     )
     XCTAssertEqual(.performDefaultHandling, defaultResult.0)
     XCTAssertNil(defaultResult.1)
+    defaultFactoryDelegate.removeAll()
 
     strictTask.cancel()
     allowTask.cancel()
@@ -1212,6 +1384,178 @@ final class TurboSessionManagerTest: XCTestCase {
     ctx.startTimers(for: task)
     XCTAssertEqual(0, scheduler.activeCount)
     task.cancel()
+  }
+
+  func testAcquireSession_concurrentFirstAccessWhenConfigureFails_sharesFailureAndAllowsSubsequentRetry() throws {
+    enum SharedFailureError: Error, Equatable {
+      case bootstrapFailed
+    }
+
+    final class GatedFailingFactory: TurboURLSessionFactory {
+      private let lock = NSLock()
+      private var _configureCount = 0
+      let enteredConfigure: DispatchSemaphore
+      let releaseConfigure: DispatchSemaphore
+
+      init(enteredConfigure: DispatchSemaphore, releaseConfigure: DispatchSemaphore) {
+        self.enteredConfigure = enteredConfigure
+        self.releaseConfigure = releaseConfigure
+      }
+
+      var configureCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _configureCount
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) throws {
+        lock.lock()
+        _configureCount += 1
+        lock.unlock()
+        enteredConfigure.signal()
+        _ = releaseConfigure.wait(timeout: .now() + 5.0)
+        throw SharedFailureError.bootstrapFailed
+      }
+    }
+
+    struct RecoveryFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.httpAdditionalHeaders = ["X-SingleFlight": "recovered"]
+      }
+    }
+
+    let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
+
+    let enteredConfigure = DispatchSemaphore(value: 0)
+    let releaseConfigure = DispatchSemaphore(value: 0)
+    let failingFactory = GatedFailingFactory(
+      enteredConfigure: enteredConfigure,
+      releaseConfigure: releaseConfigure
+    )
+    try manager.setSessionFactory(failingFactory)
+
+    let workerCount = 4
+    let queue = DispatchQueue(
+      label: "test.flutter_turbo_fetch.single_flight_fail",
+      attributes: .concurrent
+    )
+    let group = DispatchGroup()
+    let errorsLock = NSLock()
+    var capturedErrors: [Error] = []
+
+    // Launch first caller and wait until it enters configure(_:).
+    group.enter()
+    queue.async {
+      do {
+        _ = try manager.acquireSession()
+      } catch {
+        errorsLock.lock()
+        capturedErrors.append(error)
+        errorsLock.unlock()
+      }
+      group.leave()
+    }
+    XCTAssertEqual(.success, enteredConfigure.wait(timeout: .now() + 5.0))
+
+    // Concurrent setSessionFactory while initializing must fail immediately without deadlock.
+    XCTAssertThrowsError(try manager.setSessionFactory(RecoveryFactory())) { error in
+      XCTAssertEqual(TurboSessionFactoryError.alreadyInitialized, error as? TurboSessionFactoryError)
+    }
+
+    // Launch sibling callers that join the same in-flight single-flight initialization attempt.
+    let waitersReady = DispatchSemaphore(value: 0)
+    for _ in 1..<workerCount {
+      group.enter()
+      queue.async {
+        waitersReady.signal()
+        do {
+          _ = try manager.acquireSession()
+        } catch {
+          errorsLock.lock()
+          capturedErrors.append(error)
+          errorsLock.unlock()
+        }
+        group.leave()
+      }
+    }
+    for _ in 1..<workerCount {
+      XCTAssertEqual(.success, waitersReady.wait(timeout: .now() + 5.0))
+    }
+
+    // Wait briefly via queue barrier so waiters enter acquireSession before releasing the single-flight attempt.
+    let barrierExp = expectation(description: "Release single-flight failure")
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+      releaseConfigure.signal()
+      barrierExp.fulfill()
+    }
+    wait(for: [barrierExp], timeout: 5.0)
+    XCTAssertEqual(.success, group.wait(timeout: .now() + 5.0))
+
+    XCTAssertEqual(
+      1,
+      failingFactory.configureCount,
+      "Concurrent waiters joining the same failing single-flight attempt must share the single attempt"
+    )
+    XCTAssertEqual(workerCount, capturedErrors.count)
+    for err in capturedErrors {
+      XCTAssertEqual(SharedFailureError.bootstrapFailed, err as? SharedFailureError)
+    }
+    XCTAssertFalse(manager.isInitialized)
+
+    // After the failing attempt settles, re-registration and a fresh acquisition must succeed.
+    try manager.setSessionFactory(RecoveryFactory())
+    let session = try manager.acquireSession()
+    XCTAssertTrue(manager.isInitialized)
+    XCTAssertEqual("recovered", session.configuration.httpAdditionalHeaders?["X-SingleFlight"] as? String)
+  }
+
+  func testAcquireSession_reentrantAcquireInsideConfigure_failsWithoutDeadlockAndAllowsRecovery() throws {
+    final class ReentrantAcquireFactory: TurboURLSessionFactory {
+      unowned let manager: TurboSessionManager
+      var reentrantError: Error?
+
+      init(manager: TurboSessionManager) {
+        self.manager = manager
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) throws {
+        do {
+          _ = try manager.acquireSession()
+        } catch {
+          reentrantError = error
+          throw error
+        }
+      }
+    }
+
+    let manager = TurboSessionManager()
+    defer { manager.resetForTesting() }
+
+    let factory = ReentrantAcquireFactory(manager: manager)
+    try manager.setSessionFactory(factory)
+
+    let completedExp = expectation(description: "Reentrant acquireSession returns without deadlock")
+    var outerError: Error?
+    DispatchQueue.global().async {
+      do {
+        _ = try manager.acquireSession()
+      } catch {
+        outerError = error
+      }
+      completedExp.fulfill()
+    }
+    wait(for: [completedExp], timeout: 5.0)
+
+    XCTAssertNotNil(factory.reentrantError, "Reentrant acquireSession() must throw rather than deadlock")
+    XCTAssertNotNil(outerError)
+    XCTAssertFalse(manager.isInitialized)
+
+    // After failure, clearing factory and acquiring normally must succeed.
+    try manager.setSessionFactory(nil)
+    let session = try manager.acquireSession()
+    XCTAssertTrue(manager.isInitialized)
+    XCTAssertNotNil(session)
   }
 
   private func createTestServerTrust(host: String = "test.example.local") throws -> SecTrust {

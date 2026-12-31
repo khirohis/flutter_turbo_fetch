@@ -227,16 +227,24 @@ final class TurboHttpExecutorTest: XCTestCase {
       NSURLErrorDataNotAllowed,
       NSURLErrorBadURL,
       NSURLErrorUnsupportedURL,
+      NSURLErrorBadServerResponse,
+      NSURLErrorZeroByteResource,
+      NSURLErrorCannotDecodeRawData,
+      NSURLErrorCannotDecodeContentData,
+      NSURLErrorCannotParseResponse,
+      NSURLErrorAppTransportSecurityRequiresSecureConnection,
+      NSURLErrorRequestBodyStreamExhausted,
     ]
     for errCode in connectionErrorCodes {
       let err = NSError(domain: NSURLErrorDomain, code: errCode)
       XCTAssertEqual(
         "connectionError",
-        TurboUrlSessionHelpers.classifyError(err, task: nil, context: nil, request: req).code
+        TurboUrlSessionHelpers.classifyError(err, task: nil, context: nil, request: req).code,
+        "Expected NSURLError code \(errCode) to map to connectionError"
       )
     }
 
-    let unknownUrlError = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotDecodeRawData)
+    let unknownUrlError = NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown)
     XCTAssertEqual(
       "unknown",
       TurboUrlSessionHelpers.classifyError(unknownUrlError, task: nil, context: nil, request: req).code
@@ -250,18 +258,42 @@ final class TurboHttpExecutorTest: XCTestCase {
   }
 
   func testBuildUrlRequest_validatesHttpMethodUrlAndHeadersStrictly() throws {
-    // Blank / malformed HTTP methods are rejected
-    for invalidMethod in ["", "   ", "GET\r\n", "G E T", "POST/1", "PUT;evil"] {
+    // Blank / malformed HTTP methods (including leading/trailing whitespace and non-tchar) are rejected
+    for invalidMethod in [
+      "",
+      "   ",
+      " GET",
+      "GET ",
+      " post ",
+      "GET\r\n",
+      "G E T",
+      "G:T",
+      "G(T)",
+      "GÉ",
+      "POST/1",
+      "PUT;evil",
+    ] {
       XCTAssertThrowsError(
         try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(method: invalidMethod)),
         "Expected invalid HTTP method '\(invalidMethod)' to be rejected"
       )
     }
 
-    // Method with leading/trailing whitespace is trimmed and uppercased
-    let built = try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(method: " post "))
-    XCTAssertEqual("POST", built.normalizedMethod)
-    XCTAssertEqual("POST", built.urlRequest.httpMethod)
+    // Valid RFC 9110 tchar methods are uppercased without trimming
+    for (rawMethod, expectedMethod) in [
+      ("get", "GET"),
+      ("post", "POST"),
+      ("CUSTOM-METHOD_1", "CUSTOM-METHOD_1"),
+    ] {
+      let built = try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(method: rawMethod))
+      XCTAssertEqual(expectedMethod, built.normalizedMethod)
+      XCTAssertEqual(expectedMethod, built.urlRequest.httpMethod)
+    }
+
+    // Empty requestId is rejected pre-flight
+    XCTAssertThrowsError(
+      try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(requestId: ""))
+    )
 
     // URL containing control characters is rejected
     XCTAssertThrowsError(
@@ -270,14 +302,18 @@ final class TurboHttpExecutorTest: XCTestCase {
       )
     )
 
-    // Header names with RFC 9110 delimiter characters or spaces are rejected
+    // Header names with RFC 9110 delimiter characters, spaces, empty string, or non-ASCII are rejected
     for badName in [
+      "",
+      ":path",
+      "X-日本語",
       "X-Bad(Header)",
       "X-Bad/Header",
       "X-Bad,Header",
       "X-Bad=Header",
       "X-Bad:Header",
       "X-Bad Header",
+      "X\r\n",
     ] {
       XCTAssertThrowsError(
         try TurboUrlSessionHelpers.buildUrlRequest(
@@ -293,21 +329,49 @@ final class TurboHttpExecutorTest: XCTestCase {
     )
     XCTAssertEqual("ok", validTokenHeader.urlRequest.value(forHTTPHeaderField: "X-Custom_Header.1"))
 
-    // Header values with forbidden control characters (other than HTAB) are rejected
-    for badValue in ["val\0null", "val\u{0007}bell", "val\u{001F}us", "val\u{007F}del"] {
+    // Header values with forbidden control characters (other than HTAB) or non-ASCII are rejected
+    for badValue in [
+      "a\r\nb",
+      "a\nb",
+      "val\0null",
+      "a\u{0001}b",
+      "val\u{0007}bell",
+      "val\u{001F}us",
+      "val\u{007F}del",
+      "日本語",
+    ] {
       XCTAssertThrowsError(
         try TurboUrlSessionHelpers.buildUrlRequest(
           from: createRequest(headers: ["X-Test": badValue])
         ),
-        "Expected control character in header value to be rejected"
+        "Expected forbidden header value '\(badValue)' to be rejected"
       )
     }
 
-    // Header value containing horizontal tab (HTAB) is permitted by RFC 9110
-    let tabBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
-      from: createRequest(headers: ["X-Tab": "a\tb"])
+    // Header value containing horizontal tab (HTAB) or empty string is permitted and preserved
+    let tabAndEmptyBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(headers: ["X-Tab": "a\tb", "X-Empty": ""])
     )
-    XCTAssertEqual("a\tb", tabBuilt.urlRequest.value(forHTTPHeaderField: "X-Tab"))
+    XCTAssertEqual("a\tb", tabAndEmptyBuilt.urlRequest.value(forHTTPHeaderField: "X-Tab"))
+    XCTAssertEqual("", tabAndEmptyBuilt.urlRequest.value(forHTTPHeaderField: "X-Empty"))
+
+    // GET / HEAD with non-empty body are rejected pre-flight; empty / nil bodies are allowed
+    for method in ["GET", "HEAD", "get", "head"] {
+      XCTAssertThrowsError(
+        try TurboUrlSessionHelpers.buildUrlRequest(
+          from: createRequest(method: method, body: Data([0x01]))
+        ),
+        "Expected non-empty body on \(method) to be rejected"
+      )
+      let nilBodyBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
+        from: createRequest(method: method, body: nil)
+      )
+      XCTAssertFalse(nilBodyBuilt.hasRequestBody)
+      let emptyBodyBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
+        from: createRequest(method: method, body: Data())
+      )
+      XCTAssertFalse(emptyBodyBuilt.hasRequestBody)
+    }
   }
 
   func testBuildUrlRequest_timeoutIntervalNeverShortensBelowOsDefault() throws {
@@ -344,11 +408,18 @@ final class TurboHttpExecutorTest: XCTestCase {
       XCTAssertEqual(method, built.urlRequest.httpMethod)
     }
 
-    // Custom RFC token method with surrounding ASCII spaces
+    // Custom RFC token method (strict, no surrounding whitespace)
     let customBuilt = try TurboUrlSessionHelpers.buildUrlRequest(
-      from: createRequest(method: " propfind ")
+      from: createRequest(method: "propfind")
     )
     XCTAssertEqual("PROPFIND", customBuilt.normalizedMethod)
+
+    // #fragment is stripped before transmission
+    let strippedFragment = try TurboUrlSessionHelpers.buildUrlRequest(
+      from: createRequest(url: "https://example.com/a?b=1#sec")
+    )
+    XCTAssertEqual("https://example.com/a?b=1", strippedFragment.urlRequest.url?.absoluteString)
+    XCTAssertNil(strippedFragment.urlRequest.url?.fragment)
 
     // Uppercase HTTP/HTTPS scheme and IPv6 host with port and query
     let upperScheme = try TurboUrlSessionHelpers.buildUrlRequest(
@@ -369,11 +440,27 @@ final class TurboHttpExecutorTest: XCTestCase {
 
   func testBuildUrlRequest_rejectsInvalidPortsAndUnencodedWhitespaceUrls() throws {
     for invalidUrl in [
+      "",
+      "ftp://example.com",
+      "file:///etc/passwd",
+      "ws://example.com",
+      "wss://example.com",
+      "https://",
+      "https:///path",
       "https://example.com:99999/test",
+      "https://example.com:65536/test",
       "https://example.com:0/test",
       "https://example.com:abc/test",
       "https://example.com:/test",
+      "https://999.999.999.999/",
+      "https://127.1/",
+      "https://0177.0.0.1/",
+      "https://0x7f.0.0.1/",
+      "https://2130706433/",
+      "https://[not-ipv6]/",
+      "https://例え.jp/",
       "https://exa mple.com/test",
+      "https://example.com/\r\n",
       "https://example.com/path with space",
       "https://example.com/test?q=a b",
     ] {
@@ -383,11 +470,27 @@ final class TurboHttpExecutorTest: XCTestCase {
       )
     }
 
-    // Valid ports, userinfo, IPv6, and percent-encoded paths are accepted
+    // URL userinfo must be rejected and credentials must never leak into the error message
+    for userinfoUrl in [
+      "https://secretuser:secretpass@example.com:8080/ok?q=a%20b",
+      "https://secretuser@example.com/",
+    ] {
+      XCTAssertThrowsError(
+        try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(url: userinfoUrl)),
+        "Expected URL with userinfo '\(userinfoUrl)' to be rejected"
+      ) { error in
+        let msg = String(describing: error)
+        XCTAssertFalse(msg.contains("secretuser"), "Error message must not leak userinfo username")
+        XCTAssertFalse(msg.contains("secretpass"), "Error message must not leak userinfo password")
+        XCTAssertFalse(msg.contains("@"), "Error message must not echo raw userinfo URL")
+      }
+    }
+
+    // Valid ports, standard IPv4, IPv6, and percent-encoded paths are accepted
     for validUrl in [
       "https://example.com:443/path%20encoded",
+      "https://127.0.0.1:8443/ok",
       "https://[::1]:65535/ok",
-      "https://user:pass@example.com:8080/ok?q=a%20b",
     ] {
       XCTAssertNoThrow(
         try TurboUrlSessionHelpers.buildUrlRequest(from: createRequest(url: validUrl)),
@@ -437,14 +540,188 @@ final class TurboHttpExecutorTest: XCTestCase {
       XCTAssertEqual(expectedPhrase, built.statusMessage)
     }
 
-    let uncommonRes = HTTPURLResponse(url: url, statusCode: 418, httpVersion: "HTTP/2.0", headerFields: nil)!
-    let uncommonBuilt = TurboUrlSessionHelpers.buildResponse(
-      httpResponse: uncommonRes,
+    // Unknown status codes must return empty string (never OS-locale HTTPURLResponse.localizedString)
+    let unknownStatusRes = HTTPURLResponse(
+      url: url,
+      statusCode: 599,
+      httpVersion: "HTTP/2.0",
+      headerFields: nil
+    )!
+    let unknownStatusBuilt = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: unknownStatusRes,
       data: nil,
       requestMethod: "GET",
       maxResponseBytes: nil
     )
-    XCTAssertFalse((uncommonBuilt.statusMessage ?? "").isEmpty)
+    XCTAssertEqual("", unknownStatusBuilt.statusMessage)
+  }
+
+  func testBuildResponse_sanitizesEmbeddedNulAndLoneSurrogatesInHeaders() {
+    let url = URL(string: "https://example.com/sanitize")!
+    let loneSurrogateKey = NSString(characters: [0x0078, 0x002D, 0xD800], length: 3) as String
+    let loneSurrogateValue = NSString(characters: [0x0061, 0xD800, 0x0062], length: 3) as String
+    let httpResponse = HTTPURLResponse(
+      url: url,
+      statusCode: 200,
+      httpVersion: "HTTP/2.0",
+      headerFields: [
+        "X-Nul\0Key": "val\0ue",
+        loneSurrogateKey: loneSurrogateValue,
+      ]
+    )!
+
+    let response = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: httpResponse,
+      data: Data(),
+      requestMethod: "GET",
+      maxResponseBytes: nil
+    )
+
+    XCTAssertNil(response.errorCode)
+    let headers = response.headers ?? [:]
+    XCTAssertEqual(["val\u{FFFD}ue"], headers["x-nul\u{FFFD}key"] as? [String])
+    XCTAssertEqual(["a\u{FFFD}b"], headers["x-\u{FFFD}"] as? [String])
+    for (rawKey, rawVal) in headers {
+      if let key = rawKey {
+        XCTAssertFalse(key.contains("\0"))
+      }
+      if let values = rawVal as? [String] {
+        for v in values {
+          XCTAssertFalse(v.contains("\0"))
+        }
+      }
+    }
+  }
+
+  func testBuildResponse_maxResponseBytesStage1ExclusionsAndStrictContentLengthParsing() {
+    let url = URL(string: "https://example.com/limits")!
+
+    // 1. Excluded statuses (1xx, 204, 304, 401, 407) with large Content-Length and 0-byte actual body succeed
+    for status in [100, 102, 204, 304, 401, 407] {
+      let res = HTTPURLResponse(
+        url: url,
+        statusCode: status,
+        httpVersion: "HTTP/2.0",
+        headerFields: ["Content-Length": "1048576"]
+      )!
+      let built = TurboUrlSessionHelpers.buildResponse(
+        httpResponse: res,
+        data: Data(),
+        requestMethod: "GET",
+        maxResponseBytes: 10
+      )
+      XCTAssertNil(
+        built.errorCode,
+        "Status \(status) must skip stage-1 Content-Length check when actual body fits within limit"
+      )
+      XCTAssertEqual(Int64(status), built.statusCode)
+    }
+
+    // 2. Final 401 / 407 with actual body exceeding maxResponseBytes must still fail in stage 2
+    for status in [401, 407] {
+      let res = HTTPURLResponse(
+        url: url,
+        statusCode: status,
+        httpVersion: "HTTP/2.0",
+        headerFields: ["Content-Length": "100"]
+      )!
+      let built = TurboUrlSessionHelpers.buildResponse(
+        httpResponse: res,
+        data: Data(repeating: 0x41, count: 11),
+        requestMethod: "GET",
+        maxResponseBytes: 10
+      )
+      XCTAssertEqual("maxResponseBytesExceeded", built.errorCode)
+      XCTAssertTrue(built.errorMessage?.contains("10") ?? false)
+      XCTAssertTrue(built.errorMessage?.contains("11") ?? false)
+    }
+
+    // 3. Final 3xx without Location must evaluate stage-1 Content-Length
+    let final3xx = HTTPURLResponse(
+      url: url,
+      statusCode: 302,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Content-Length": "100"]
+    )!
+    let final3xxBuilt = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: final3xx,
+      data: Data("tiny".utf8),
+      requestMethod: "GET",
+      maxResponseBytes: 10
+    )
+    XCTAssertEqual("maxResponseBytesExceeded", final3xxBuilt.errorCode)
+    XCTAssertTrue(final3xxBuilt.errorMessage?.contains("10") ?? false)
+    XCTAssertTrue(final3xxBuilt.errorMessage?.contains("100") ?? false)
+
+    // 4. Invalid / comma-separated / overflow Content-Length skips stage 1 and enforces stage 2
+    for malformedCL in ["abc", "-5", "10, 10", "10, 20", "99999999999999999999999999999"] {
+      let res = HTTPURLResponse(
+        url: url,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: ["Content-Length": malformedCL]
+      )!
+      let withinLimit = TurboUrlSessionHelpers.buildResponse(
+        httpResponse: res,
+        data: Data(repeating: 0x42, count: 5),
+        requestMethod: "GET",
+        maxResponseBytes: 8
+      )
+      XCTAssertNil(
+        withinLimit.errorCode,
+        "Malformed Content-Length '\(malformedCL)' must skip stage 1 when actual body is within limit"
+      )
+
+      let overLimit = TurboUrlSessionHelpers.buildResponse(
+        httpResponse: res,
+        data: Data(repeating: 0x42, count: 9),
+        requestMethod: "GET",
+        maxResponseBytes: 8
+      )
+      XCTAssertEqual(
+        "maxResponseBytesExceeded",
+        overLimit.errorCode,
+        "Malformed Content-Length '\(malformedCL)' must still enforce stage 2"
+      )
+      XCTAssertTrue(overLimit.errorMessage?.contains("actual: 9") ?? false)
+    }
+
+    // 5. Remaining Content-Encoding + Content-Length still evaluates stage 1 against declared length (option 5-A)
+    let compressedRes = HTTPURLResponse(
+      url: url,
+      statusCode: 200,
+      httpVersion: "HTTP/2.0",
+      headerFields: ["Content-Encoding": "gzip", "Content-Length": "100"]
+    )!
+    let compressedBuilt = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: compressedRes,
+      data: Data(repeating: 0x43, count: 5),
+      requestMethod: "GET",
+      maxResponseBytes: 50
+    )
+    XCTAssertEqual("maxResponseBytesExceeded", compressedBuilt.errorCode)
+    XCTAssertTrue(compressedBuilt.errorMessage?.contains("50") ?? false)
+    XCTAssertTrue(compressedBuilt.errorMessage?.contains("100") ?? false)
+
+    // 6. maxResponseBytes == 0 allows empty body and rejects 1-byte body
+    let okRes = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/2.0", headerFields: nil)!
+    XCTAssertNil(
+      TurboUrlSessionHelpers.buildResponse(
+        httpResponse: okRes,
+        data: Data(),
+        requestMethod: "GET",
+        maxResponseBytes: 0
+      ).errorCode
+    )
+    let oneByteAtZero = TurboUrlSessionHelpers.buildResponse(
+      httpResponse: okRes,
+      data: Data([0x01]),
+      requestMethod: "GET",
+      maxResponseBytes: 0
+    )
+    XCTAssertEqual("maxResponseBytesExceeded", oneByteAtZero.errorCode)
+    XCTAssertTrue(oneByteAtZero.errorMessage?.contains("0") ?? false)
+    XCTAssertTrue(oneByteAtZero.errorMessage?.contains("1") ?? false)
   }
 
   func testExecute_invalidUrl_returnsConnectionError() {
@@ -1013,6 +1290,7 @@ final class TurboHttpExecutorTest: XCTestCase {
       secondCompleted.fulfill()
     }
     wait(for: [secondStarted], timeout: 5.0)
+    XCTAssertEqual(2, executor.activeTaskCount, "Both duplicate requestId tasks must be tracked concurrently")
 
     releasedFirst = true
     allowFirst.fulfill()
@@ -1310,6 +1588,867 @@ final class TurboHttpExecutorTest: XCTestCase {
     XCTAssertTrue(response.errorMessage?.contains("Failed to load pinned certificate") ?? false)
     XCTAssertFalse(manager.isInitialized, "Failed session creation must leave manager uninitialized")
     XCTAssertEqual(0, executor.activeTaskCount)
+  }
+
+  func testShutdown_isIrreversibleAndTakesPrecedenceOverPreFlightValidationAndSessionInit() {
+    final class NeverCalledFactory: TurboURLSessionFactory {
+      var configureCalled = false
+      func configure(_ configuration: URLSessionConfiguration) {
+        configureCalled = true
+      }
+    }
+
+    let manager = TurboSessionManager()
+    let factory = NeverCalledFactory()
+    try! manager.setSessionFactory(factory)
+    createdSessionManagers.append(manager)
+
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    executor.shutdown()
+
+    // Invalid parameters (empty requestId, bad scheme, GET with body) must still return cancel after shutdown
+    let invalidReq = createRequest(
+      requestId: "",
+      url: "ftp://example.com/blocked",
+      method: " GET ",
+      body: Data([0x01])
+    )
+    let response = executeSync(executor: executor, request: invalidReq)
+    XCTAssertEqual("cancel", response.errorCode)
+    XCTAssertFalse(factory.configureCalled, "Factory must not run after shutdown")
+    XCTAssertFalse(manager.isInitialized, "Session must not initialize after shutdown")
+  }
+
+  func testShutdown_concurrentExternalCallersWaitForInFlightCallbackCompletion() {
+    let callbackEntered = expectation(description: "Completion callback entered")
+    let allowCallbackExit = DispatchSemaphore(value: 0)
+
+    let executor = createMockedExecutor { request in
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data("ok".utf8))
+    }
+
+    executor.execute(request: createRequest(requestId: "wait-shutdown")) { _ in
+      callbackEntered.fulfill()
+      _ = allowCallbackExit.wait(timeout: .now() + 5.0)
+    }
+
+    wait(for: [callbackEntered], timeout: 5.0)
+
+    let shutdown1Returned = expectation(description: "External shutdown 1 returned")
+    let shutdown2Returned = expectation(description: "External shutdown 2 returned")
+    let lock = NSLock()
+    var callbackHasExited = false
+    var shutdown1ObservedExit = false
+    var shutdown2ObservedExit = false
+
+    DispatchQueue.global().async {
+      executor.shutdown()
+      lock.lock()
+      shutdown1ObservedExit = callbackHasExited
+      lock.unlock()
+      shutdown1Returned.fulfill()
+    }
+    DispatchQueue.global().async {
+      executor.shutdown()
+      lock.lock()
+      shutdown2ObservedExit = callbackHasExited
+      lock.unlock()
+      shutdown2Returned.fulfill()
+    }
+
+    // Release callback after both external shutdown calls have had a chance to enter wait.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+      lock.lock()
+      callbackHasExited = true
+      lock.unlock()
+      allowCallbackExit.signal()
+    }
+
+    wait(for: [shutdown1Returned, shutdown2Returned], timeout: 5.0)
+    XCTAssertTrue(shutdown1ObservedExit, "External shutdown 1 must wait for in-flight callback completion")
+    XCTAssertTrue(shutdown2ObservedExit, "External shutdown 2 must wait for in-flight callback completion")
+    XCTAssertEqual(0, executor.activeTaskCount)
+  }
+
+  func testShutdown_reentrantFromCompletionCallback_returnsWithoutDeadlock() {
+    let executor = createMockedExecutor { request in
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data("ok".utf8))
+    }
+
+    let exp = expectation(description: "Callback with reentrant shutdown completes")
+    var receivedStatus: Int64?
+    executor.execute(request: createRequest(requestId: "reentrant-cb-shutdown")) { response in
+      receivedStatus = response.statusCode
+      executor.shutdown()
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 5.0)
+    XCTAssertEqual(200, receivedStatus)
+
+    // Subsequent requests must see irreversible shutdown state.
+    let postResponse = executeSync(executor: executor, request: createRequest(requestId: "after-reentrant"))
+    XCTAssertEqual("cancel", postResponse.errorCode)
+  }
+
+  func testShutdown_reentrantFromSessionFactoryConfigure_returnsWithoutDeadlockAndCancelsRequest() throws {
+    final class ReentrantShutdownFactory: TurboURLSessionFactory {
+      weak var executor: TurboHttpExecutor?
+
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [MockURLProtocol.self]
+        executor?.shutdown()
+      }
+    }
+
+    let manager = TurboSessionManager()
+    let factory = ReentrantShutdownFactory()
+    try manager.setSessionFactory(factory)
+    createdSessionManagers.append(manager)
+
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    factory.executor = executor
+
+    MockURLProtocol.setHandler { request in
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data("should-not-deliver".utf8))
+    }
+
+    let response = executeSync(executor: executor, request: createRequest(requestId: "reentrant-cfg"))
+    XCTAssertEqual("cancel", response.errorCode)
+    XCTAssertEqual(0, executor.activeTaskCount)
+  }
+
+  func testDuplicateRequestId_cancelAndShutdownCancelAllMatchingTasks() {
+    // 1. cancel(requestId:) cancels ALL matching duplicate entries
+    do {
+      let firstStarted = expectation(description: "Duplicate req 1 started")
+      let secondStarted = expectation(description: "Duplicate req 2 started")
+      let allowFinish = DispatchSemaphore(value: 0)
+      let firstCompleted = expectation(description: "Duplicate req 1 completed")
+      let secondCompleted = expectation(description: "Duplicate req 2 completed")
+
+      let executor = createMockedExecutor { request in
+        if request.url?.path == "/dup-1" {
+          firstStarted.fulfill()
+        } else {
+          secondStarted.fulfill()
+        }
+        _ = allowFinish.wait(timeout: .now() + 5.0)
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        return (response, Data("ok".utf8))
+      }
+      defer {
+        allowFinish.signal()
+        allowFinish.signal()
+        executor.shutdown()
+      }
+
+      var response1: TurboHttpResponse?
+      var response2: TurboHttpResponse?
+      executor.execute(
+        request: createRequest(requestId: "dup-id", url: "https://example.com/dup-1")
+      ) { res in
+        response1 = res
+        firstCompleted.fulfill()
+      }
+      executor.execute(
+        request: createRequest(requestId: "dup-id", url: "https://example.com/dup-2")
+      ) { res in
+        response2 = res
+        secondCompleted.fulfill()
+      }
+
+      wait(for: [firstStarted, secondStarted], timeout: 5.0)
+      XCTAssertEqual(2, executor.activeTaskCount)
+
+      // Empty requestId cancel must be a no-op and must not affect tracked requests.
+      executor.cancel(requestId: "")
+      XCTAssertEqual(2, executor.activeTaskCount)
+
+      // Cancelling the duplicate requestId must cancel ALL matching entries.
+      executor.cancel(requestId: "dup-id")
+      wait(for: [firstCompleted, secondCompleted], timeout: 5.0)
+
+      XCTAssertEqual("cancel", response1?.errorCode)
+      XCTAssertEqual("cancel", response2?.errorCode)
+      XCTAssertEqual(0, executor.activeTaskCount)
+      XCTAssertFalse(executor.hasActiveTask(requestId: "dup-id"))
+    }
+
+    // 2. shutdown() also cancels ALL matching duplicate entries
+    do {
+      let firstStarted = expectation(description: "Shutdown dup req 1 started")
+      let secondStarted = expectation(description: "Shutdown dup req 2 started")
+      let allowFinish = DispatchSemaphore(value: 0)
+      let firstCompleted = expectation(description: "Shutdown dup req 1 completed")
+      let secondCompleted = expectation(description: "Shutdown dup req 2 completed")
+
+      let executor = createMockedExecutor { request in
+        if request.url?.path == "/sdup-1" {
+          firstStarted.fulfill()
+        } else {
+          secondStarted.fulfill()
+        }
+        _ = allowFinish.wait(timeout: .now() + 5.0)
+        let response = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        return (response, Data("ok".utf8))
+      }
+      defer {
+        allowFinish.signal()
+        allowFinish.signal()
+      }
+
+      var response1: TurboHttpResponse?
+      var response2: TurboHttpResponse?
+      executor.execute(
+        request: createRequest(requestId: "dup-shutdown-id", url: "https://example.com/sdup-1")
+      ) { res in
+        response1 = res
+        firstCompleted.fulfill()
+      }
+      executor.execute(
+        request: createRequest(requestId: "dup-shutdown-id", url: "https://example.com/sdup-2")
+      ) { res in
+        response2 = res
+        secondCompleted.fulfill()
+      }
+
+      wait(for: [firstStarted, secondStarted], timeout: 5.0)
+      XCTAssertEqual(2, executor.activeTaskCount)
+
+      executor.shutdown()
+      wait(for: [firstCompleted, secondCompleted], timeout: 5.0)
+
+      XCTAssertEqual("cancel", response1?.errorCode)
+      XCTAssertEqual("cancel", response2?.errorCode)
+      XCTAssertEqual(0, executor.activeTaskCount)
+    }
+  }
+
+  func testExecute_inheritsSessionConfigurationTimeoutIntervalForRequestAndExtendsOnlyWhenExceeded() throws {
+    struct CustomTimeoutFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.timeoutIntervalForRequest = 120.0
+        configuration.protocolClasses = [MockURLProtocol.self]
+      }
+    }
+
+    let manager = TurboSessionManager()
+    try manager.setSessionFactory(CustomTimeoutFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer { executor.shutdown() }
+
+    var observedTimeout: TimeInterval = -1
+    MockURLProtocol.setHandler { request in
+      observedTimeout = request.timeoutInterval
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data())
+    }
+
+    // 1. Nil timeouts inherit configuration.timeoutIntervalForRequest (120s), not 60s
+    let nilTimeoutRes = executeSync(
+      executor: executor,
+      request: createRequest(
+        requestId: "inherit-nil",
+        connectTimeoutMs: nil,
+        receiveTimeoutMs: nil,
+        sendTimeoutMs: nil
+      )
+    )
+    XCTAssertNil(nilTimeoutRes.errorCode)
+    XCTAssertEqual(120.0, observedTimeout, accuracy: 0.001)
+
+    // 2. Explicit timeouts <= 120s keep session configuration default (120s)
+    let withinConfigRes = executeSync(
+      executor: executor,
+      request: createRequest(
+        requestId: "inherit-within",
+        connectTimeoutMs: 5_000,
+        receiveTimeoutMs: 90_000,
+        sendTimeoutMs: nil
+      )
+    )
+    XCTAssertNil(withinConfigRes.errorCode)
+    XCTAssertEqual(120.0, observedTimeout, accuracy: 0.001)
+
+    // 3. Explicit timeout > 120s extends URLRequest.timeoutInterval to 180s
+    let extendedRes = executeSync(
+      executor: executor,
+      request: createRequest(
+        requestId: "inherit-extend",
+        connectTimeoutMs: 5_000,
+        receiveTimeoutMs: 180_000,
+        sendTimeoutMs: nil
+      )
+    )
+    XCTAssertNil(extendedRes.errorCode)
+    XCTAssertEqual(180.0, observedTimeout, accuracy: 0.001)
+  }
+
+  func testExecute_deferredReceiveTimerFiresImmediatelyWhenConnectExpiresAfterResponseStarts() throws {
+    let scheduler = FakeTurboTimerScheduler()
+    let progressLock = NSLock()
+    var simulatedProgress = TurboTaskProgress(bytesSent: 0, bytesReceived: 0, responseId: nil)
+    let setSimulatedProgress: (TurboTaskProgress) -> Void = { next in
+      progressLock.lock()
+      simulatedProgress = next
+      progressLock.unlock()
+    }
+    let readSimulatedProgress: (URLSessionTask) -> TurboTaskProgress = { _ in
+      progressLock.lock()
+      defer { progressLock.unlock() }
+      return simulatedProgress
+    }
+
+    struct ScriptedFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+      }
+    }
+
+    let manager = TurboSessionManager(
+      timerScheduler: scheduler,
+      taskProgressProvider: readSimulatedProgress
+    )
+    try manager.setSessionFactory(ScriptedFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer {
+      ScriptedURLProtocol.setScript(nil)
+      executor.shutdown()
+    }
+
+    // 1. Immediate receiveTimeout when traffic has already started (!taskIdle) before receive fires.
+    let partialReceived = expectation(description: "Partial response received by task")
+    let allowFinish = DispatchSemaphore(value: 0)
+    let resultReceived = expectation(description: "Receive timeout result received")
+
+    ScriptedURLProtocol.setScript { proto, request in
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      setSimulatedProgress(
+        TurboTaskProgress(
+          bytesSent: 0,
+          bytesReceived: 13,
+          responseId: ObjectIdentifier(response)
+        )
+      )
+      proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+      proto.client?.urlProtocol(proto, didLoad: Data("partial-bytes".utf8))
+      partialReceived.fulfill()
+      _ = allowFinish.wait(timeout: .now() + 5.0)
+      if !proto.isStoppedFlag {
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+    }
+    defer { allowFinish.signal() }
+
+    var capturedResponse: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "defer-recv-fix",
+        connectTimeoutMs: 5_000,
+        receiveTimeoutMs: 1_000,
+        sendTimeoutMs: nil
+      )
+    ) { response in
+      capturedResponse = response
+      resultReceived.fulfill()
+    }
+
+    wait(for: [partialReceived], timeout: 5.0)
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_000))
+    wait(for: [resultReceived], timeout: 5.0)
+    XCTAssertEqual("receiveTimeout", capturedResponse?.errorCode)
+
+    // 2. Deferred path: 1_000ms fires while taskIdle, then partial response arrives, then 5_000ms connect fires.
+    setSimulatedProgress(TurboTaskProgress(bytesSent: 0, bytesReceived: 0, responseId: nil))
+    let requestEntered = expectation(description: "Deferred test request entered")
+    let allowPartial = DispatchSemaphore(value: 0)
+    let deferredPartialSent = expectation(description: "Deferred test partial response sent")
+    let allowDeferredFinish = DispatchSemaphore(value: 0)
+    let deferredResultReceived = expectation(description: "Deferred receiveTimeout received immediately")
+
+    ScriptedURLProtocol.setScript { proto, request in
+      requestEntered.fulfill()
+      _ = allowPartial.wait(timeout: .now() + 5.0)
+      guard !proto.isStoppedFlag else { return }
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      setSimulatedProgress(
+        TurboTaskProgress(
+          bytesSent: 0,
+          bytesReceived: 5,
+          responseId: ObjectIdentifier(response)
+        )
+      )
+      proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+      proto.client?.urlProtocol(proto, didLoad: Data("chunk".utf8))
+      deferredPartialSent.fulfill()
+      _ = allowDeferredFinish.wait(timeout: .now() + 5.0)
+      if !proto.isStoppedFlag {
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+    }
+    defer {
+      allowPartial.signal()
+      allowDeferredFinish.signal()
+    }
+
+    var deferredResponse: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "defer-recv-no-delay",
+        connectTimeoutMs: 5_000,
+        receiveTimeoutMs: 1_000,
+        sendTimeoutMs: nil
+      )
+    ) { response in
+      deferredResponse = response
+      deferredResultReceived.fulfill()
+    }
+
+    wait(for: [requestEntered], timeout: 5.0)
+    // Fire 1_000ms receive timer while task is still idle -> deferred, does NOT abort yet.
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_000))
+    XCTAssertEqual(1, executor.activeTaskCount)
+
+    // Response headers + bytes arrive (!taskIdle).
+    allowPartial.signal()
+    wait(for: [deferredPartialSent], timeout: 5.0)
+
+    // Fire 5_000ms connect timer -> must immediately conclude receiveTimeout without re-arming +1_000ms.
+    XCTAssertTrue(scheduler.fireNext(delayMs: 5_000))
+    wait(for: [deferredResultReceived], timeout: 5.0)
+    XCTAssertEqual("receiveTimeout", deferredResponse?.errorCode)
+    XCTAssertTrue(deferredResponse?.errorMessage?.contains("1000") ?? false)
+    XCTAssertEqual(0, scheduler.activeCount, "No additional deferred receive timer may remain armed")
+  }
+
+  func testExecute_redirectNextHopTimeoutUsesHopBaselineInsteadOfZeroBytes() throws {
+    let scheduler = FakeTurboTimerScheduler()
+    let secondHopEntered = expectation(description: "Second hop started")
+    let allowSecondHopFinish = DispatchSemaphore(value: 0)
+    let resultReceived = expectation(description: "Redirect hop connect timeout received")
+
+    struct ScriptedFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+      }
+    }
+
+    ScriptedURLProtocol.setScript { proto, request in
+      if request.url?.path == "/hop1" {
+        let redirectUrl = URL(string: "https://example.com/hop2")!
+        let redirectRes = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 302,
+          httpVersion: "HTTP/2.0",
+          headerFields: ["Location": redirectUrl.absoluteString]
+        )!
+        proto.client?.urlProtocol(proto, wasRedirectedTo: URLRequest(url: redirectUrl), redirectResponse: redirectRes)
+        return
+      }
+      secondHopEntered.fulfill()
+      _ = allowSecondHopFinish.wait(timeout: .now() + 5.0)
+      if !proto.isStoppedFlag {
+        let ok = HTTPURLResponse(
+          url: request.url!,
+          statusCode: 200,
+          httpVersion: "HTTP/2.0",
+          headerFields: nil
+        )!
+        proto.client?.urlProtocol(proto, didReceive: ok, cacheStoragePolicy: .notAllowed)
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+    }
+    defer {
+      allowSecondHopFinish.signal()
+      ScriptedURLProtocol.setScript(nil)
+    }
+
+    let manager = TurboSessionManager(timerScheduler: scheduler)
+    try manager.setSessionFactory(ScriptedFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer { executor.shutdown() }
+
+    var capturedResponse: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "redirect-hop-timeout",
+        url: "https://example.com/hop1",
+        connectTimeoutMs: 1_500,
+        receiveTimeoutMs: 5_000,
+        sendTimeoutMs: nil
+      )
+    ) { response in
+      capturedResponse = response
+      resultReceived.fulfill()
+    }
+
+    wait(for: [secondHopEntered], timeout: 5.0)
+    // Firing the re-armed 1_500ms connect timer on hop 2 must classify as connectionTimeout.
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_500))
+    wait(for: [resultReceived], timeout: 5.0)
+    XCTAssertEqual("connectionTimeout", capturedResponse?.errorCode)
+    XCTAssertTrue(capturedResponse?.errorMessage?.contains("1500") ?? false)
+  }
+
+  func testExecute_nonHttpRedirectScheme_stopsFollowingAndReturnsOriginal3xx() throws {
+    struct ScriptedFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+      }
+    }
+
+    ScriptedURLProtocol.setScript { proto, request in
+      let ftpUrl = URL(string: "ftp://example.com/secret")!
+      let redirectRes = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 302,
+        httpVersion: "HTTP/2.0",
+        headerFields: ["Location": ftpUrl.absoluteString]
+      )!
+      proto.client?.urlProtocol(proto, wasRedirectedTo: URLRequest(url: ftpUrl), redirectResponse: redirectRes)
+      // When the task delegate blocks the redirect by returning nil, CFNetwork expects the
+      // protocol to deliver the terminal 3xx response and finish loading.
+      if !proto.isStoppedFlag {
+        proto.client?.urlProtocol(proto, didReceive: redirectRes, cacheStoragePolicy: .notAllowed)
+        proto.client?.urlProtocol(proto, didLoad: Data("blocked-redirect-body".utf8))
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+    }
+    defer { ScriptedURLProtocol.setScript(nil) }
+
+    let manager = TurboSessionManager()
+    try manager.setSessionFactory(ScriptedFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer { executor.shutdown() }
+
+    let response = executeSync(
+      executor: executor,
+      request: createRequest(requestId: "non-http-redirect", url: "https://example.com/start")
+    )
+    XCTAssertNil(response.errorCode)
+    XCTAssertEqual(302, response.statusCode)
+    XCTAssertEqual(["ftp://example.com/secret"], response.headers?["location"] as? [String])
+    XCTAssertEqual(Data("blocked-redirect-body".utf8), response.body?.data)
+  }
+
+  func testExecute_cancelPrecedesDelayedNonCancelErrorAndTimedOutPrecedesCancel() throws {
+    let scheduler = FakeTurboTimerScheduler()
+
+    struct ScriptedFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+      }
+    }
+
+    let manager = TurboSessionManager(timerScheduler: scheduler)
+    try manager.setSessionFactory(ScriptedFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer {
+      ScriptedURLProtocol.setScript(nil)
+      executor.shutdown()
+    }
+
+    // 1. After cancelRequest, even if protocol delivers a non-cancel network error (or late 200), result must be cancel.
+    let started1 = expectation(description: "Race cancel request started")
+    let allowDeliver1 = DispatchSemaphore(value: 0)
+    let completed1 = expectation(description: "Race cancel completed")
+    ScriptedURLProtocol.setScript { proto, _ in
+      started1.fulfill()
+      _ = allowDeliver1.wait(timeout: .now() + 5.0)
+      proto.client?.urlProtocol(
+        proto,
+        didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost)
+      )
+    }
+    defer { allowDeliver1.signal() }
+
+    var response1: TurboHttpResponse?
+    executor.execute(request: createRequest(requestId: "cancel-priority")) { res in
+      response1 = res
+      completed1.fulfill()
+    }
+    wait(for: [started1], timeout: 5.0)
+    executor.cancel(requestId: "cancel-priority")
+    allowDeliver1.signal()
+    wait(for: [completed1], timeout: 5.0)
+    XCTAssertEqual("cancel", response1?.errorCode)
+
+    // 2. If phase timer fires first, subsequent cancelRequest must NOT downgrade the timeout to cancel.
+    let started2 = expectation(description: "Timer priority request started")
+    let allowDeliver2 = DispatchSemaphore(value: 0)
+    let completed2 = expectation(description: "Timer priority completed")
+    ScriptedURLProtocol.setScript { proto, _ in
+      started2.fulfill()
+      _ = allowDeliver2.wait(timeout: .now() + 5.0)
+      if !proto.isStoppedFlag {
+        proto.client?.urlProtocol(
+          proto,
+          didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)
+        )
+      }
+    }
+    defer { allowDeliver2.signal() }
+
+    var response2: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "timer-priority",
+        connectTimeoutMs: 1_200,
+        receiveTimeoutMs: 5_000,
+        sendTimeoutMs: nil
+      )
+    ) { res in
+      response2 = res
+      completed2.fulfill()
+    }
+    wait(for: [started2], timeout: 5.0)
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_200))
+    executor.cancel(requestId: "timer-priority")
+    allowDeliver2.signal()
+    wait(for: [completed2], timeout: 5.0)
+    XCTAssertEqual("connectionTimeout", response2?.errorCode)
+  }
+
+  func testExecute_cancelWhileInSessionFactoryConfigure_doesNotStartTaskAndReturnsCancel() throws {
+    let enteredConfigure = expectation(description: "Entered configure(_:)")
+    let releaseConfigure = DispatchSemaphore(value: 0)
+    let resultReceived = expectation(description: "Cancelled request completed")
+    var protocolWasInvoked = false
+
+    final class GatedFactory: TurboURLSessionFactory {
+      let entered: XCTestExpectation
+      let release: DispatchSemaphore
+
+      init(entered: XCTestExpectation, release: DispatchSemaphore) {
+        self.entered = entered
+        self.release = release
+      }
+
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [MockURLProtocol.self]
+        entered.fulfill()
+        _ = release.wait(timeout: .now() + 5.0)
+      }
+    }
+
+    MockURLProtocol.setHandler { request in
+      protocolWasInvoked = true
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: 200,
+        httpVersion: "HTTP/2.0",
+        headerFields: nil
+      )!
+      return (response, Data("unexpected".utf8))
+    }
+
+    let manager = TurboSessionManager()
+    try manager.setSessionFactory(GatedFactory(entered: enteredConfigure, release: releaseConfigure))
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer {
+      releaseConfigure.signal()
+      executor.shutdown()
+    }
+
+    var capturedResponse: TurboHttpResponse?
+    let cancelReq = createRequest(requestId: "cancel-during-init")
+    DispatchQueue.global().async {
+      executor.execute(request: cancelReq) { response in
+        capturedResponse = response
+        resultReceived.fulfill()
+      }
+    }
+
+    wait(for: [enteredConfigure], timeout: 5.0)
+    XCTAssertTrue(
+      executor.hasActiveTask(requestId: "cancel-during-init"),
+      "Request must be registered as active before session factory configure(_:) runs"
+    )
+    executor.cancel(requestId: "cancel-during-init")
+    releaseConfigure.signal()
+
+    wait(for: [resultReceived], timeout: 5.0)
+    XCTAssertEqual("cancel", capturedResponse?.errorCode)
+    XCTAssertFalse(protocolWasInvoked, "Cancelled task must never be resumed after configure(_:)")
+    XCTAssertEqual(0, executor.activeTaskCount)
+  }
+
+  func testExecute_deferredSendTimerFiresImmediatelyWhenConnectExpiresAfterTrafficStarts() throws {
+    let scheduler = FakeTurboTimerScheduler()
+    let progressLock = NSLock()
+    var simulatedProgress = TurboTaskProgress(bytesSent: 0, bytesReceived: 0, responseId: nil)
+    let requestEntered = expectation(description: "POST request entered")
+    let allowPartial = DispatchSemaphore(value: 0)
+    let partialSent = expectation(description: "Traffic started to clear taskIdle")
+    let allowFinish = DispatchSemaphore(value: 0)
+    let resultReceived = expectation(description: "Deferred sendTimeout received immediately")
+
+    struct ScriptedFactory: TurboURLSessionFactory {
+      func configure(_ configuration: URLSessionConfiguration) {
+        configuration.protocolClasses = [ScriptedURLProtocol.self]
+      }
+    }
+
+    ScriptedURLProtocol.setScript { proto, _ in
+      requestEntered.fulfill()
+      _ = allowPartial.wait(timeout: .now() + 5.0)
+      guard !proto.isStoppedFlag else { return }
+      progressLock.lock()
+      simulatedProgress = TurboTaskProgress(bytesSent: 4, bytesReceived: 0, responseId: nil)
+      progressLock.unlock()
+      partialSent.fulfill()
+      _ = allowFinish.wait(timeout: .now() + 5.0)
+      if !proto.isStoppedFlag {
+        proto.client?.urlProtocolDidFinishLoading(proto)
+      }
+    }
+    defer {
+      allowPartial.signal()
+      allowFinish.signal()
+      ScriptedURLProtocol.setScript(nil)
+    }
+
+    let manager = TurboSessionManager(
+      timerScheduler: scheduler,
+      taskProgressProvider: { _ in
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        return simulatedProgress
+      }
+    )
+    try manager.setSessionFactory(ScriptedFactory())
+    createdSessionManagers.append(manager)
+    let executor = TurboHttpExecutor(sessionManager: manager)
+    defer { executor.shutdown() }
+
+    var capturedResponse: TurboHttpResponse?
+    executor.execute(
+      request: createRequest(
+        requestId: "defer-send-no-delay",
+        method: "POST",
+        body: Data("payload".utf8),
+        connectTimeoutMs: 5_000,
+        receiveTimeoutMs: 4_000,
+        sendTimeoutMs: 1_000
+      )
+    ) { response in
+      capturedResponse = response
+      resultReceived.fulfill()
+    }
+
+    wait(for: [requestEntered], timeout: 5.0)
+    // 1. Fire 1_000ms send timer while task is idle -> deferred.
+    XCTAssertTrue(scheduler.fireNext(delayMs: 1_000))
+    XCTAssertEqual(1, executor.activeTaskCount)
+
+    // 2. Traffic starts (!taskIdle) without didSendBodyData completing upload.
+    allowPartial.signal()
+    wait(for: [partialSent], timeout: 5.0)
+
+    // 3. Firing 5_000ms connect timer must immediately conclude sendTimeout without re-arming +1_000ms.
+    XCTAssertTrue(scheduler.fireNext(delayMs: 5_000))
+    wait(for: [resultReceived], timeout: 5.0)
+    XCTAssertEqual("sendTimeout", capturedResponse?.errorCode)
+    XCTAssertTrue(capturedResponse?.errorMessage?.contains("1000") ?? false)
+    XCTAssertEqual(0, scheduler.activeCount)
+  }
+}
+
+internal final class ScriptedURLProtocol: URLProtocol {
+  private static let lock = NSLock()
+  private static var _script: ((ScriptedURLProtocol, URLRequest) -> Void)?
+
+  static func setScript(_ script: ((ScriptedURLProtocol, URLRequest) -> Void)?) {
+    lock.lock()
+    _script = script
+    lock.unlock()
+  }
+
+  private static func currentScript() -> ((ScriptedURLProtocol, URLRequest) -> Void)? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _script
+  }
+
+  private let stopLock = NSLock()
+  private var _stopped = false
+
+  var isStoppedFlag: Bool {
+    stopLock.lock()
+    defer { stopLock.unlock() }
+    return _stopped
+  }
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let script = Self.currentScript() else {
+      client?.urlProtocol(
+        self,
+        didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorUnknown)
+      )
+      return
+    }
+    DispatchQueue.global().async { [weak self] in
+      guard let self = self else { return }
+      script(self, self.request)
+    }
+  }
+
+  override func stopLoading() {
+    stopLock.lock()
+    _stopped = true
+    stopLock.unlock()
   }
 }
 

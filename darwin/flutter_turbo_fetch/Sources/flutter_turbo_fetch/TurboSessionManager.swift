@@ -1,28 +1,55 @@
+import Darwin
 import Foundation
 
+/// Internal session initialization error for non-deadlocking reentrant session acquisition.
+internal enum TurboSessionInitError: Error, LocalizedError {
+  case reentrantInitialization
+
+  var errorDescription: String? {
+    switch self {
+    case .reentrantInitialization:
+      return "Reentrant URLSession initialization from inside TurboURLSessionFactory.configure(_:) is not supported."
+    }
+  }
+}
+
 /// Lazily initialized, process-lifetime URLSession manager responsible for maintaining
-/// cacheless/cookieless ephemeral defaults, optional host-provided factory customization,
-/// and per-task delegate policy management.
+/// cacheless/cookieless ephemeral defaults, optional host-provided factory customization
+/// with lock-free single-flight initialization, and per-task delegate policy management.
 internal final class TurboSessionManager {
-  private enum AcquisitionDecision {
+  private final class InitAttempt {
+    let ownerThread: pthread_t
+    var isCompleted = false
+    var result: Result<URLSession, Error>?
+
+    init(ownerThread: pthread_t) {
+      self.ownerThread = ownerThread
+    }
+  }
+
+  private enum AcquisitionAction {
     case existing(URLSession)
-    case create(TurboURLSessionFactory?)
+    case join(InitAttempt)
+    case start(InitAttempt, TurboURLSessionFactory?)
+    case reentrantError
   }
 
   internal static let shared = TurboSessionManager()
 
-  private let stateLock = TurboUnfairLock()
-  private let initLock = NSLock()
+  private let initCondition = NSCondition()
   private var sharedSession: URLSession?
   private var customFactory: TurboURLSessionFactory?
-  private var isInitializing = false
+  private var inFlightAttempt: InitAttempt?
   private let sessionDelegate: TurboSessionTaskDelegate
   internal let timerScheduler: TurboTimerScheduler
+  internal let taskProgressProvider: (URLSessionTask) -> TurboTaskProgress
 
   init(
-    timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared
+    timerScheduler: TurboTimerScheduler = DispatchTurboTimerScheduler.shared,
+    taskProgressProvider: @escaping (URLSessionTask) -> TurboTaskProgress = TurboTaskProgress.read(from:)
   ) {
     self.timerScheduler = timerScheduler
+    self.taskProgressProvider = taskProgressProvider
     self.sessionDelegate = TurboSessionTaskDelegate(timerScheduler: timerScheduler)
   }
 
@@ -32,7 +59,9 @@ internal final class TurboSessionManager {
   }
 
   var isInitialized: Bool {
-    return stateLock.withLock { sharedSession != nil }
+    initCondition.lock()
+    defer { initCondition.unlock() }
+    return sharedSession != nil
   }
 
   /// Registers (or clears with `nil`) the factory used to customize the shared `URLSession`.
@@ -40,53 +69,84 @@ internal final class TurboSessionManager {
   /// Throws `TurboSessionFactoryError.alreadyInitialized` if the session has already been
   /// initialized or is currently being initialized.
   func setSessionFactory(_ factory: TurboURLSessionFactory?) throws {
-    try stateLock.withLock {
-      guard sharedSession == nil && !isInitializing else {
-        throw TurboSessionFactoryError.alreadyInitialized
-      }
-      customFactory = factory
+    initCondition.lock()
+    defer { initCondition.unlock() }
+    guard sharedSession == nil && inFlightAttempt == nil else {
+      throw TurboSessionFactoryError.alreadyInitialized
     }
+    customFactory = factory
   }
 
   /// Acquires the process-wide shared `URLSession`, creating it lazily on the first request with
-  /// cacheless/cookieless ephemeral defaults, optional factory customization, and a bounded
-  /// concurrent delegate queue.
+  /// cacheless/cookieless ephemeral defaults, optional factory customization outside locks,
+  /// single-flight serialization (sharing failure with concurrent waiters while leaving the manager
+  /// unlocked for subsequent retries), and non-deadlocking reentrancy rejection.
   func acquireSession() throws -> URLSession {
-    if let existing = stateLock.withLock({ sharedSession }) {
-      return existing
-    }
-
-    initLock.lock()
-    defer { initLock.unlock() }
-
-    let decision: AcquisitionDecision = stateLock.withLock {
+    let currentThread = pthread_self()
+    let action: AcquisitionAction = {
+      initCondition.lock()
+      defer { initCondition.unlock() }
       if let existing = sharedSession {
         return .existing(existing)
       }
-      isInitializing = true
-      return .create(customFactory)
-    }
+      if let activeAttempt = inFlightAttempt {
+        if pthread_equal(activeAttempt.ownerThread, currentThread) != 0 {
+          return .reentrantError
+        }
+        return .join(activeAttempt)
+      }
+      let newAttempt = InitAttempt(ownerThread: currentThread)
+      inFlightAttempt = newAttempt
+      return .start(newAttempt, customFactory)
+    }()
 
-    switch decision {
+    switch action {
     case .existing(let existing):
       return existing
-    case .create(let activeFactory):
+    case .reentrantError:
+      throw TurboSessionInitError.reentrantInitialization
+    case .join(let attempt):
+      initCondition.lock()
+      while !attempt.isCompleted {
+        initCondition.wait()
+      }
+      let resolved = attempt.result
+      initCondition.unlock()
+      switch resolved {
+      case .success(let session):
+        return session
+      case .failure(let error):
+        throw error
+      case .none:
+        throw TurboSessionInitError.reentrantInitialization
+      }
+    case .start(let attempt, let activeFactory):
       let config = Self.createDefaultConfiguration()
       do {
         try activeFactory?.configure(config)
       } catch {
-        stateLock.withLock {
-          isInitializing = false
+        initCondition.lock()
+        attempt.result = .failure(error)
+        attempt.isCompleted = true
+        if inFlightAttempt === attempt {
+          inFlightAttempt = nil
         }
+        initCondition.broadcast()
+        initCondition.unlock()
         throw error
       }
 
       sessionDelegate.setSessionFactory(activeFactory)
       let newSession = Self.createSession(configuration: config, delegate: sessionDelegate)
-      stateLock.withLock {
-        sharedSession = newSession
-        isInitializing = false
+      initCondition.lock()
+      sharedSession = newSession
+      attempt.result = .success(newSession)
+      attempt.isCompleted = true
+      if inFlightAttempt === attempt {
+        inFlightAttempt = nil
       }
+      initCondition.broadcast()
+      initCondition.unlock()
       return newSession
     }
   }
@@ -108,16 +168,19 @@ internal final class TurboSessionManager {
   /// Test-only helper that clears the factory, cancels tracked task timers, and invalidates
   /// any initialized session so unit tests remain fully isolated.
   internal func resetForTesting() {
-    initLock.lock()
-    defer { initLock.unlock() }
-
-    let sessionToInvalidate: URLSession? = stateLock.withLock {
-      let current = sharedSession
-      sharedSession = nil
-      customFactory = nil
-      isInitializing = false
-      return current
+    initCondition.lock()
+    while let activeAttempt = inFlightAttempt, !activeAttempt.isCompleted {
+      if pthread_equal(activeAttempt.ownerThread, pthread_self()) != 0 {
+        break
+      }
+      initCondition.wait()
     }
+    let sessionToInvalidate = sharedSession
+    sharedSession = nil
+    customFactory = nil
+    inFlightAttempt = nil
+    initCondition.broadcast()
+    initCondition.unlock()
 
     sessionDelegate.resetForTesting()
     sessionToInvalidate?.invalidateAndCancel()
@@ -254,15 +317,15 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
     newRequest request: URLRequest,
     completionHandler: @escaping (URLRequest?) -> Void
   ) {
-    let taskContext = context(for: task)
-    taskContext?.handleRedirectReceived(for: task)
-
-    let followRedirects = taskContext?.followRedirects ?? false
-    if !followRedirects || !TurboUrlSessionHelpers.isAllowedRedirectScheme(request.url) {
+    guard let taskContext = context(for: task), !taskContext.isCancelledOrFinished else {
       completionHandler(nil)
-    } else {
-      completionHandler(request)
+      return
     }
+
+    let shouldFollow =
+      taskContext.followRedirects && TurboUrlSessionHelpers.isAllowedRedirectScheme(request.url)
+    taskContext.handleRedirectReceived(for: task, following: shouldFollow, newRequest: request)
+    completionHandler(shouldFollow ? request : nil)
   }
 
   func urlSession(
@@ -271,9 +334,14 @@ internal final class TurboSessionTaskDelegate: NSObject, URLSessionTaskDelegate 
     didReceive challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
+    // Fail closed for unregistered, removed, or cancelled tasks without invoking host callbacks.
+    guard let taskContext = context(for: task), !taskContext.isCancelledOrFinished else {
+      completionHandler(.cancelAuthenticationChallenge, nil)
+      return
+    }
+
     // Deprecated compatibility path: remove once `allowBadCertificates` is deleted across all platforms.
-    let allowBadCertificates = context(for: task)?.allowBadCertificates ?? false
-    if allowBadCertificates,
+    if taskContext.allowBadCertificates,
        challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
        let serverTrust = challenge.protectionSpace.serverTrust
     {
