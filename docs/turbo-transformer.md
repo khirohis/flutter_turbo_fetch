@@ -113,7 +113,7 @@ final UserModel user = response.data!;
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `mapper` | `T Function(dynamic)?` | `null` | Optional post-processing callback applied after primary decoding (runs inside the Worker Isolate when offloaded, or synchronously on the Main Isolate for smaller/empty bodies). Use typed factories `TurboOptions.json`, `TurboOptions.bytes`, or `TurboOptions.plain` to bind `responseType` and statically type the callback input (`dynamic`, `Uint8List`, `String`). |
-| `maxResponseBytes` | `int?` | `null` (unlimited) | Defensive upper bound on buffered response bytes enforced in the native layer. Exceeding this limit aborts the request early and throws `DioException` with `DioExceptionType.unknown`. |
+| `maxResponseBytes` | `int?` | `null` (unlimited) | Defensive upper bound on buffered response bytes enforced in two stages in the native layer (aborting mid-stream on Android, Windows, and Linux; validating post-completion on iOS/macOS; negative values clamp to `0`). Exceeding this limit throws `DioException` with `DioExceptionType.unknown`. |
 
 ### 3.3 Tuning for High-End Devices (Apple Silicon / Flagship Android)
 
@@ -153,8 +153,10 @@ class TurboOptions<T> extends Options {
     };
   }
 
-  factory TurboOptions.json({required T Function(dynamic json) mapper, /* ... */}) =>
-      TurboOptions<T>(mapper: mapper, responseType: ResponseType.json, /* ... */);
+  TurboOptions.json({required T Function(dynamic json) mapper, /* ... */})
+      : super(responseType: ResponseType.json) {
+    /* attaches mapper & maxResponseBytes to extra */
+  }
 
   // Similarly: TurboOptions.bytes (Uint8List -> T) and TurboOptions.plain (String -> T)
 }
