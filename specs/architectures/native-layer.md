@@ -2,9 +2,6 @@
 
 > 通信方式の比較背景は [`docs/design-rationale.md`](../../docs/design-rationale.md)、各 OS 固有仕様は [`android`](android-native-layer.md) / [`darwin`](darwin-native-layer.md) / [`windows`](windows-native-layer.md) / [`linux`](linux-native-layer.md) を参照。
 
-> [!NOTE]
-> **共通契約の実装適合状況（移行中）**: 本仕様の共通契約硬化分（§1〜§5）は **Android（`OkHttp3` / `Cronet`）・Windows（`WinHTTP`）・Linux（`libcurl`）へ適用済み**、**iOS / macOS（Darwin `URLSession`）のみ未適用（適用残件；詳細は [`darwin-native-layer.md`](darwin-native-layer.md) 冒頭注記を参照）** である。Darwin の適用完了をもって本注記を削除する。
-
 ## 1. 通信ブリッジ契約（Pigeon）
 
 - スキーマ定義・生成設定の正本は [`pigeons/messages.dart`](../../pigeons/messages.dart)。非同期 Host API により、結合済み生バイト配列（`Uint8List`）を 1 リクエスト 1 往復で返却する。
@@ -45,7 +42,7 @@
 - **リクエストヘッダ**:
   - `null` キーまたは `null` 値のエントリはスキップ。
   - ヘッダ名: 非空、RFC 9110 `tchar` のみ許容（`:` や区切り文字禁止）。
-  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否；RFC 9110 `obs-text` より厳格なため Darwin 適用時の公開 `docs/` 横断反映で明記する）。
+  - ヘッダ値: **印字可能 ASCII（`0x20..0x7E`）および HTAB（`0x09`）のみ許容**（その他 C0 制御文字・DEL `0x7F`・非 ASCII `>= 0x80` は拒否；RFC 9110 `obs-text` より厳格であり、公開 `docs/` へ明記済み）。
   - 大小違い重複キーは統合せず各エントリを OS へ渡す。空値ヘッダ（`""`）は削除扱いせず空値として送信する。特殊ヘッダ（`Host` / `Content-Length` / `Transfer-Encoding` / `Connection` 等）の独自禁止リストは持たず OS 標準クライアントへ委譲する。
 - **`GET` / `HEAD` ボディ**: 空ボディ（`null` または 0 バイト）は許容し、**1 バイト以上の非空ボディは全 OS で事前検証により `connectionError` 拒否**する（Dart `IOHttpClientAdapter` との差分は公開 `docs/` へ明記）。
 
@@ -71,7 +68,7 @@
 
 ## 3. 共通テストケース表
 
-全 5 実装の単体テストで、以下の共通ケース表を満たすこと（Darwin については冒頭注記の適用完了をもって全件適合とする）。
+全 5 実装の単体テストで、以下の共通ケース表を満たすこと。
 
 ### 3.1 事前検証テストベクタ
 

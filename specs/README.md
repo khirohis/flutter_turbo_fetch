@@ -3,7 +3,7 @@
 AI エージェント・メンテナー向けの内部仕様および運用規約（日本語正本）。
 横断ルールは [`AGENTS.md`](../AGENTS.md)、利用者向け公開リファレンス（英語）は [`docs/`](../docs/README.md) を参照。
 
-- **ロードマップ**: [`roadmap.md`](roadmap.md) — Phase 0〜6 の開発履歴・残課題・次マイルストーン（最新の実装適合状況は [`native-layer.md`](architectures/native-layer.md) 冒頭注記を参照）
+- **ロードマップ**: [`roadmap.md`](roadmap.md) — Phase 0〜6 の開発履歴・残課題・次マイルストーン
 - **運用ガイドライン (`guidelines/`)**:
   - [`directory-structure.md`](guidelines/directory-structure.md) — ディレクトリ構成・配置・禁止事項
   - [`language-policy.md`](guidelines/language-policy.md) — 日英言語分離・表記規約
